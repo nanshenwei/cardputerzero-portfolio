@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "carputer-stock"
+version = "0.1.0"
+description = "CardputerZero A-share portfolio real-time monitor with LAN Web sync"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+display = ["Pillow>=10.0.0"]
+
+[project.scripts]
+carputer-stock = "carputer_stock.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

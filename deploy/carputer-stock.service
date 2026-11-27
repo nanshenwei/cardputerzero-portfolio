@@ -1,0 +1,18 @@
+[Unit]
+Description=carputerStock A-Share Portfolio Monitor for CardputerZero
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pi/carputerStock
+Environment=PYTHONPATH=/home/pi/carputerStock/src
+ExecStart=/usr/bin/python3 -m carputer_stock --config /home/pi/carputerStock/config/local.json --mode auto
+Restart=always
+RestartSec=5
+MemoryMax=160M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

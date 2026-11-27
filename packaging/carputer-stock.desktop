@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Stock Monitor
+GenericName=A-Share Portfolio
+Comment=CardputerZero A-share real-time portfolio monitor with LAN Web sync
+Exec=/home/pi/carputerStock/deploy/launch_applaunch.sh
+Path=/home/pi/carputerStock
+Icon=share/images/carputer-stock.png
+Terminal=false
+Categories=Utility;
+StartupNotify=false

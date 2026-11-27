@@ -1,0 +1,24 @@
+{
+  "data_dir": "data",
+  "log_dir": "logs",
+  "web_host": "0.0.0.0",
+  "web_port": 8080,
+  "write_pin": "",
+  "trading_poll_seconds": 4.0,
+  "idle_poll_seconds": 60.0,
+  "http_timeout_seconds": 4.0,
+  "stale_warn_seconds": 20.0,
+  "max_backups": 5,
+  "log_level": "INFO",
+  "display_width": 320,
+  "display_height": 170,
+  "framebuffer_path": "/dev/fb0",
+  "font_path": "",
+  "color_scheme": "cn",
+  "ocr": {
+    "endpoint_url": "",
+    "api_key": "",
+    "model": "gpt-4o-mini",
+    "timeout_seconds": 25.0
+  }
+}

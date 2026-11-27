@@ -1,0 +1,13 @@
+{
+  "package_name": "carputer-stock",
+  "app_name": "Stock Monitor",
+  "bin_name": "carputer-stock",
+  "version": "0.1.0",
+  "store": {
+    "summary": "A-share portfolio real-time monitor with LAN Web sync",
+    "description": "Standalone A-share holdings monitor for CardputerZero (320x170 LCD) with moving weighted average cost, intraday PnL, and LAN Web management.",
+    "categories": ["Utility"],
+    "icon": "packaging/carputer-stock.png",
+    "desktop": "packaging/carputer-stock.desktop"
+  }
+}
