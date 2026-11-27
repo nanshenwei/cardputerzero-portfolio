@@ -1,0 +1,25 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+build/
+dist/
+
+# macOS / Editor
+.DS_Store
+.vscode/
+.idea/
+
+# Runtime personal data & secrets (NEVER commit personal holdings or local PINs)
+data/
+logs/
+config/local.json
+*.bak
+
+# Machine-local engineering guidelines
+/docs/engineering-standard/
