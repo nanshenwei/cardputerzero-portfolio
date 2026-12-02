@@ -85,6 +85,8 @@ class AppConfig:
     display_height: int = DEFAULT_DISPLAY_HEIGHT
     framebuffer_path: str = DEFAULT_FRAMEBUFFER_PATH
     font_path: str = ""
+    pixel_font_dir: str = ""
+    ui_style: str = "terminal"
     ui_fps: float = DEFAULT_UI_FPS
     color_scheme: str = "cn"
     ocr: OcrConfig = OcrConfig()
@@ -98,6 +100,11 @@ class AppConfig:
     def db_path(self) -> Path:
         """主账本 SQLite 单文件数据库路径。"""
         return self.data_dir / "ledger.db"
+
+    @property
+    def market_cache_db_path(self) -> Path:
+        """独立历史行情缓存 SQLite 数据库路径（与个人账本物理隔离）。"""
+        return self.data_dir / "market_cache.db"
 
     @property
     def backup_dir(self) -> Path:
@@ -166,6 +173,10 @@ def load_app_config(config_path: Path | None = None) -> AppConfig:
     if color_scheme not in ("cn", "us"):
         color_scheme = "cn"
 
+    ui_style = str(raw_data.get("ui_style", "terminal")).strip().lower()
+    if ui_style not in ("terminal", "pixel"):
+        ui_style = "terminal"
+
     log_level = str(raw_data.get("log_level", "INFO")).strip().upper()
     if log_level not in ("DEBUG", "INFO", "WARNING", "ERROR"):
         log_level = "INFO"
@@ -218,6 +229,8 @@ def load_app_config(config_path: Path | None = None) -> AppConfig:
         framebuffer_path=str(raw_data.get("framebuffer_path", DEFAULT_FRAMEBUFFER_PATH)).strip()
         or DEFAULT_FRAMEBUFFER_PATH,
         font_path=str(raw_data.get("font_path", "")).strip(),
+        pixel_font_dir=str(raw_data.get("pixel_font_dir", "")).strip(),
+        ui_style=ui_style,
         ui_fps=_read_positive_float(raw_data.get("ui_fps"), DEFAULT_UI_FPS, 1.0),
         color_scheme=color_scheme,
         ocr=ocr_config,

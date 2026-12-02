@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 
 from carputer_stock.domain.models import PortfolioLedger, Quote, ZERO
-from carputer_stock.domain.symbol import normalize_symbol
+from carputer_stock.domain.symbol import SecurityType, infer_security_type, normalize_symbol
 from carputer_stock.infra.observability import MetricsRegistry, get_logger
 
 
@@ -42,6 +42,49 @@ def _parse_non_negative_decimal(raw_field: str) -> Decimal | None:
         return None
 
     return parsed
+
+
+def _parse_signed_decimal(raw_field: str) -> Decimal | None:
+    """将可正可负的估值字段（如亏损股 PE）解析为有限 Decimal；空串或非法值返回 None。"""
+    cleaned = raw_field.strip()
+    if not cleaned:
+        return None
+
+    try:
+        parsed = Decimal(cleaned)
+    except InvalidOperation:
+        return None
+
+    if not parsed.is_finite():
+        return None
+
+    return parsed
+
+
+def _parse_positive_decimal(raw_field: str) -> Decimal | None:
+    """将须严格大于 0 的盘口字段（总市值、涨跌停价等）解析为正有限 Decimal。"""
+    parsed = _parse_signed_decimal(raw_field)
+    if parsed is None or parsed <= ZERO:
+        return None
+
+    return parsed
+
+
+def _parse_non_negative_int(raw_field: str) -> int | None:
+    """将成交量（手）解析为非负整数；允许带小数位的整数字符串。"""
+    parsed = _parse_non_negative_decimal(raw_field)
+    if parsed is None:
+        return None
+
+    return int(parsed)
+
+
+def _part_at(parts: list[str], index: int) -> str:
+    """安全按索引读取腾讯报文分段，越界时返回空串。"""
+    if 0 <= index < len(parts):
+        return parts[index]
+
+    return ""
 
 
 class QuoteProvider(ABC):
@@ -144,6 +187,31 @@ class TencentQuoteProvider(QuoteProvider):
                 continue
 
             is_suspended = last_price == ZERO and prev_close > ZERO
+            is_etf = infer_security_type(symbol) == SecurityType.ETF
+
+            volume_lots = _parse_non_negative_int(_part_at(parts, 36) or _part_at(parts, 6))
+            amount_wan = _parse_non_negative_decimal(_part_at(parts, 57)) or _parse_non_negative_decimal(
+                _part_at(parts, 37)
+            )
+            turnover_rate = _parse_non_negative_decimal(_part_at(parts, 38))
+            amplitude = _parse_non_negative_decimal(_part_at(parts, 43))
+            float_market_cap = _parse_positive_decimal(_part_at(parts, 44))
+            total_market_cap = _parse_positive_decimal(_part_at(parts, 45))
+            limit_up_price = _parse_positive_decimal(_part_at(parts, 47))
+            limit_down_price = _parse_positive_decimal(_part_at(parts, 48))
+
+            if is_etf:
+                pe_ttm = None
+                pe_dynamic = None
+                pe_static = None
+                pb_value = None
+            else:
+                pe_ttm = _parse_signed_decimal(_part_at(parts, 39))
+                pe_dynamic = _parse_signed_decimal(_part_at(parts, 52))
+                pe_static = _parse_signed_decimal(_part_at(parts, 53))
+                raw_pb = _parse_signed_decimal(_part_at(parts, 46))
+                pb_value = raw_pb if (raw_pb is not None and raw_pb != ZERO) else None
+
             quotes[symbol] = Quote(
                 symbol=symbol,
                 name=parts[1].strip() or symbol,
@@ -155,6 +223,18 @@ class TencentQuoteProvider(QuoteProvider):
                 quote_time=parts[30].strip(),
                 source=self.provider_name,
                 is_suspended=is_suspended,
+                pe_dynamic=pe_dynamic,
+                pe_static=pe_static,
+                pe_ttm=pe_ttm,
+                pb=pb_value,
+                total_market_cap=total_market_cap,
+                float_market_cap=float_market_cap,
+                turnover_rate=turnover_rate,
+                amplitude=amplitude,
+                volume_lots=volume_lots,
+                amount_wan=amount_wan,
+                limit_up_price=limit_up_price,
+                limit_down_price=limit_down_price,
             )
 
         return quotes

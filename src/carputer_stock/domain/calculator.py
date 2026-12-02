@@ -84,6 +84,44 @@ def _find_position(ledger: PortfolioLedger, symbol: str) -> PositionRecord | Non
     return None
 
 
+def _extract_valuation_fields(
+    quote: Quote | None,
+    security_type: SecurityType,
+) -> dict[str, object]:
+    """从 Quote 提取估值与盘口扩展字段；ETF 强制屏蔽 PE/PB 避免展示无意义零值。"""
+    if quote is None:
+        return {
+            "pe_dynamic": None,
+            "pe_static": None,
+            "pe_ttm": None,
+            "pb": None,
+            "total_market_cap": None,
+            "float_market_cap": None,
+            "turnover_rate": None,
+            "amplitude": None,
+            "volume_lots": None,
+            "amount_wan": None,
+            "limit_up_price": None,
+            "limit_down_price": None,
+        }
+
+    is_etf = security_type == SecurityType.ETF
+    return {
+        "pe_dynamic": None if is_etf else quote.pe_dynamic,
+        "pe_static": None if is_etf else quote.pe_static,
+        "pe_ttm": None if is_etf else quote.pe_ttm,
+        "pb": None if is_etf else quote.pb,
+        "total_market_cap": quote.total_market_cap,
+        "float_market_cap": quote.float_market_cap,
+        "turnover_rate": quote.turnover_rate,
+        "amplitude": quote.amplitude,
+        "volume_lots": quote.volume_lots,
+        "amount_wan": quote.amount_wan,
+        "limit_up_price": quote.limit_up_price,
+        "limit_down_price": quote.limit_down_price,
+    }
+
+
 def rollover_trading_day_if_needed(
     ledger: PortfolioLedger,
     quotes: dict[str, Quote],
@@ -574,6 +612,7 @@ def compute_portfolio_snapshot(
         raw_position_metrics.append(
             {
                 "position": position,
+                "quote": quote,
                 "resolved_name": resolved_name,
                 "last_price": last_price,
                 "prev_close_price": prev_close_price,
@@ -647,9 +686,12 @@ def compute_portfolio_snapshot(
     for item in raw_position_metrics:
         position_obj = item["position"]
         assert isinstance(position_obj, PositionRecord)
+        quote_obj = item["quote"]
+        assert quote_obj is None or isinstance(quote_obj, Quote)
         market_val = item["market_value"]
         assert isinstance(market_val, Decimal)
         weight_ratio = _safe_divide(market_val, total_asset)
+        val_fields = _extract_valuation_fields(quote_obj, position_obj.security_type)
 
         position_snapshots.append(
             PositionSnapshot(
@@ -677,6 +719,18 @@ def compute_portfolio_snapshot(
                 weight_ratio=weight_ratio,
                 has_live_quote=bool(item["has_live_quote"]),
                 is_suspended=bool(item["is_suspended"]),
+                pe_dynamic=val_fields["pe_dynamic"],  # type: ignore[arg-type]
+                pe_static=val_fields["pe_static"],  # type: ignore[arg-type]
+                pe_ttm=val_fields["pe_ttm"],  # type: ignore[arg-type]
+                pb=val_fields["pb"],  # type: ignore[arg-type]
+                total_market_cap=val_fields["total_market_cap"],  # type: ignore[arg-type]
+                float_market_cap=val_fields["float_market_cap"],  # type: ignore[arg-type]
+                turnover_rate=val_fields["turnover_rate"],  # type: ignore[arg-type]
+                amplitude=val_fields["amplitude"],  # type: ignore[arg-type]
+                volume_lots=val_fields["volume_lots"],  # type: ignore[arg-type]
+                amount_wan=val_fields["amount_wan"],  # type: ignore[arg-type]
+                limit_up_price=val_fields["limit_up_price"],  # type: ignore[arg-type]
+                limit_down_price=val_fields["limit_down_price"],  # type: ignore[arg-type]
             )
         )
 
@@ -710,6 +764,7 @@ def compute_portfolio_snapshot(
                 w_prev = quote.prev_close if quote.prev_close > ZERO else w_last
 
             w_chg = _safe_divide(w_last - w_prev, w_prev) if w_prev > ZERO else ZERO
+            w_val = _extract_valuation_fields(quote, watch_item.security_type)
             item_snapshots.append(
                 WatchlistItemSnapshot(
                     symbol=watch_item.symbol,
@@ -725,6 +780,18 @@ def compute_portfolio_snapshot(
                     is_held=watch_item.symbol in held_symbols,
                     has_live_quote=has_live,
                     is_suspended=is_susp,
+                    pe_dynamic=w_val["pe_dynamic"],  # type: ignore[arg-type]
+                    pe_static=w_val["pe_static"],  # type: ignore[arg-type]
+                    pe_ttm=w_val["pe_ttm"],  # type: ignore[arg-type]
+                    pb=w_val["pb"],  # type: ignore[arg-type]
+                    total_market_cap=w_val["total_market_cap"],  # type: ignore[arg-type]
+                    float_market_cap=w_val["float_market_cap"],  # type: ignore[arg-type]
+                    turnover_rate=w_val["turnover_rate"],  # type: ignore[arg-type]
+                    amplitude=w_val["amplitude"],  # type: ignore[arg-type]
+                    volume_lots=w_val["volume_lots"],  # type: ignore[arg-type]
+                    amount_wan=w_val["amount_wan"],  # type: ignore[arg-type]
+                    limit_up_price=w_val["limit_up_price"],  # type: ignore[arg-type]
+                    limit_down_price=w_val["limit_down_price"],  # type: ignore[arg-type]
                 )
             )
         watchlist_snapshots.append(

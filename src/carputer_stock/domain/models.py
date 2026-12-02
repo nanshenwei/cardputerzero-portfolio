@@ -61,6 +61,107 @@ class SyncHealthState(str, Enum):
     OFFLINE = "OFFLINE"
 
 
+class UiStyle(str, Enum):
+    """CardputerZero 屏幕视觉风格枚举。"""
+
+    TERMINAL = "terminal"
+    PIXEL = "pixel"
+
+
+class ChartPeriod(str, Enum):
+    """个股走势图周期枚举（支持 A 股分时与多周期前复权 K 线）。"""
+
+    INTRADAY = "intraday"
+    M5 = "5m"
+    M15 = "15m"
+    M30 = "30m"
+    M60 = "60m"
+    D1 = "1D"
+    W1 = "1W"
+    MN1 = "1M"
+
+
+CHART_PERIOD_ORDER: tuple[ChartPeriod, ...] = (
+    ChartPeriod.INTRADAY,
+    ChartPeriod.M5,
+    ChartPeriod.M15,
+    ChartPeriod.M30,
+    ChartPeriod.M60,
+    ChartPeriod.D1,
+    ChartPeriod.W1,
+    ChartPeriod.MN1,
+)
+
+_CHART_PERIOD_LABELS: dict[ChartPeriod, str] = {
+    ChartPeriod.INTRADAY: "分时",
+    ChartPeriod.M5: "5m",
+    ChartPeriod.M15: "15m",
+    ChartPeriod.M30: "30m",
+    ChartPeriod.M60: "60m",
+    ChartPeriod.D1: "日K",
+    ChartPeriod.W1: "周K",
+    ChartPeriod.MN1: "月K",
+}
+
+_CHART_PERIOD_ALIASES: dict[str, ChartPeriod] = {
+    "intraday": ChartPeriod.INTRADAY,
+    "min": ChartPeriod.INTRADAY,
+    "minute": ChartPeriod.INTRADAY,
+    "分时": ChartPeriod.INTRADAY,
+    "5m": ChartPeriod.M5,
+    "m5": ChartPeriod.M5,
+    "15m": ChartPeriod.M15,
+    "m15": ChartPeriod.M15,
+    "30m": ChartPeriod.M30,
+    "m30": ChartPeriod.M30,
+    "60m": ChartPeriod.M60,
+    "m60": ChartPeriod.M60,
+    "1h": ChartPeriod.M60,
+    "1d": ChartPeriod.D1,
+    "d1": ChartPeriod.D1,
+    "day": ChartPeriod.D1,
+    "日k": ChartPeriod.D1,
+    "1w": ChartPeriod.W1,
+    "w1": ChartPeriod.W1,
+    "week": ChartPeriod.W1,
+    "周k": ChartPeriod.W1,
+    "1m": ChartPeriod.MN1,
+    "mn1": ChartPeriod.MN1,
+    "month": ChartPeriod.MN1,
+    "月k": ChartPeriod.MN1,
+}
+
+
+def chart_period_label(period: ChartPeriod) -> str:
+    """返回图表周期的紧凑中文/英文短标签。"""
+    return _CHART_PERIOD_LABELS[period]
+
+
+def normalize_chart_period(raw_value: object, default: ChartPeriod = ChartPeriod.INTRADAY) -> ChartPeriod:
+    """将用户输入或配置值规范化为 ChartPeriod；无法识别时回退默认值。"""
+    if isinstance(raw_value, ChartPeriod):
+        return raw_value
+
+    raw_text = str(raw_value or "").strip()
+    if not raw_text:
+        return default
+
+    for period in CHART_PERIOD_ORDER:
+        if raw_text == period.value:
+            return period
+
+    return _CHART_PERIOD_ALIASES.get(raw_text.lower(), default)
+
+
+def normalize_ui_style(raw_value: object, default: str = UiStyle.TERMINAL.value) -> str:
+    """将视觉风格配置值规范化为 'terminal' 或 'pixel'。"""
+    cleaned = str(raw_value or "").strip().lower()
+    if cleaned in (UiStyle.TERMINAL.value, UiStyle.PIXEL.value):
+        return cleaned
+
+    return default
+
+
 @dataclass(frozen=True)
 class Result(Generic[T]):
     """跨模块统一结构化结果契约。"""
@@ -467,7 +568,7 @@ def normalize_hhmm(raw_value: object, field_name: str) -> str:
 
 @dataclass(frozen=True)
 class RuntimeSettings:
-    """可通过局域网 Web 热更新的运行策略配置（行情轮询、自动息屏与定时开关屏）。"""
+    """可通过局域网 Web 热更新的运行策略配置（行情轮询、自动息屏、界面风格与图表默认项）。"""
 
     trading_poll_seconds: float = 3.0
     idle_poll_seconds: float = 60.0
@@ -480,6 +581,10 @@ class RuntimeSettings:
     screen_wake_time: str = "09:10"
     screen_sleep_time: str = "15:30"
     screen_schedule_trading_days_only: bool = True
+    ui_style: str = UiStyle.TERMINAL.value
+    chart_default_period: str = ChartPeriod.INTRADAY.value
+    chart_show_ma: bool = True
+    chart_show_cost_line: bool = True
 
     def to_dict(self) -> dict[str, object]:
         """序列化为 JSON 兼容字典。"""
@@ -495,11 +600,15 @@ class RuntimeSettings:
             "screen_wake_time": self.screen_wake_time,
             "screen_sleep_time": self.screen_sleep_time,
             "screen_schedule_trading_days_only": self.screen_schedule_trading_days_only,
+            "ui_style": self.ui_style,
+            "chart_default_period": self.chart_default_period,
+            "chart_show_ma": self.chart_show_ma,
+            "chart_show_cost_line": self.chart_show_cost_line,
         }
 
     @classmethod
     def from_dict(cls, raw_data: dict[str, object]) -> "RuntimeSettings":
-        """从字典校验构造 RuntimeSettings，拒绝越界参数。"""
+        """从字典校验构造 RuntimeSettings，拒绝越界参数并兼容旧版配置缺省字段。"""
         default = cls()
         trading_poll = float(
             to_decimal(
@@ -562,6 +671,19 @@ class RuntimeSettings:
             default.screen_schedule_trading_days_only,
         )
 
+        raw_ui_style = raw_data.get("ui_style", default.ui_style)
+        ui_style_clean = str(raw_ui_style).strip().lower() if raw_ui_style is not None else default.ui_style
+        if ui_style_clean not in (UiStyle.TERMINAL.value, UiStyle.PIXEL.value):
+            raise ValueError("界面风格仅支持 terminal（像素终端风）或 pixel（纯正点阵像素风）")
+
+        raw_period = raw_data.get("chart_default_period", default.chart_default_period)
+        chart_default_period = normalize_chart_period(raw_period, default=ChartPeriod.INTRADAY).value
+        chart_show_ma = _parse_bool_flag(raw_data.get("chart_show_ma"), default.chart_show_ma)
+        chart_show_cost_line = _parse_bool_flag(
+            raw_data.get("chart_show_cost_line"),
+            default.chart_show_cost_line,
+        )
+
         if not (10 <= active_pct <= 100):
             raise ValueError("正常背光亮度须在 10~100 之间")
 
@@ -589,6 +711,10 @@ class RuntimeSettings:
             screen_wake_time=wake_time,
             screen_sleep_time=sleep_time,
             screen_schedule_trading_days_only=trading_days_only,
+            ui_style=ui_style_clean,
+            chart_default_period=chart_default_period,
+            chart_show_ma=chart_show_ma,
+            chart_show_cost_line=chart_show_cost_line,
         )
 
 
@@ -797,7 +923,13 @@ class PortfolioLedger:
 
 @dataclass(frozen=True)
 class Quote:
-    """单只证券的实时行情不可变快照。"""
+    """单只证券的实时行情与估值不可变快照。
+
+    说明：
+    - 估值字段（pe_dynamic / pe_static / pe_ttm / pb）对股票有效，亏损股 PE 允许为负；
+      场内 ETF 不具备 PE/PB 语义，解析层与计算层统一置 None。
+    - 市值单位为亿元，成交量单位为手，成交额单位为万元，换手率与振幅单位为百分比数值（如 1.74 表示 1.74%）。
+    """
 
     symbol: str
     name: str
@@ -809,11 +941,23 @@ class Quote:
     quote_time: str = ""
     source: str = ""
     is_suspended: bool = False
+    pe_dynamic: Decimal | None = None
+    pe_static: Decimal | None = None
+    pe_ttm: Decimal | None = None
+    pb: Decimal | None = None
+    total_market_cap: Decimal | None = None
+    float_market_cap: Decimal | None = None
+    turnover_rate: Decimal | None = None
+    amplitude: Decimal | None = None
+    volume_lots: int | None = None
+    amount_wan: Decimal | None = None
+    limit_up_price: Decimal | None = None
+    limit_down_price: Decimal | None = None
 
 
 @dataclass(frozen=True)
 class PositionSnapshot:
-    """供 UI 与 Web 消费的单只持仓只读快照。"""
+    """供 UI 与 Web 消费的单只持仓只读快照（含实时估值与盘口指标）。"""
 
     symbol: str
     name: str
@@ -839,11 +983,23 @@ class PositionSnapshot:
     weight_ratio: Decimal
     has_live_quote: bool
     is_suspended: bool
+    pe_dynamic: Decimal | None = None
+    pe_static: Decimal | None = None
+    pe_ttm: Decimal | None = None
+    pb: Decimal | None = None
+    total_market_cap: Decimal | None = None
+    float_market_cap: Decimal | None = None
+    turnover_rate: Decimal | None = None
+    amplitude: Decimal | None = None
+    volume_lots: int | None = None
+    amount_wan: Decimal | None = None
+    limit_up_price: Decimal | None = None
+    limit_down_price: Decimal | None = None
 
 
 @dataclass(frozen=True)
 class WatchlistItemSnapshot:
-    """供 UI 与 Web 消费的单只自选股实时快照。"""
+    """供 UI 与 Web 消费的单只自选股实时快照（含估值与盘口指标）。"""
 
     symbol: str
     name: str
@@ -858,6 +1014,18 @@ class WatchlistItemSnapshot:
     is_held: bool
     has_live_quote: bool
     is_suspended: bool
+    pe_dynamic: Decimal | None = None
+    pe_static: Decimal | None = None
+    pe_ttm: Decimal | None = None
+    pb: Decimal | None = None
+    total_market_cap: Decimal | None = None
+    float_market_cap: Decimal | None = None
+    turnover_rate: Decimal | None = None
+    amplitude: Decimal | None = None
+    volume_lots: int | None = None
+    amount_wan: Decimal | None = None
+    limit_up_price: Decimal | None = None
+    limit_down_price: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -990,4 +1158,142 @@ class ClearedPositionSummary:
             "total_fees": str(self.total_fees),
             "realized_pnl": str(self.realized_pnl),
             "realized_pnl_rate": str(self.realized_pnl_rate),
+        }
+
+
+@dataclass(frozen=True)
+class KlineBar:
+    """单根前复权 K 线不可变数据契约（开/高/低/收/量/额）。"""
+
+    bar_time: str
+    open_price: Decimal
+    high_price: Decimal
+    low_price: Decimal
+    close_price: Decimal
+    volume: Decimal
+    amount: Decimal = ZERO
+
+    def to_dict(self) -> dict[str, str]:
+        """序列化为 JSON 兼容字典。"""
+        return {
+            "bar_time": self.bar_time,
+            "open": str(self.open_price),
+            "high": str(self.high_price),
+            "low": str(self.low_price),
+            "close": str(self.close_price),
+            "volume": str(self.volume),
+            "amount": str(self.amount),
+        }
+
+
+@dataclass(frozen=True)
+class IntradayPoint:
+    """单分钟 A 股分时走势点（仅覆盖常规连续竞价时段 09:30–11:30、13:00–15:00）。"""
+
+    minute_hhmm: str
+    price: Decimal
+    avg_price: Decimal
+    volume: Decimal
+    cum_volume: Decimal = ZERO
+
+    def to_dict(self) -> dict[str, str]:
+        """序列化为 JSON 兼容字典。"""
+        return {
+            "minute": self.minute_hhmm,
+            "price": str(self.price),
+            "avg_price": str(self.avg_price),
+            "volume": str(self.volume),
+            "cum_volume": str(self.cum_volume),
+        }
+
+
+@dataclass(frozen=True)
+class ChartSnapshot:
+    """供 CardputerZero LCD 与局域网 Web 只读消费的个股走势图表快照。"""
+
+    symbol: str
+    name: str
+    period: ChartPeriod
+    trading_date: str
+    prev_close: Decimal
+    bars: tuple[KlineBar, ...] = ()
+    intraday_points: tuple[IntradayPoint, ...] = ()
+    ma5: tuple[Decimal | None, ...] = ()
+    ma10: tuple[Decimal | None, ...] = ()
+    ma20: tuple[Decimal | None, ...] = ()
+    source: str = ""
+    cache_hit: bool = False
+    fetched_at: str = ""
+    is_stale: bool = False
+    error_message: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        """序列化为 JSON 兼容字典。"""
+        return {
+            "symbol": self.symbol,
+            "name": self.name,
+            "period": self.period.value,
+            "period_label": chart_period_label(self.period),
+            "trading_date": self.trading_date,
+            "prev_close": str(self.prev_close),
+            "bars": [bar.to_dict() for bar in self.bars],
+            "intraday_points": [point.to_dict() for point in self.intraday_points],
+            "ma": {
+                "ma5": [None if value is None else str(value) for value in self.ma5],
+                "ma10": [None if value is None else str(value) for value in self.ma10],
+                "ma20": [None if value is None else str(value) for value in self.ma20],
+            },
+            "source": self.source,
+            "cache_hit": self.cache_hit,
+            "fetched_at": self.fetched_at,
+            "is_stale": self.is_stale,
+            "error_message": self.error_message,
+        }
+
+
+@dataclass(frozen=True)
+class SparklineSnapshot:
+    """供列表行渲染的迷你分时折线只读快照。"""
+
+    symbol: str
+    trading_date: str
+    prev_close: Decimal
+    points: tuple[tuple[str, Decimal], ...]
+
+    def to_dict(self) -> dict[str, object]:
+        """序列化为紧凑 JSON 兼容字典。"""
+        return {
+            "symbol": self.symbol,
+            "trading_date": self.trading_date,
+            "prev_close": str(self.prev_close),
+            "points": [[minute_hhmm, str(price)] for minute_hhmm, price in self.points],
+        }
+
+
+@dataclass(frozen=True)
+class MarketCacheStats:
+    """独立行情历史缓存库（data/market_cache.db）统计快照。"""
+
+    db_path: str
+    db_size_bytes: int
+    symbol_count: int
+    kline_bar_count: int
+    intraday_point_count: int
+    cache_hit_count: int = 0
+    cache_miss_count: int = 0
+
+    def to_dict(self) -> dict[str, object]:
+        """序列化为 JSON 兼容字典。"""
+        total_queries = self.cache_hit_count + self.cache_miss_count
+        hit_rate = round(self.cache_hit_count * 100.0 / total_queries, 1) if total_queries > 0 else 0.0
+        return {
+            "db_path": self.db_path,
+            "db_size_bytes": self.db_size_bytes,
+            "db_size_kb": round(self.db_size_bytes / 1024.0, 1),
+            "symbol_count": self.symbol_count,
+            "kline_bar_count": self.kline_bar_count,
+            "intraday_point_count": self.intraday_point_count,
+            "cache_hit_count": self.cache_hit_count,
+            "cache_miss_count": self.cache_miss_count,
+            "hit_rate_percent": hit_rate,
         }
