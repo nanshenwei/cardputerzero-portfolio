@@ -51,10 +51,15 @@ def estimate_trade_fee(
     if security_type == SecurityType.ETF:
         raw_commission = _quantize_cent(gross_amount * fee_profile.etf_commission_rate)
         commission = max(raw_commission, _quantize_cent(fee_profile.etf_min_commission))
-        return FeeBreakdown(commission=commission, stamp_duty=ZERO, transfer_fee=ZERO)
+        return FeeBreakdown(commission=commission, stamp_duty=ZERO, transfer_fee=ZERO, regulatory_fee=ZERO)
 
     raw_commission = _quantize_cent(gross_amount * fee_profile.stock_commission_rate)
     commission = max(raw_commission, _quantize_cent(fee_profile.stock_min_commission))
+
+    # 净佣模式下，交易所经手费(0.0341‰)与证管费(0.02‰)合并为规费单独收取；全佣模式已含在佣金内
+    regulatory_fee = ZERO
+    if not fee_profile.commission_includes_regulatory and fee_profile.regulatory_fee_rate > ZERO:
+        regulatory_fee = _quantize_cent(gross_amount * fee_profile.regulatory_fee_rate)
 
     transfer_fee = _quantize_cent(gross_amount * fee_profile.transfer_fee_rate)
     stamp_duty = ZERO
@@ -65,4 +70,5 @@ def estimate_trade_fee(
         commission=commission,
         stamp_duty=stamp_duty,
         transfer_fee=transfer_fee,
+        regulatory_fee=regulatory_fee,
     )

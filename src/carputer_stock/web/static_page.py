@@ -1,17 +1,17 @@
 """局域网 Web 管理后台单页 HTML/CSS/JS 资源（零前端构建依赖）。
 
-职责：提供 Mac 与手机浏览器自适应的持仓看板、记买卖成交（自动算税费）、快照校准、
-      券商表导入、截图 OCR 草稿核对与费率备份界面。
+职责：提供 Mac 与手机浏览器自适应的持仓看板、自选股分组管理、记买卖成交、
+      快照校准、多模式 AI 截图解析（交易流水/持仓/自选）、AI 接口配置与费率备份界面。
 边界：纯静态前端页面模板，通过同源 /api/* 与本地后端通信。
 """
 
 
-INDEX_HTML = """<!doctype html>
+INDEX_HTML = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>carputerStock 持仓管理后台</title>
+  <title>carputerStock 持仓与自选管理后台</title>
   <style>
     :root {
       --bg: #0c1018;
@@ -32,7 +32,7 @@ INDEX_HTML = """<!doctype html>
       color: var(--text);
       line-height: 1.45;
     }
-    .wrap { max-width: 1020px; margin: 0 auto; padding: 14px; }
+    .wrap { max-width: 1060px; margin: 0 auto; padding: 14px; }
     .topbar {
       display: flex;
       flex-wrap: wrap;
@@ -52,6 +52,7 @@ INDEX_HTML = """<!doctype html>
       margin-left: 6px;
     }
     .badge.warn { color: var(--warn); }
+    .badge.accent { color: var(--accent); border: 1px solid #0ea5e955; }
     .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .grid {
       display: grid;
@@ -86,10 +87,14 @@ INDEX_HTML = """<!doctype html>
     table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
     th, td { padding: 8px 6px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
     th:first-child, td:first-child { text-align: left; }
+    th.sortable { cursor: pointer; user-select: none; }
+    th.sortable:hover { color: var(--accent); }
+    th.sortable.active { color: var(--accent); }
+    .sort-arrow { font-size: 10px; margin-left: 3px; opacity: 0.7; }
     .table-wrap { overflow-x: auto; }
     .form-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
       gap: 10px;
       margin-bottom: 10px;
     }
@@ -103,6 +108,7 @@ INDEX_HTML = """<!doctype html>
       font-size: 14px;
       width: 100%;
     }
+    input[type="checkbox"] { width: auto; }
     button.primary {
       background: var(--accent);
       color: #082f49;
@@ -121,12 +127,80 @@ INDEX_HTML = """<!doctype html>
       cursor: pointer;
       font-size: 12px;
     }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .pill-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; align-items: center; }
+    .chk-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      font-size: 12px;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .grp-tags { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-start; white-space: normal; max-width: 240px; }
+    .grp-tag {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 11px;
+      background: #1e293b;
+      color: var(--accent);
+      border: 1px solid #38bdf833;
+    }
     .msg { margin-top: 8px; font-size: 13px; min-height: 18px; }
     .msg.err { color: var(--up); }
     .msg.ok { color: var(--down); }
     .diff-ADD { color: var(--down); font-weight: 700; }
     .diff-UPDATE { color: var(--warn); font-weight: 700; }
     .diff-REMOVE { color: var(--up); font-weight: 700; }
+    .dup-row { opacity: 0.62; background: #1e293b66; }
+    .act-pill {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .act-BUY { background: #ef444422; color: #f87171; border: 1px solid #ef444455; }
+    .act-SELL { background: #22c55e22; color: #4ade80; border: 1px solid #22c55e55; }
+    .act-CASH_IN { background: #38bdf822; color: #38bdf8; border: 1px solid #38bdf855; }
+    .act-CASH_OUT { background: #facc1522; color: #facc15; border: 1px solid #facc1555; }
+    .paste-zone {
+      border: 1px dashed var(--border);
+      border-radius: 8px;
+      background: #0f172a;
+      padding: 12px;
+      margin-bottom: 10px;
+      outline: none;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .paste-zone:focus,
+    .paste-zone.dragover {
+      border-color: var(--accent);
+      background: #132036;
+    }
+    .paste-hint { font-size: 12px; color: var(--muted); }
+    .paste-preview {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-top: 8px;
+    }
+    .paste-preview img {
+      max-height: 96px;
+      max-width: 180px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      object-fit: contain;
+      background: #020617;
+    }
+    .paste-meta { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+    hr.sep { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
   </style>
 </head>
 <body>
@@ -138,7 +212,7 @@ INDEX_HTML = """<!doctype html>
         <span id="healthBadge" class="badge">-</span>
       </div>
       <div class="toolbar">
-        <input id="pinInput" type="password" placeholder="写入 PIN (若已设置)" style="width:155px;padding:6px 8px;" />
+        <input id="pinInput" type="password" placeholder="输入写入 PIN" autocomplete="off" data-1p-ignore="true" data-lpignore="true" disabled style="display:none;width:140px;padding:6px 8px;" />
         <button class="ghost" onclick="togglePrivacy()">脱敏</button>
         <button class="ghost" onclick="triggerRefresh()">立即刷新行情</button>
       </div>
@@ -146,14 +220,14 @@ INDEX_HTML = """<!doctype html>
 
     <div class="grid">
       <div class="card">
-        <div class="label">当日盈亏（固定日初分母）</div>
+        <div class="label">当日盈亏</div>
         <div id="dailyPnl" class="value">--</div>
         <div id="dailyRate" class="sub">--</div>
       </div>
       <div class="card">
         <div class="label">总资产</div>
         <div id="totalAsset" class="value">--</div>
-        <div id="cashInfo" class="sub">可用 --</div>
+        <div id="cashInfo" class="sub">可用 -- · 仓位 --</div>
       </div>
       <div class="card">
         <div class="label">持仓浮盈（移动加权均价）</div>
@@ -161,9 +235,9 @@ INDEX_HTML = """<!doctype html>
         <div id="holdRate" class="sub">--</div>
       </div>
       <div class="card">
-        <div class="label">实时仓位 & 累计落袋</div>
-        <div id="posRatio" class="value">--</div>
-        <div id="realizedInfo" class="sub">已实现 --</div>
+        <div class="label">累计总盈亏（净值法）</div>
+        <div id="cumPnl" class="value">--</div>
+        <div id="realizedInfo" class="sub">已落袋 --</div>
       </div>
     </div>
 
@@ -172,17 +246,17 @@ INDEX_HTML = """<!doctype html>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr>
-              <th>证券</th>
-              <th>现价</th>
-              <th>涨跌幅</th>
-              <th>当日盈亏</th>
-              <th>持仓均价</th>
-              <th>摊薄保本</th>
-              <th>持仓浮盈</th>
-              <th>已实现</th>
-              <th>股数</th>
-              <th>仓位</th>
+            <tr id="posHead">
+              <th class="sortable" data-key="name" data-type="text" onclick="togglePosSort(this)">证券<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="last_price" data-type="num" onclick="togglePosSort(this)">现价<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="change_percent" data-type="num" onclick="togglePosSort(this)">涨跌幅<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="daily_pnl" data-alt-key="daily_pnl_rate" data-type="num" onclick="togglePosSort(this)">当日盈亏<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="avg_cost_price" data-type="num" onclick="togglePosSort(this)">持仓均价<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="diluted_cost_price" data-type="num" onclick="togglePosSort(this)">摊薄保本<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="holding_pnl" data-alt-key="holding_pnl_rate" data-type="num" onclick="togglePosSort(this)">持仓浮盈<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="realized_pnl_cum" data-type="num" onclick="togglePosSort(this)">已实现<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="quantity" data-type="num" onclick="togglePosSort(this)">股数<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="weight_ratio" data-type="num" onclick="togglePosSort(this)">仓位<span class="sort-arrow"></span></th>
             </tr>
           </thead>
           <tbody id="posBody"></tbody>
@@ -190,17 +264,45 @@ INDEX_HTML = """<!doctype html>
       </div>
     </div>
 
+    <div id="clearedCard" class="card" style="margin-top:10px;">
+      <div class="topbar" style="margin-bottom:0;">
+        <div>
+          <span class="label" style="font-size:13px;color:var(--text);font-weight:700;">历史已清仓股票（已落袋复盘）</span>
+          <span id="clearedSummary" class="badge">加载中</span>
+        </div>
+        <button id="clearedToggleBtn" class="ghost" onclick="toggleClearedCollapse()">展开</button>
+      </div>
+      <div id="clearedTableWrap" class="table-wrap" style="display:none;margin-top:8px;">
+        <table>
+          <thead>
+            <tr id="clearedHead">
+              <th class="sortable" data-key="name" data-type="text" onclick="toggleClearedSort(this)">证券<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="last_sell_date" data-type="text" onclick="toggleClearedSort(this)">清仓日期<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="avg_buy_price" data-type="num" onclick="toggleClearedSort(this)">买入均价<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="avg_sell_price" data-type="num" onclick="toggleClearedSort(this)">卖出均价<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="realized_pnl" data-alt-key="realized_pnl_rate" data-type="num" onclick="toggleClearedSort(this)">已实现盈亏<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="total_fees" data-type="num" onclick="toggleClearedSort(this)">累计费用<span class="sort-arrow"></span></th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="clearedBody"></tbody>
+        </table>
+      </div>
+    </div>
+
     <div class="tabs">
       <button class="tab-btn active" onclick="switchTab('trade', this)">记一笔买卖</button>
+      <button class="tab-btn" onclick="switchTab('activity', this)">成交与资金流水</button>
+      <button class="tab-btn" onclick="switchTab('watchlist', this)">自选股 & 分组</button>
+      <button class="tab-btn" onclick="switchTab('import', this)">AI 识图 / 导表</button>
       <button class="tab-btn" onclick="switchTab('calibrate', this)">持仓快照校准</button>
-      <button class="tab-btn" onclick="switchTab('import', this)">导表 / 截图OCR</button>
-      <button class="tab-btn" onclick="switchTab('settings', this)">费率模板 & 备份</button>
+      <button class="tab-btn" onclick="switchTab('settings', this)">AI接口 / 费率 / 设置</button>
     </div>
 
     <div id="panel-trade" class="card panel active">
       <div class="label" style="margin-bottom:8px;">只需输入代码、成交价、股数，系统按费率模板自动预填总费用（可手工覆写）</div>
       <div class="form-grid">
-        <label class="field">证券代码<input id="tSymbol" placeholder="如 600519 或 510300" oninput="previewFee()" /></label>
+        <label class="field">证券代码<input id="tSymbol" placeholder="如 600519 或 589560" oninput="previewFee()" /></label>
         <label class="field">方向
           <select id="tSide" onchange="previewFee()">
             <option value="BUY">买入</option>
@@ -214,12 +316,223 @@ INDEX_HTML = """<!doctype html>
       </div>
       <div id="feePreview" class="sub" style="margin-bottom:8px;">费用预估：请输入代码、成交价与股数</div>
       <button class="primary" onclick="submitTrade()">提交成交</button>
-      <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
+      <hr class="sep" />
       <div class="form-grid">
-        <label class="field">银证转账金额(正为转入，负为转出)<input id="transferAmt" type="number" step="0.01" placeholder="例如 10000 或 -5000" /></label>
+        <label class="field">银证转账金额(正为转入，负为转出)<input id="transferAmt" type="number" step="0.01" placeholder="例如 50000 或 -5000" /></label>
+        <label class="field">转账备注(可选)<input id="transferNote" placeholder="例如 招行转入 / 盈利提取" /></label>
       </div>
       <button class="ghost" onclick="submitTransfer()">记录银证转账</button>
       <div id="tradeMsg" class="msg"></div>
+    </div>
+
+    <div id="panel-activity" class="card panel">
+      <div class="label" style="margin-bottom:8px;">买卖成交与银证转账历史流水（SQLite 索引分页查询，按时间倒序）</div>
+      <div class="form-grid">
+        <label class="field">流水类型
+          <select id="logActionFilter" onchange="loadActivityLog(1)">
+            <option value="">全部记录</option>
+            <option value="TRADE">仅买卖成交</option>
+            <option value="TRANSFER">仅银证转账</option>
+            <option value="BUY">买入 (BUY)</option>
+            <option value="SELL">卖出 (SELL)</option>
+            <option value="CASH_IN">银证转入</option>
+            <option value="CASH_OUT">银证转出</option>
+          </select>
+        </label>
+        <label class="field">代码或名称筛选
+          <input id="logSymbolFilter" placeholder="如 600519 或 茅台" onkeydown="if(event.key==='Enter')loadActivityLog(1)" />
+        </label>
+        <label class="field">起始日期<input id="logDateFrom" type="date" onchange="loadActivityLog(1)" /></label>
+        <label class="field">结束日期<input id="logDateTo" type="date" onchange="loadActivityLog(1)" /></label>
+        <label class="field">每页显示行数
+          <select id="logPageSize" onchange="loadActivityLog(1)">
+            <option value="25" selected>25 行/页</option>
+            <option value="50">50 行/页</option>
+            <option value="100">100 行/页</option>
+            <option value="200">200 行/页</option>
+          </select>
+        </label>
+      </div>
+      <div class="pill-row">
+        <button class="primary" onclick="loadActivityLog(1)">查询流水</button>
+        <button class="ghost" onclick="resetActivityFilter()">重置筛选</button>
+        <span id="logSummary" class="sub">加载中...</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>日期 / 时间</th>
+              <th style="text-align:left;">类型</th>
+              <th style="text-align:left;">证券 / 说明</th>
+              <th>股数</th>
+              <th>成交价</th>
+              <th>成交/转账金额</th>
+              <th>费用</th>
+            </tr>
+          </thead>
+          <tbody id="activityLogBody"></tbody>
+        </table>
+      </div>
+      <div class="pill-row" style="margin-top:10px;margin-bottom:0;justify-content:flex-end;">
+        <button id="logPrevBtn" class="ghost" onclick="stepActivityPage(-1)">上一页</button>
+        <span id="logPageInfo" class="sub">1 / 1</span>
+        <button id="logNextBtn" class="ghost" onclick="stepActivityPage(1)">下一页</button>
+      </div>
+    </div>
+
+    <div id="panel-watchlist" class="card panel">
+      <div class="label" style="margin-bottom:8px;">自选股分组管理（支持一只股票同时归属多个分组；Zero 按 3 进入自选页、按 G 切换分组）</div>
+      <div id="wlGroupPills" class="pill-row"></div>
+      <div class="form-grid">
+        <label class="field">新建/重命名分组名称<input id="wlNewGroupName" placeholder="如：AI算力 / 红利ETF / 待建仓" /></label>
+        <label class="field">手动添加自选股（支持逗号/空格批量填多个代码）
+          <input id="wlBatchCodes" placeholder="例如 600519 300750 589560" />
+        </label>
+        <label class="field">备注(可选)<input id="wlNote" placeholder="如：回调关注" /></label>
+      </div>
+      <div class="label" style="margin-bottom:6px;">选择加入的目标分组（可多选，一只股票可同时属于多个分组）：</div>
+      <div id="wlAddGroupChecks" class="pill-row"></div>
+      <div class="pill-row">
+        <button class="ghost" onclick="createWatchlistGroup()">+ 新建分组</button>
+        <button class="ghost" onclick="renameCurrentGroup()">重命名当前组</button>
+        <button class="ghost" onclick="deleteCurrentGroup()">删除当前组</button>
+        <button class="primary" onclick="addManualWatchlist()">添加到已选分组</button>
+      </div>
+      <div id="wlItemGroupEditor" class="card" style="display:none;margin:10px 0;background:#0f172a;">
+        <div id="wlEditorTitle" class="label" style="color:var(--accent);margin-bottom:8px;">编辑分组归属</div>
+        <div id="wlEditorChecks" class="pill-row"></div>
+        <div class="pill-row" style="margin-bottom:0;">
+          <button class="primary" onclick="saveItemGroups()">保存多分组归属</button>
+          <button class="ghost" onclick="closeItemGroupEditor()">取消</button>
+        </div>
+      </div>
+      <div class="table-wrap" style="margin-top:8px;">
+        <table>
+          <thead>
+            <tr id="wlHead">
+              <th class="sortable" data-key="name" data-type="text" onclick="toggleWlSort(this)">证券<span class="sort-arrow"></span></th>
+              <th style="text-align:left;">所属分组</th>
+              <th class="sortable" data-key="is_held" data-type="num" onclick="toggleWlSort(this)">状态<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="last_price" data-type="num" onclick="toggleWlSort(this)">现价<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="change_percent" data-type="num" onclick="toggleWlSort(this)">涨跌幅<span class="sort-arrow"></span></th>
+              <th class="sortable" data-key="note" data-type="text" onclick="toggleWlSort(this)">备注<span class="sort-arrow"></span></th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="wlBody"></tbody>
+        </table>
+      </div>
+      <hr class="sep" />
+      <div class="label" style="margin-bottom:8px;">自选股分组 JSON 批量导入 / 导出（仅更新自选股与分组，绝不影响持仓与资金）</div>
+      <div class="pill-row">
+        <input id="wlJsonFile" type="file" accept=".json" style="width:auto;" />
+        <select id="wlImportMode" style="width:auto;">
+          <option value="false">合并导入（保留现有分组并去重）</option>
+          <option value="true">替换全部自选分组（保留持仓与资金）</option>
+        </select>
+        <button class="primary" onclick="importWatchlistJson()">导入自选 JSON</button>
+        <a href="/api/watchlist/export" download="watchlist_groups.json"><button class="ghost" type="button">导出自选 JSON</button></a>
+      </div>
+      <div id="wlMsg" class="msg"></div>
+    </div>
+
+    <div id="panel-import" class="card panel">
+      <div class="label" style="margin-bottom:8px;">AI 自动解析图片（支持交易流水截图、持仓截图、自选股截图；请先在「设置」页配置 OpenRouter 等视觉接口）</div>
+      <div class="form-grid">
+        <label class="field">截图识别类型
+          <select id="ocrMode" onchange="toggleOcrTargetGroup()">
+            <option value="trades">交易流水 / 交割单截图（自动反算精确手续费）</option>
+            <option value="holdings">持仓汇总截图（生成差异 Diff 校准）</option>
+            <option value="watchlist">自选股列表截图（导入指定自选分组）</option>
+          </select>
+        </label>
+        <label class="field" id="ocrGroupWrap" style="display:none;">导入目标自选分组
+          <select id="ocrTargetGroup"></select>
+        </label>
+        <label class="field">选择截图图片（或直接下方粘贴）
+          <input id="ocrFile" type="file" accept="image/*" onchange="onOcrFileInputChange(event)" />
+        </label>
+      </div>
+      <div id="ocrPasteZone" class="paste-zone" tabindex="0">
+        <div id="ocrPasteHint" class="paste-hint">支持直接按 Cmd+V / Ctrl+V 粘贴剪贴板截图，或将图片拖入此区域（无需先保存成文件）</div>
+        <div id="ocrPreviewWrap" class="paste-preview" style="display:none;">
+          <img id="ocrPreviewImg" alt="待识别截图预览" />
+          <div class="paste-meta">
+            <div id="ocrImageInfo" class="sub"></div>
+            <button class="ghost" type="button" onclick="clearOcrImage()">清除图片</button>
+          </div>
+        </div>
+      </div>
+      <div class="pill-row">
+        <button id="ocrSubmitBtn" class="primary" onclick="uploadOcrImage()">AI 自动解析截图</button>
+        <button id="ocrReadClipboardBtn" class="ghost" type="button" style="display:none;" onclick="readClipboardImage()">从剪贴板读取</button>
+        <span id="ocrStatusHint" class="sub"></span>
+      </div>
+
+      <div id="tradesDraftArea" style="display:none;margin-top:12px;">
+        <div class="label" style="margin-bottom:6px;">识别出的交易流水草稿（已自动过滤配号/逆回购并反算手续费，可勾选核对）</div>
+        <div id="tradesWarnings" class="sub" style="color:var(--warn);margin-bottom:6px;"></div>
+        <div class="form-grid">
+          <label class="field">入账方式
+            <select id="batchResetMode">
+              <option value="false" selected>追加记入当前账本（默认·日常增量成交）</option>
+              <option value="true">清空原持仓与历史，仅按此流水从头重算（慎用）</option>
+            </select>
+          </label>
+          <label class="field">末行可用资金校准(留空按流水推算)
+            <input id="batchFinalCash" type="number" step="0.01" placeholder="自动识别末行本次金额" />
+          </label>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>选</th><th>日期</th><th>操作</th><th>状态</th><th>代码</th><th>名称</th><th>股数</th><th>均价</th><th>费用/金额</th></tr>
+            </thead>
+            <tbody id="tradesDraftBody"></tbody>
+          </table>
+        </div>
+        <div style="margin-top:10px;">
+          <button class="primary" onclick="applyTradesBatch()">确认勾选记录并批量入账</button>
+        </div>
+      </div>
+
+      <div id="holdingsDraftArea" style="display:none;margin-top:12px;">
+        <div class="label" style="margin-bottom:6px;">持仓草稿与当前账本差异（请核对后再确认覆盖）</div>
+        <div id="draftWarnings" class="sub" style="color:var(--warn);margin-bottom:6px;"></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>变更</th><th>代码</th><th>名称</th><th>原股数</th><th>新股数</th><th>原均价</th><th>新均价</th></tr></thead>
+            <tbody id="draftBody"></tbody>
+          </table>
+        </div>
+        <div style="margin-top:10px;">
+          <button class="primary" onclick="applyPendingHoldingsDraft()">确认无误，应用到账本</button>
+        </div>
+      </div>
+
+      <div id="wlDraftArea" style="display:none;margin-top:12px;">
+        <div class="label" style="margin-bottom:6px;">识别出的自选股草稿（核对后一键加入所选分组）</div>
+        <div id="wlDraftWarnings" class="sub" style="color:var(--warn);margin-bottom:6px;"></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>选</th><th>代码</th><th>名称</th><th>类型</th></tr></thead>
+            <tbody id="wlDraftBody"></tbody>
+          </table>
+        </div>
+        <div style="margin-top:10px;">
+          <button class="primary" onclick="applyWatchlistDraft()">确认导入到自选分组</button>
+        </div>
+      </div>
+
+      <hr class="sep" />
+      <div class="form-grid">
+        <label class="field">或导入长江证券汇智版 / 同花顺 CSV/TSV 持仓导出表
+          <input id="brokerFile" type="file" accept=".csv,.tsv,.txt" />
+        </label>
+      </div>
+      <button class="ghost" onclick="uploadBrokerFile()">解析持仓导出表</button>
+      <div id="importMsg" class="msg"></div>
     </div>
 
     <div id="panel-calibrate" class="card panel">
@@ -230,55 +543,88 @@ INDEX_HTML = """<!doctype html>
         <label class="field">昨收总资产基准(可选)<input id="cPrevAsset" type="number" step="0.01" placeholder="留空保持当前" /></label>
       </div>
       <div id="calRows"></div>
-      <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;">
+      <div class="pill-row" style="margin-top:8px;">
         <button class="ghost" onclick="addCalRow()">+ 添加持仓行</button>
         <button class="primary" onclick="submitCalibrate()">保存校准快照</button>
       </div>
       <div id="calMsg" class="msg"></div>
     </div>
 
-    <div id="panel-import" class="card panel">
-      <div class="form-grid">
-        <label class="field">导入长江证券汇智版/同花顺 CSV/TSV 持仓表
-          <input id="brokerFile" type="file" accept=".csv,.tsv,.txt" />
-        </label>
-        <label class="field">上传长江e号持仓截图（需配置 OCR 接口）
-          <input id="ocrFile" type="file" accept="image/*" />
-        </label>
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="ghost" onclick="uploadBrokerFile()">解析持仓导出表</button>
-        <button class="ghost" onclick="uploadOcrImage()">识别持仓截图</button>
-      </div>
-      <div id="draftArea" style="margin-top:12px;display:none;">
-        <div class="label" style="margin-bottom:6px;">识别草稿与当前账本差异（请人工核对后再点击确认覆盖）</div>
-        <div id="draftWarnings" class="sub" style="color:var(--warn);margin-bottom:6px;"></div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>变更</th><th>代码</th><th>名称</th><th>原股数</th><th>新股数</th><th>原均价</th><th>新均价</th></tr></thead>
-            <tbody id="draftBody"></tbody>
-          </table>
-        </div>
-        <div style="margin-top:10px;">
-          <button class="primary" onclick="applyPendingDraft()">确认无误，应用到账本</button>
-        </div>
-      </div>
-      <div id="importMsg" class="msg"></div>
-    </div>
-
     <div id="panel-settings" class="card panel">
-      <div class="label" style="margin-bottom:8px;">长江证券个人费率模板（设置一次后，记买卖自动预填总费用）</div>
+      <div class="label" style="margin-bottom:8px;">AI 视觉解析接口配置（保存于设备本地 config/local.json，绝不随账本导出）</div>
+      <div class="pill-row">
+        <button class="ghost" type="button" onclick="applyOcrPreset('openrouter')">一键填入 OpenRouter（推荐识图）</button>
+        <button class="ghost" type="button" onclick="applyOcrPreset('deepseek')">填入 DeepSeek 端点</button>
+        <button class="ghost" type="button" onclick="applyOcrPreset('custom')">自定义 OpenAI 兼容</button>
+      </div>
+      <div class="sub" style="margin-bottom:8px;">提示：图片自动解析需要支持多模态视觉的模型（如 OpenRouter 的 <code>google/gemini-2.5-flash</code>、<code>openai/gpt-4o-mini</code> 或 <code>qwen/qwen2.5-vl-72b-instruct</code>；DeepSeek 官方纯文本模型暂不支持直接传图）。</div>
       <div class="form-grid">
-        <label class="field">股票佣金率(如 0.00015=万1.5)<input id="fStockRate" step="0.00001" /></label>
-        <label class="field">股票最低佣金(元，免5填0)<input id="fStockMin" step="0.01" /></label>
-        <label class="field">ETF 佣金率<input id="fEtfRate" step="0.00001" /></label>
-        <label class="field">ETF 最低佣金(元)<input id="fEtfMin" step="0.01" /></label>
+        <label class="field">API Endpoint URL<input id="oEndpoint" placeholder="https://openrouter.ai/api/v1/chat/completions" /></label>
+        <label class="field">模型名称 Model<input id="oModel" placeholder="google/gemini-2.5-flash" /></label>
+        <label class="field">API Key（已保存时留空保持不变）<input id="oApiKey" type="password" autocomplete="new-password" data-1p-ignore="true" placeholder="sk-or-v1-..." /></label>
+        <label class="field">超时(秒)<input id="oTimeout" type="number" min="5" max="120" value="30" /></label>
+      </div>
+      <button class="primary" onclick="saveOcrConfig()">保存 AI 视觉接口配置</button>
+
+      <hr class="sep" />
+      <div class="label" style="margin-bottom:8px;">运行策略、自动息屏与定时开关屏（即时生效；开启定时后，亮屏时段内保持常亮，时段外无操作按息屏超时自动关屏）</div>
+      <div class="form-grid">
+        <label class="field">盘中行情刷新间隔(秒，推荐 2.5~4)<input id="sTradingPoll" type="number" step="0.5" min="1" max="60" /></label>
+        <label class="field">休市行情刷新间隔(秒，默认 60)<input id="sIdlePoll" type="number" step="5" min="5" max="600" /></label>
+        <label class="field">无操作自动关屏(秒，0=关闭，如 300)<input id="sScreenOffIdle" type="number" step="30" min="0" max="86400" /></label>
+        <label class="field">定时自动开关屏
+          <select id="sScreenScheduleEnabled">
+            <option value="false">关闭</option>
+            <option value="true">开启（按设定时刻自动亮屏/关屏）</option>
+          </select>
+        </label>
+        <label class="field">自动亮屏时间(如开盘前 09:10)<input id="sScreenWakeTime" type="time" value="09:10" /></label>
+        <label class="field">自动关屏时间(如休市后 15:30)<input id="sScreenSleepTime" type="time" value="15:30" /></label>
+        <label class="field">定时开关屏生效日期
+          <select id="sScreenTradingOnly">
+            <option value="true">仅工作日/交易日（周末不自动亮屏）</option>
+            <option value="false">每天</option>
+          </select>
+        </label>
+        <label class="field">正常/唤醒亮度(10~100%)<input id="sBacklightActive" type="number" min="10" max="100" /></label>
+        <label class="field">盘后自动调暗（不完全关屏）
+          <select id="sBacklightTakeover">
+            <option value="false">关闭</option>
+            <option value="true">开启（收盘无操作后降为调暗亮度）</option>
+          </select>
+        </label>
+        <label class="field">盘后调暗亮度(0=息屏)<input id="sBacklightDim" type="number" min="0" max="100" /></label>
+        <label class="field">收盘无操作调暗超时(秒)<input id="sBacklightTimeout" type="number" min="10" max="3600" /></label>
+      </div>
+      <button class="primary" onclick="saveRuntimeSettings()">保存运行与屏幕电源设置</button>
+
+      <hr class="sep" />
+      <div class="label" style="margin-bottom:8px;">长江证券个人费率模板（参考长江证券 2025-07-04 费用公示，记买卖自动预填总费用）</div>
+      <div class="form-grid">
+        <label class="field">股票佣金率(如 0.0002154)<input id="fStockRate" step="0.0000001" /></label>
+        <label class="field">股票最低佣金(元，起点5)<input id="fStockMin" step="0.01" /></label>
+        <label class="field">ETF 佣金率<input id="fEtfRate" step="0.0000001" /></label>
+        <label class="field">ETF 最低佣金(元，起点5)<input id="fEtfMin" step="0.01" /></label>
         <label class="field">卖出印花税率(默认 0.0005)<input id="fStampRate" step="0.00001" /></label>
         <label class="field">过户费率(默认 0.00001)<input id="fTransferRate" step="0.000001" /></label>
+        <label class="field">佣金口径（全佣 vs 净佣）
+          <select id="fInclReg">
+            <option value="true">全佣模式（佣金已含经手费+证管费）</option>
+            <option value="false">净佣模式（另收规费 0.0541‰）</option>
+          </select>
+        </label>
+        <label class="field">规费率(经手0.0341‰+证管0.02‰)<input id="fRegRate" step="0.0000001" /></label>
       </div>
       <button class="primary" onclick="saveFeeProfile()">保存费率模板</button>
-      <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+
+      <hr class="sep" />
+      <div class="label" style="margin-bottom:8px;">账本完整备份与恢复（推荐 SQLite 单文件备份；同时兼容 JSON 完整导入导出）</div>
+      <div id="dbBackupRow" class="pill-row">
+        <a href="/api/export/db" download="ledger_backup.db"><button class="primary" type="button">下载 SQLite 单文件备份 (.db)</button></a>
+        <input id="dbRestoreFile" type="file" accept=".db,.sqlite,.sqlite3" style="width:auto;" />
+        <button class="ghost" onclick="restoreDbBackup()">恢复 SQLite 备份</button>
+      </div>
+      <div class="pill-row">
         <a href="/api/export" download="ledger_backup.json"><button class="ghost" type="button">下载 JSON 完整备份</button></a>
         <input id="jsonRestoreFile" type="file" accept=".json" style="width:auto;" />
         <button class="ghost" onclick="restoreJsonBackup()">恢复 JSON 备份</button>
@@ -288,9 +634,113 @@ INDEX_HTML = """<!doctype html>
   </div>
 
   <script>
+    const MAX_OCR_IMAGE_BYTES = 10 * 1024 * 1024;
     let privacyMode = false;
-    let pendingDraft = null;
+    let latestSnapshot = null;
     let latestLedger = null;
+    let activeWatchlistGroupId = "__ALL__";
+    let selectedAddGroupIds = new Set();
+    let wlGroupSignature = "";
+    let editingWlSymbol = null;
+    let pendingHoldingsDraft = null;
+    let pendingTradesDraft = null;
+    let pendingWatchlistDraft = null;
+    let pendingOcrImageFile = null;
+    let pendingOcrPreviewUrl = "";
+    let isOcrSubmitting = false;
+    let posSort = { key: "weight_ratio", type: "num", dir: -1 };
+    let wlSort = { key: "change_percent", type: "num", dir: -1 };
+    let clearedSort = { key: "last_sell_date", type: "text", dir: -1 };
+    let latestClearedData = null;
+    let clearedCollapsed = true;
+    let activityPage = 1;
+    let activityTotalPages = 1;
+
+    function escapeHtml(raw) {
+      return String(raw ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function sortItems(list, state) {
+      const copied = list.slice();
+      if (!state.key) {
+        return copied;
+      }
+      copied.sort((a, b) => {
+        if (state.type === "text") {
+          const sa = String(a[state.key] || "");
+          const sb = String(b[state.key] || "");
+          return sa.localeCompare(sb, "zh-CN") * state.dir;
+        }
+        const na = Number(a[state.key] || 0);
+        const nb = Number(b[state.key] || 0);
+        return (na - nb) * state.dir;
+      });
+      return copied;
+    }
+
+    function updateSortHeaderIcons(rowId, state) {
+      const row = document.getElementById(rowId);
+      if (!row) {
+        return;
+      }
+      row.querySelectorAll("th.sortable").forEach((th) => {
+        const arrow = th.querySelector(".sort-arrow");
+        const primaryKey = th.dataset.key;
+        const altKey = th.dataset.altKey || "";
+        const isPrimary = primaryKey === state.key;
+        const isAlt = Boolean(altKey) && altKey === state.key;
+        const isActive = isPrimary || isAlt;
+        th.classList.toggle("active", isActive);
+        if (arrow) {
+          if (!isActive) {
+            arrow.textContent = "";
+          } else if (altKey) {
+            const prefix = isAlt ? "%" : "额";
+            arrow.textContent = prefix + (state.dir < 0 ? "▼" : "▲");
+          } else {
+            arrow.textContent = state.dir < 0 ? "▼" : "▲";
+          }
+        }
+      });
+    }
+
+    function togglePosSort(th) {
+      const primaryKey = th.dataset.key;
+      const altKey = th.dataset.altKey || "";
+      const type = th.dataset.type || "num";
+      if (altKey) {
+        // 双维度列（当日盈亏 / 持仓浮盈）：金额降序 -> 金额升序 -> 百分比降序 -> 百分比升序 循环切换
+        if (posSort.key === primaryKey && posSort.dir < 0) {
+          posSort = { key: primaryKey, type, dir: 1 };
+        } else if (posSort.key === primaryKey && posSort.dir > 0) {
+          posSort = { key: altKey, type, dir: -1 };
+        } else if (posSort.key === altKey && posSort.dir < 0) {
+          posSort = { key: altKey, type, dir: 1 };
+        } else {
+          posSort = { key: primaryKey, type, dir: -1 };
+        }
+      } else if (posSort.key === primaryKey) {
+        posSort.dir = -posSort.dir;
+      } else {
+        posSort = { key: primaryKey, type, dir: type === "text" ? 1 : -1 };
+      }
+      renderPositionsView();
+    }
+
+    function toggleWlSort(th) {
+      const key = th.dataset.key;
+      const type = th.dataset.type || "num";
+      if (wlSort.key === key) {
+        wlSort.dir = -wlSort.dir;
+      } else {
+        wlSort = { key, type, dir: type === "text" ? 1 : -1 };
+      }
+      renderWatchlistView();
+    }
 
     function authHeaders() {
       const pin = document.getElementById("pinInput").value.trim();
@@ -313,6 +763,17 @@ INDEX_HTML = """<!doctype html>
       return (n < 0 ? "-" : "") + absStr;
     }
 
+    function fmtQty(v, suffix) {
+      if (privacyMode) {
+        return "****";
+      }
+      const n = Number(v || 0);
+      if (n <= 0) {
+        return "-";
+      }
+      return String(n) + (suffix || "");
+    }
+
     function fmtPct(v, signed) {
       const n = Number(v || 0) * 100;
       const prefix = signed && n > 0 ? "+" : "";
@@ -333,6 +794,10 @@ INDEX_HTML = """<!doctype html>
     function togglePrivacy() {
       privacyMode = !privacyMode;
       loadSnapshot();
+      renderClearedPositionsView();
+      if (document.getElementById("panel-activity").classList.contains("active")) {
+        loadActivityLog(activityPage);
+      }
     }
 
     function switchTab(name, btn) {
@@ -340,14 +805,259 @@ INDEX_HTML = """<!doctype html>
       document.querySelectorAll(".tab-btn").forEach((el) => el.classList.remove("active"));
       document.getElementById("panel-" + name).classList.add("active");
       btn.classList.add("active");
+      if (name === "activity") {
+        loadActivityLog(activityPage);
+      }
       if (name === "calibrate" || name === "settings") {
         loadLedger();
+        loadOcrConfig();
       }
+      if (name === "import") {
+        loadOcrConfig();
+        populateOcrGroupSelect();
+      }
+    }
+
+    function toggleOcrTargetGroup() {
+      const mode = document.getElementById("ocrMode").value;
+      document.getElementById("ocrGroupWrap").style.display = mode === "watchlist" ? "flex" : "none";
+      populateOcrGroupSelect();
+    }
+
+    function populateOcrGroupSelect() {
+      const sel = document.getElementById("ocrTargetGroup");
+      if (!latestSnapshot) {
+        return;
+      }
+      const groups = latestSnapshot.watchlist_groups || [];
+      const prev = sel.value || activeWatchlistGroupId;
+      sel.innerHTML = "";
+      groups.forEach((g) => {
+        const opt = document.createElement("option");
+        opt.value = g.group_id;
+        opt.textContent = g.name;
+        if (g.group_id === prev) {
+          opt.selected = true;
+        }
+        sel.appendChild(opt);
+      });
+    }
+
+    function syncAddGroupCheckboxes(groups, forceResetToActive) {
+      const sig = groups.map((g) => `${g.group_id}:${g.name}`).join("|");
+      const wrap = document.getElementById("wlAddGroupChecks");
+      if (!forceResetToActive && sig === wlGroupSignature && wrap.children.length === groups.length) {
+        return;
+      }
+      wlGroupSignature = sig;
+      const validIds = new Set(groups.map((g) => g.group_id));
+      selectedAddGroupIds = new Set([...selectedAddGroupIds].filter((id) => validIds.has(id)));
+      if (forceResetToActive && activeWatchlistGroupId !== "__ALL__" && validIds.has(activeWatchlistGroupId)) {
+        selectedAddGroupIds = new Set([activeWatchlistGroupId]);
+      } else if (selectedAddGroupIds.size === 0 && groups.length > 0) {
+        const fallback = activeWatchlistGroupId !== "__ALL__" && validIds.has(activeWatchlistGroupId)
+          ? activeWatchlistGroupId
+          : groups[0].group_id;
+        selectedAddGroupIds.add(fallback);
+      }
+
+      wrap.innerHTML = "";
+      groups.forEach((g) => {
+        const label = document.createElement("label");
+        label.className = "chk-pill";
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.value = g.group_id;
+        chk.checked = selectedAddGroupIds.has(g.group_id);
+        chk.onchange = () => {
+          if (chk.checked) {
+            selectedAddGroupIds.add(g.group_id);
+          } else {
+            selectedAddGroupIds.delete(g.group_id);
+          }
+        };
+        label.appendChild(chk);
+        label.appendChild(document.createTextNode(g.name));
+        wrap.appendChild(label);
+      });
+    }
+
+    function buildSymbolGroupsMap(groups) {
+      const map = new Map();
+      groups.forEach((g) => {
+        (g.items || []).forEach((item) => {
+          if (!map.has(item.symbol)) {
+            map.set(item.symbol, []);
+          }
+          map.get(item.symbol).push({ group_id: g.group_id, name: g.name });
+        });
+      });
+      return map;
+    }
+
+    function openItemGroupEditor(symbol, name) {
+      const groups = (latestSnapshot && latestSnapshot.watchlist_groups) || [];
+      const symMap = buildSymbolGroupsMap(groups);
+      const currentIds = new Set((symMap.get(symbol) || []).map((g) => g.group_id));
+      editingWlSymbol = { symbol, name };
+      document.getElementById("wlEditorTitle").textContent = `编辑多分组归属：${name} (${symbol})`;
+      const wrap = document.getElementById("wlEditorChecks");
+      wrap.innerHTML = "";
+      groups.forEach((g) => {
+        const label = document.createElement("label");
+        label.className = "chk-pill";
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.className = "wl-edit-grp-chk";
+        chk.value = g.group_id;
+        chk.checked = currentIds.has(g.group_id);
+        label.appendChild(chk);
+        label.appendChild(document.createTextNode(g.name));
+        wrap.appendChild(label);
+      });
+      document.getElementById("wlItemGroupEditor").style.display = "block";
+    }
+
+    function closeItemGroupEditor() {
+      editingWlSymbol = null;
+      document.getElementById("wlItemGroupEditor").style.display = "none";
+    }
+
+    async function saveItemGroups() {
+      if (!editingWlSymbol) {
+        return;
+      }
+      const chosenIds = [];
+      document.querySelectorAll(".wl-edit-grp-chk").forEach((chk) => {
+        if (chk.checked) {
+          chosenIds.push(chk.value);
+        }
+      });
+      const res = await fetch("/api/watchlist/item-groups", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          symbol: editingWlSymbol.symbol,
+          name: editingWlSymbol.name,
+          group_ids: chosenIds,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMsg("wlMsg", data.message || "更新分组归属失败", true);
+        return;
+      }
+      setMsg("wlMsg", `已更新 ${editingWlSymbol.name} 的分组归属（共 ${chosenIds.length} 个分组）`, false);
+      closeItemGroupEditor();
+      loadSnapshot();
+    }
+
+    function renderWatchlistView() {
+      const groups = (latestSnapshot && latestSnapshot.watchlist_groups) || [];
+      if (
+        activeWatchlistGroupId !== "__ALL__" &&
+        groups.length &&
+        !groups.some((g) => g.group_id === activeWatchlistGroupId)
+      ) {
+        activeWatchlistGroupId = "__ALL__";
+      }
+
+      const symGroupsMap = buildSymbolGroupsMap(groups);
+      const uniqueAllItems = [];
+      const seenAll = new Set();
+      groups.forEach((g) => {
+        (g.items || []).forEach((item) => {
+          if (!seenAll.has(item.symbol)) {
+            seenAll.add(item.symbol);
+            uniqueAllItems.push(item);
+          }
+        });
+      });
+
+      const pills = document.getElementById("wlGroupPills");
+      pills.innerHTML = "";
+      const allBtn = document.createElement("button");
+      allBtn.className = "tab-btn" + (activeWatchlistGroupId === "__ALL__" ? " active" : "");
+      allBtn.textContent = `全部自选 (${uniqueAllItems.length})`;
+      allBtn.onclick = () => {
+        activeWatchlistGroupId = "__ALL__";
+        renderWatchlistView();
+      };
+      pills.appendChild(allBtn);
+
+      groups.forEach((g) => {
+        const btn = document.createElement("button");
+        btn.className = "tab-btn" + (g.group_id === activeWatchlistGroupId ? " active" : "");
+        btn.textContent = `${g.name} (${g.items.length})`;
+        btn.onclick = () => {
+          activeWatchlistGroupId = g.group_id;
+          syncAddGroupCheckboxes(groups, true);
+          renderWatchlistView();
+        };
+        pills.appendChild(btn);
+      });
+
+      syncAddGroupCheckboxes(groups, false);
+
+      let displayItems = uniqueAllItems;
+      if (activeWatchlistGroupId !== "__ALL__") {
+        const activeGroup = groups.find((g) => g.group_id === activeWatchlistGroupId) || { items: [] };
+        displayItems = activeGroup.items || [];
+      }
+      const sortedItems = sortItems(displayItems, wlSort);
+      updateSortHeaderIcons("wlHead", wlSort);
+      const tbody = document.getElementById("wlBody");
+      tbody.innerHTML = "";
+      sortedItems.forEach((item) => {
+        const decimals = item.security_type === "ETF" ? 3 : 2;
+        const itemGroups = symGroupsMap.get(item.symbol) || [];
+        const tagsHtml = itemGroups.map((g) => `<span class="grp-tag">${g.name}</span>`).join("");
+        const safeName = String(item.name || "").replace(/'/g, "");
+        const removeBtn = activeWatchlistGroupId !== "__ALL__"
+          ? ` <button class="ghost" onclick="removeWatchlistItem('${item.symbol}')">移出本组</button>`
+          : "";
+        const tr = document.createElement("tr");
+        tr.innerHTML =
+          `<td><strong>${item.name}</strong><div class="sub">${item.symbol} · ${item.security_type}</div></td>` +
+          `<td style="text-align:left;"><div class="grp-tags">${tagsHtml}</div></td>` +
+          `<td>${item.is_held ? '<span class="badge accent">已持仓</span>' : '<span class="badge">自选</span>'}</td>` +
+          `<td>${Number(item.last_price).toFixed(decimals)}</td>` +
+          `<td class="${dirClass(item.change_percent)}">${fmtPct(item.change_percent, true)}</td>` +
+          `<td>${item.note || "-"}</td>` +
+          `<td><button class="ghost" onclick="openItemGroupEditor('${item.symbol}','${safeName}')">编组</button>${removeBtn}</td>`;
+        tbody.appendChild(tr);
+      });
+      populateOcrGroupSelect();
+    }
+
+    function renderPositionsView() {
+      const positions = (latestSnapshot && latestSnapshot.positions) || [];
+      const sortedPositions = sortItems(positions, posSort);
+      updateSortHeaderIcons("posHead", posSort);
+      const tbody = document.getElementById("posBody");
+      tbody.innerHTML = "";
+      sortedPositions.forEach((p) => {
+        const decimals = p.security_type === "ETF" ? 3 : 2;
+        const tr = document.createElement("tr");
+        tr.innerHTML =
+          `<td><strong>${p.name}</strong><div class="sub">${p.symbol} · ${p.security_type}</div></td>` +
+          `<td>${Number(p.last_price).toFixed(decimals)}</td>` +
+          `<td class="${dirClass(p.change_percent)}">${fmtPct(p.change_percent, true)}</td>` +
+          `<td class="${dirClass(p.daily_pnl)}">${fmtMoney(p.daily_pnl, true)}<div class="sub">${fmtPct(p.daily_pnl_rate, true)}</div></td>` +
+          `<td>${Number(p.avg_cost_price).toFixed(4)}</td>` +
+          `<td style="color:var(--muted)">${Number(p.diluted_cost_price).toFixed(4)}</td>` +
+          `<td class="${dirClass(p.holding_pnl)}">${fmtMoney(p.holding_pnl, true)}<div class="sub">${fmtPct(p.holding_pnl_rate, true)}</div></td>` +
+          `<td class="${dirClass(p.realized_pnl_cum)}">${fmtMoney(p.realized_pnl_cum, true)}</td>` +
+          `<td>${fmtQty(p.quantity)}</td>` +
+          `<td>${fmtPct(p.weight_ratio, false)}</td>`;
+        tbody.appendChild(tr);
+      });
     }
 
     async function loadSnapshot() {
       const res = await fetch("/api/snapshot");
       const data = await res.json();
+      latestSnapshot = data;
       document.getElementById("sessionBadge").textContent = data.session_label + " · " + (data.generated_at || "").slice(11, 19);
       const hb = document.getElementById("healthBadge");
       hb.textContent = data.sync_health + (data.active_source ? " (" + data.active_source + ")" : "");
@@ -359,33 +1069,23 @@ INDEX_HTML = """<!doctype html>
       document.getElementById("dailyRate").textContent = fmtPct(data.daily_pnl_rate, true);
 
       document.getElementById("totalAsset").textContent = fmtMoney(data.total_asset, false);
-      document.getElementById("cashInfo").textContent = "可用 " + fmtMoney(data.cash_available, false);
+      document.getElementById("cashInfo").textContent =
+        "可用 " + fmtMoney(data.cash_available, false) + " · 仓位 " + fmtPct(data.position_ratio, false);
 
       const hEl = document.getElementById("holdPnl");
       hEl.textContent = fmtMoney(data.total_holding_pnl, true);
       hEl.className = "value " + dirClass(data.total_holding_pnl);
       document.getElementById("holdRate").textContent = fmtPct(data.total_holding_pnl_rate, true);
 
-      document.getElementById("posRatio").textContent = fmtPct(data.position_ratio, false);
-      document.getElementById("realizedInfo").textContent = "已实现 " + fmtMoney(data.total_realized_pnl, true);
+      const cEl = document.getElementById("cumPnl");
+      cEl.textContent = fmtMoney(data.total_cum_pnl, true);
+      cEl.className = "value " + dirClass(data.total_cum_pnl);
+      const navStr = Number(data.unit_nav || 1).toFixed(4);
+      document.getElementById("realizedInfo").textContent =
+        fmtPct(data.total_cum_pnl_rate, true) + " · 净值 " + navStr + " · 落袋 " + fmtMoney(data.total_realized_pnl, true);
 
-      const tbody = document.getElementById("posBody");
-      tbody.innerHTML = "";
-      (data.positions || []).forEach((p) => {
-        const tr = document.createElement("tr");
-        tr.innerHTML =
-          `<td><strong>${p.name}</strong><div class="sub">${p.symbol} · ${p.security_type}</div></td>` +
-          `<td>${Number(p.last_price).toFixed(3)}</td>` +
-          `<td class="${dirClass(p.change_percent)}">${fmtPct(p.change_percent, true)}</td>` +
-          `<td class="${dirClass(p.daily_pnl)}">${fmtMoney(p.daily_pnl, true)}<div class="sub">${fmtPct(p.daily_pnl_rate, true)}</div></td>` +
-          `<td>${Number(p.avg_cost_price).toFixed(4)}</td>` +
-          `<td style="color:var(--muted)">${Number(p.diluted_cost_price).toFixed(4)}</td>` +
-          `<td class="${dirClass(p.holding_pnl)}">${fmtMoney(p.holding_pnl, true)}<div class="sub">${fmtPct(p.holding_pnl_rate, true)}</div></td>` +
-          `<td class="${dirClass(p.realized_pnl_cum)}">${fmtMoney(p.realized_pnl_cum, true)}</td>` +
-          `<td>${p.quantity}</td>` +
-          `<td>${fmtPct(p.weight_ratio, false)}</td>`;
-        tbody.appendChild(tr);
-      });
+      renderPositionsView();
+      renderWatchlistView();
     }
 
     async function loadLedger() {
@@ -406,6 +1106,201 @@ INDEX_HTML = """<!doctype html>
       document.getElementById("fEtfMin").value = fp.etf_min_commission;
       document.getElementById("fStampRate").value = fp.stamp_duty_rate;
       document.getElementById("fTransferRate").value = fp.transfer_fee_rate;
+      document.getElementById("fRegRate").value = fp.regulatory_fee_rate ?? "0.0000541";
+      document.getElementById("fInclReg").value = fp.commission_includes_regulatory === false ? "false" : "true";
+
+      const rs = latestLedger.runtime_settings || {};
+      document.getElementById("sTradingPoll").value = rs.trading_poll_seconds ?? 3.0;
+      document.getElementById("sIdlePoll").value = rs.idle_poll_seconds ?? 60.0;
+      document.getElementById("sScreenOffIdle").value = rs.screen_off_idle_seconds ?? 0;
+      document.getElementById("sScreenScheduleEnabled").value = rs.screen_schedule_enabled ? "true" : "false";
+      document.getElementById("sScreenWakeTime").value = rs.screen_wake_time || "09:10";
+      document.getElementById("sScreenSleepTime").value = rs.screen_sleep_time || "15:30";
+      document.getElementById("sScreenTradingOnly").value = rs.screen_schedule_trading_days_only === false ? "false" : "true";
+      document.getElementById("sBacklightTakeover").value = rs.backlight_takeover ? "true" : "false";
+      document.getElementById("sBacklightActive").value = rs.backlight_active_percent ?? 80;
+      document.getElementById("sBacklightDim").value = rs.backlight_dim_percent ?? 15;
+      document.getElementById("sBacklightTimeout").value = rs.backlight_idle_timeout_seconds ?? 300;
+    }
+
+    async function loadOcrConfig() {
+      const res = await fetch("/api/ocr-config");
+      const data = await res.json();
+      const ocr = data.ocr || {};
+      document.getElementById("oEndpoint").value = ocr.endpoint_url || "";
+      document.getElementById("oModel").value = ocr.model || "google/gemini-2.5-flash";
+      document.getElementById("oTimeout").value = ocr.timeout_seconds || 30;
+      document.getElementById("oApiKey").value = "";
+      document.getElementById("oApiKey").placeholder = ocr.has_api_key ? `已保存(${ocr.api_key_masked})，留空不变` : "填写 API Key";
+      const hint = document.getElementById("ocrStatusHint");
+      hint.textContent = ocr.is_configured ? `当前已配置：${ocr.model}` : "尚未配置 AI 视觉接口（请先在「设置」页配置）";
+    }
+
+    function applyOcrPreset(kind) {
+      if (kind === "openrouter") {
+        document.getElementById("oEndpoint").value = "https://openrouter.ai/api/v1/chat/completions";
+        document.getElementById("oModel").value = "google/gemini-2.5-flash";
+      } else if (kind === "deepseek") {
+        document.getElementById("oEndpoint").value = "https://api.deepseek.com/v1/chat/completions";
+        document.getElementById("oModel").value = "deepseek-chat";
+      } else {
+        document.getElementById("oEndpoint").value = "";
+        document.getElementById("oModel").value = "qwen2.5vl";
+      }
+    }
+
+    async function saveOcrConfig() {
+      const payload = {
+        endpoint_url: document.getElementById("oEndpoint").value.trim(),
+        model: document.getElementById("oModel").value.trim(),
+        api_key: document.getElementById("oApiKey").value.trim(),
+        timeout_seconds: document.getElementById("oTimeout").value.trim() || "30",
+      };
+      const res = await fetch("/api/ocr-config", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMsg("settingsMsg", data.message || "保存失败", true);
+        return;
+      }
+      setMsg("settingsMsg", "AI 视觉接口配置已保存并即时生效", false);
+      loadOcrConfig();
+    }
+
+    async function createWatchlistGroup() {
+      const name = document.getElementById("wlNewGroupName").value.trim();
+      if (!name) {
+        setMsg("wlMsg", "请输入分组名称", true);
+        return;
+      }
+      const groupId = "grp_" + Date.now();
+      const res = await fetch("/api/watchlist/groups", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ group_id: groupId, name }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMsg("wlMsg", data.message || "新建失败", true);
+        return;
+      }
+      activeWatchlistGroupId = groupId;
+      document.getElementById("wlNewGroupName").value = "";
+      setMsg("wlMsg", `已新建分组「${name}」`, false);
+      loadSnapshot();
+    }
+
+    async function renameCurrentGroup() {
+      if (activeWatchlistGroupId === "__ALL__") {
+        setMsg("wlMsg", "请先点击选中一个具体分组再重命名", true);
+        return;
+      }
+      const name = document.getElementById("wlNewGroupName").value.trim();
+      if (!name) {
+        setMsg("wlMsg", "请先输入新分组名称", true);
+        return;
+      }
+      const res = await fetch("/api/watchlist/groups", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ group_id: activeWatchlistGroupId, name }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMsg("wlMsg", data.message || "重命名失败", true);
+        return;
+      }
+      document.getElementById("wlNewGroupName").value = "";
+      setMsg("wlMsg", `已重命名为「${name}」`, false);
+      loadSnapshot();
+    }
+
+    async function deleteCurrentGroup() {
+      if (activeWatchlistGroupId === "__ALL__") {
+        setMsg("wlMsg", "请先点击选中一个具体分组再删除", true);
+        return;
+      }
+      const res = await fetch("/api/watchlist/groups/delete", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ group_id: activeWatchlistGroupId }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMsg("wlMsg", data.message || "删除失败", true);
+        return;
+      }
+      setMsg("wlMsg", "分组已删除", false);
+      loadSnapshot();
+    }
+
+    async function addManualWatchlist() {
+      const raw = document.getElementById("wlBatchCodes").value.trim();
+      const note = document.getElementById("wlNote").value.trim();
+      if (!raw) {
+        setMsg("wlMsg", "请输入至少一个股票或 ETF 代码", true);
+        return;
+      }
+      const targetGroupIds = [...selectedAddGroupIds];
+      if (!targetGroupIds.length) {
+        setMsg("wlMsg", "请至少勾选一个目标自选分组", true);
+        return;
+      }
+      const codes = raw.split(/[\s,，;；]+/).filter(Boolean);
+      const items = codes.map((c) => ({ symbol: c, note }));
+      const res = await fetch("/api/watchlist/items", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ group_ids: targetGroupIds, items }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMsg("wlMsg", data.message || "添加失败", true);
+        return;
+      }
+      document.getElementById("wlBatchCodes").value = "";
+      document.getElementById("wlNote").value = "";
+      setMsg("wlMsg", `已将 ${items.length} 只自选股加入 ${targetGroupIds.length} 个分组并触发刷新`, false);
+      loadSnapshot();
+    }
+
+    async function importWatchlistJson() {
+      const file = document.getElementById("wlJsonFile").files[0];
+      if (!file) {
+        setMsg("wlMsg", "请先选择自选股分组 JSON 文件", true);
+        return;
+      }
+      const jsonText = await file.text();
+      const replaceAll = document.getElementById("wlImportMode").value === "true";
+      const res = await fetch("/api/watchlist/import", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ json_text: jsonText, replace_all: replaceAll }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMsg("wlMsg", data.message || "自选股 JSON 导入失败", true);
+        return;
+      }
+      const groupCount = (data.snapshot && data.snapshot.watchlist_groups || []).length;
+      document.getElementById("wlJsonFile").value = "";
+      setMsg("wlMsg", `已成功导入自选股分组（当前共 ${groupCount} 个分组，已触发行情同步）`, false);
+      loadSnapshot();
+    }
+
+    async function removeWatchlistItem(symbol) {
+      const res = await fetch("/api/watchlist/items/remove", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ group_id: activeWatchlistGroupId, symbol }),
+      });
+      if (res.ok) {
+        setMsg("wlMsg", `已移除 ${symbol}`, false);
+        loadSnapshot();
+      }
     }
 
     function addCalRow(pos) {
@@ -436,8 +1331,9 @@ INDEX_HTML = """<!doctype html>
       });
       const data = await res.json();
       if (data.ok) {
+        const regPart = Number(data.regulatory_fee || 0) > 0 ? ` + 规费 ¥${data.regulatory_fee}` : "";
         document.getElementById("feePreview").textContent =
-          `自动预估总费用：¥${data.total}（佣金 ¥${data.commission} + 印花税 ¥${data.stamp_duty} + 过户费 ¥${data.transfer_fee}）`;
+          `自动预估总费用：¥${data.total}（佣金 ¥${data.commission}${regPart} + 印花税 ¥${data.stamp_duty} + 过户费 ¥${data.transfer_fee}）`;
       }
     }
 
@@ -463,23 +1359,128 @@ INDEX_HTML = """<!doctype html>
       setMsg("tradeMsg", `已记录 ${data.trade.side} ${data.trade.symbol} ${data.trade.quantity}股，费用 ¥${data.trade.fee_total}`, false);
       document.getElementById("tFee").value = "";
       loadSnapshot();
+      loadActivityLog(1);
+      loadClearedPositions();
     }
 
     async function submitTransfer() {
       const amount = document.getElementById("transferAmt").value.trim();
+      const note = document.getElementById("transferNote").value.trim();
       const res = await fetch("/api/cash-transfer", {
         method: "POST",
         headers: authHeaders(),
-        body: JSON.stringify({ amount }),
+        body: JSON.stringify({ amount, note }),
       });
       const data = await res.json();
       if (!res.ok) {
         setMsg("tradeMsg", data.message || "记录失败", true);
         return;
       }
-      setMsg("tradeMsg", "银证转账已入账并更新可用资金", false);
+      setMsg("tradeMsg", "银证转账已入账并写入流水", false);
       document.getElementById("transferAmt").value = "";
+      document.getElementById("transferNote").value = "";
       loadSnapshot();
+      loadActivityLog(1);
+    }
+
+    function actionBadgeHtml(action) {
+      const labels = {
+        BUY: "买入",
+        SELL: "卖出",
+        CASH_IN: "银证转入",
+        CASH_OUT: "银证转出",
+      };
+      const label = labels[action] || escapeHtml(action);
+      return `<span class="act-pill act-${escapeHtml(action)}">${label}</span>`;
+    }
+
+    async function loadActivityLog(page) {
+      const targetPage = Math.max(1, Number(page || 1));
+      const pageSizeEl = document.getElementById("logPageSize");
+      const pageSize = pageSizeEl ? Number(pageSizeEl.value || 25) : 25;
+      const params = new URLSearchParams();
+      params.set("page", String(targetPage));
+      params.set("page_size", String(pageSize));
+      const action = document.getElementById("logActionFilter").value.trim();
+      const symbol = document.getElementById("logSymbolFilter").value.trim();
+      const dateFrom = document.getElementById("logDateFrom").value.trim();
+      const dateTo = document.getElementById("logDateTo").value.trim();
+      if (action) {
+        params.set("action", action);
+      }
+      if (symbol) {
+        params.set("symbol", symbol);
+      }
+      if (dateFrom) {
+        params.set("date_from", dateFrom);
+      }
+      if (dateTo) {
+        params.set("date_to", dateTo);
+      }
+
+      const res = await fetch("/api/activity-log?" + params.toString());
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        document.getElementById("logSummary").textContent = data.message || "流水加载失败";
+        return;
+      }
+
+      activityPage = data.page || 1;
+      activityTotalPages = data.total_pages || 1;
+      document.getElementById("logSummary").textContent = `共 ${data.total} 条记录 · 第 ${activityPage} / ${activityTotalPages} 页`;
+      document.getElementById("logPageInfo").textContent = `${activityPage} / ${activityTotalPages}`;
+      document.getElementById("logPrevBtn").disabled = activityPage <= 1;
+      document.getElementById("logNextBtn").disabled = activityPage >= activityTotalPages;
+
+      const tbody = document.getElementById("activityLogBody");
+      tbody.innerHTML = "";
+      const items = data.items || [];
+      if (!items.length) {
+        const emptyTr = document.createElement("tr");
+        emptyTr.innerHTML = `<td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">暂无匹配的成交或银证转账记录</td>`;
+        tbody.appendChild(emptyTr);
+        return;
+      }
+
+      items.forEach((item) => {
+        const tr = document.createElement("tr");
+        const timePart = (item.timestamp || "").length >= 19 ? item.timestamp.slice(11, 19) : "";
+        const dateHtml = `<strong>${escapeHtml(item.trade_date || "-")}</strong>` + (timePart ? `<div class="sub">${escapeHtml(timePart)}</div>` : "");
+        const targetHtml = item.record_type === "TRADE"
+          ? `<strong>${escapeHtml(item.name || item.symbol)}</strong><div class="sub">${escapeHtml(item.symbol)}</div>`
+          : `<strong>${escapeHtml(item.name || "-")}</strong><div class="sub">资金流水</div>`;
+        const qtyStr = item.record_type === "TRADE" ? fmtQty(item.quantity) : "-";
+        const priceStr = item.record_type === "TRADE" ? Number(item.price || 0).toFixed(3) : "-";
+        const amountStr = fmtMoney(item.amount, false);
+        const feeStr = item.record_type === "TRADE"
+          ? (privacyMode ? "****" : `¥${Number(item.fee_total || 0).toFixed(2)}` + (item.fee_is_estimated ? '<div class="sub">估算</div>' : ""))
+          : "-";
+
+        tr.innerHTML =
+          `<td>${dateHtml}</td>` +
+          `<td style="text-align:left;">${actionBadgeHtml(item.action)}</td>` +
+          `<td style="text-align:left;">${targetHtml}</td>` +
+          `<td>${qtyStr}</td>` +
+          `<td>${priceStr}</td>` +
+          `<td>${amountStr}</td>` +
+          `<td>${feeStr}</td>`;
+        tbody.appendChild(tr);
+      });
+    }
+
+    function stepActivityPage(delta) {
+      const next = activityPage + delta;
+      if (next >= 1 && next <= activityTotalPages) {
+        loadActivityLog(next);
+      }
+    }
+
+    function resetActivityFilter() {
+      document.getElementById("logActionFilter").value = "";
+      document.getElementById("logSymbolFilter").value = "";
+      document.getElementById("logDateFrom").value = "";
+      document.getElementById("logDateTo").value = "";
+      loadActivityLog(1);
     }
 
     async function submitCalibrate() {
@@ -510,11 +1511,19 @@ INDEX_HTML = """<!doctype html>
       }
       setMsg("calMsg", "快照校准已原子保存并同步至屏幕", false);
       loadSnapshot();
+      loadClearedPositions();
     }
 
-    function renderDraft(draft) {
-      pendingDraft = draft;
-      document.getElementById("draftArea").style.display = "block";
+    function hideAllDraftAreas() {
+      document.getElementById("tradesDraftArea").style.display = "none";
+      document.getElementById("holdingsDraftArea").style.display = "none";
+      document.getElementById("wlDraftArea").style.display = "none";
+    }
+
+    function renderHoldingsDraft(draft) {
+      hideAllDraftAreas();
+      pendingHoldingsDraft = draft;
+      document.getElementById("holdingsDraftArea").style.display = "block";
       document.getElementById("draftWarnings").textContent = (draft.warnings || []).join("；");
       const tbody = document.getElementById("draftBody");
       tbody.innerHTML = "";
@@ -525,6 +1534,54 @@ INDEX_HTML = """<!doctype html>
           `<td>${item.symbol}</td><td>${item.name}</td>` +
           `<td>${item.old_quantity ?? "-"}</td><td>${item.new_quantity ?? "-"}</td>` +
           `<td>${item.old_cost ?? "-"}</td><td>${item.new_cost ?? "-"}</td>`;
+        tbody.appendChild(tr);
+      });
+    }
+
+    function renderTradesDraft(draft) {
+      hideAllDraftAreas();
+      pendingTradesDraft = draft;
+      document.getElementById("tradesDraftArea").style.display = "block";
+      document.getElementById("tradesWarnings").textContent = (draft.warnings || []).join("；");
+      document.getElementById("batchFinalCash").value = draft.final_cash_balance || "";
+      document.getElementById("batchResetMode").value = "false";
+      const tbody = document.getElementById("tradesDraftBody");
+      tbody.innerHTML = "";
+      (draft.entries || []).forEach((e, idx) => {
+        const tr = document.createElement("tr");
+        if (e.is_duplicate) {
+          tr.className = "dup-row";
+        }
+        const detailVal = (e.action === "CASH_IN" || e.action === "CASH_OUT") ? `¥${escapeHtml(e.amount)}` : `费 ¥${escapeHtml(e.fee_total || "估算")}`;
+        let statusHtml = '<span class="badge">新记录</span>';
+        if (e.action === "IGNORE") {
+          statusHtml = '<span class="badge">已忽略</span>';
+        } else if (e.is_duplicate) {
+          statusHtml = `<span class="badge warn" title="${escapeHtml(e.duplicate_reason || "账本已有相同记录")}">疑似已记</span>`;
+        }
+        tr.innerHTML =
+          `<td><input type="checkbox" class="trade-chk" data-idx="${idx}" ${e.selected ? "checked" : ""} /></td>` +
+          `<td>${escapeHtml(e.trade_date || "-")}</td>` +
+          `<td>${escapeHtml(e.action)}</td>` +
+          `<td>${statusHtml}</td>` +
+          `<td>${escapeHtml(e.symbol || "-")}</td><td>${escapeHtml(e.name || "-")}</td>` +
+          `<td>${escapeHtml(e.quantity || "-")}</td><td>${escapeHtml(e.price || "-")}</td><td>${detailVal}</td>`;
+        tbody.appendChild(tr);
+      });
+    }
+
+    function renderWatchlistDraft(draft) {
+      hideAllDraftAreas();
+      pendingWatchlistDraft = draft;
+      document.getElementById("wlDraftArea").style.display = "block";
+      document.getElementById("wlDraftWarnings").textContent = (draft.warnings || []).join("；");
+      const tbody = document.getElementById("wlDraftBody");
+      tbody.innerHTML = "";
+      (draft.items || []).forEach((item, idx) => {
+        const tr = document.createElement("tr");
+        tr.innerHTML =
+          `<td><input type="checkbox" class="wl-chk" data-idx="${idx}" checked /></td>` +
+          `<td>${item.symbol}</td><td>${item.name}</td><td>${item.security_type}</td>`;
         tbody.appendChild(tr);
       });
     }
@@ -555,42 +1612,351 @@ INDEX_HTML = """<!doctype html>
         setMsg("importMsg", data.message || "解析失败", true);
         return;
       }
-      renderDraft(data.draft);
+      renderHoldingsDraft(data.draft);
       setMsg("importMsg", `已解析（编码 ${data.draft.detected_encoding}），请核对下方差异后确认`, false);
     }
 
-    async function uploadOcrImage() {
-      const file = document.getElementById("ocrFile").files[0];
+    function formatByteSize(byteCount) {
+      const size = Number(byteCount || 0);
+      if (size < 1024 * 1024) {
+        return `${(size / 1024).toFixed(1)} KB`;
+      }
+      return `${(size / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    /** 清空待识别截图缓存并释放本地预览 ObjectURL。 */
+    function clearOcrImage() {
+      pendingOcrImageFile = null;
+      if (pendingOcrPreviewUrl) {
+        URL.revokeObjectURL(pendingOcrPreviewUrl);
+        pendingOcrPreviewUrl = "";
+      }
+
+      const fileInput = document.getElementById("ocrFile");
+      if (fileInput) {
+        fileInput.value = "";
+      }
+
+      const previewWrap = document.getElementById("ocrPreviewWrap");
+      const previewImg = document.getElementById("ocrPreviewImg");
+      const infoEl = document.getElementById("ocrImageInfo");
+      if (previewImg) {
+        previewImg.removeAttribute("src");
+      }
+      if (previewWrap) {
+        previewWrap.style.display = "none";
+      }
+      if (infoEl) {
+        infoEl.textContent = "";
+      }
+    }
+
+    /** 校验并载入待识别图片（来自剪贴板粘贴、拖拽或文件选择），同时刷新缩略图预览。 */
+    function setOcrImageFile(file, sourceLabel) {
       if (!file) {
-        setMsg("importMsg", "请先选择持仓截图", true);
+        return false;
+      }
+
+      const mimeType = String(file.type || "").toLowerCase();
+      const fileName = String(file.name || "");
+      const hasImageExt = /\.(png|jpe?g|webp|gif|bmp)$/i.test(fileName);
+      if (!mimeType.startsWith("image/") && !hasImageExt) {
+        setMsg("importMsg", "仅支持图片格式（PNG / JPG / WebP 等）", true);
+        return false;
+      }
+
+      if (file.size <= 0) {
+        setMsg("importMsg", "图片内容为空，请重新截图或选择文件", true);
+        return false;
+      }
+
+      if (file.size > MAX_OCR_IMAGE_BYTES) {
+        setMsg("importMsg", `图片超过 ${formatByteSize(MAX_OCR_IMAGE_BYTES)} 上限，请裁剪后重试`, true);
+        return false;
+      }
+
+      if (pendingOcrPreviewUrl) {
+        URL.revokeObjectURL(pendingOcrPreviewUrl);
+        pendingOcrPreviewUrl = "";
+      }
+
+      pendingOcrImageFile = file;
+      pendingOcrPreviewUrl = URL.createObjectURL(file);
+
+      const previewImg = document.getElementById("ocrPreviewImg");
+      const previewWrap = document.getElementById("ocrPreviewWrap");
+      const infoEl = document.getElementById("ocrImageInfo");
+      if (previewImg) {
+        previewImg.src = pendingOcrPreviewUrl;
+      }
+      if (previewWrap) {
+        previewWrap.style.display = "flex";
+      }
+      if (infoEl) {
+        const displayMime = mimeType || "image/png";
+        infoEl.textContent = `来源：${sourceLabel} · ${displayMime} · ${formatByteSize(file.size)}`;
+      }
+
+      setMsg("importMsg", `已载入${sourceLabel}，可直接点击「AI 自动解析截图」`, false);
+      return true;
+    }
+
+    function onOcrFileInputChange(event) {
+      const selectedFile = event.target && event.target.files ? event.target.files[0] : null;
+      if (!selectedFile) {
+        clearOcrImage();
         return;
       }
-      const imageBase64 = await readFileBase64(file);
-      const res = await fetch("/api/import/ocr", {
+      const label = selectedFile.name ? `本地文件（${selectedFile.name}）` : "本地图片";
+      setOcrImageFile(selectedFile, label);
+    }
+
+    /** 从 ClipboardEvent 或 DragEvent 的 DataTransfer 中提取首张图片文件。 */
+    function extractImageFromDataTransfer(dataTransfer) {
+      if (!dataTransfer) {
+        return null;
+      }
+
+      const items = dataTransfer.items;
+      if (items && items.length) {
+        for (let i = 0; i < items.length; i += 1) {
+          const item = items[i];
+          if (item.kind === "file" && String(item.type || "").toLowerCase().startsWith("image/")) {
+            const file = item.getAsFile();
+            if (file) {
+              return file;
+            }
+          }
+        }
+      }
+
+      const files = dataTransfer.files;
+      if (files && files.length) {
+        for (let i = 0; i < files.length; i += 1) {
+          const file = files[i];
+          if (String(file.type || "").toLowerCase().startsWith("image/")) {
+            return file;
+          }
+        }
+      }
+
+      return null;
+    }
+
+    /** 在「AI 识图 / 导表」页签激活时响应全局 Cmd+V / Ctrl+V 图片粘贴（LAN HTTP 同样可用）。 */
+    function handleOcrPaste(event) {
+      const importPanel = document.getElementById("panel-import");
+      if (!importPanel || !importPanel.classList.contains("active")) {
+        return;
+      }
+
+      const pastedImage = extractImageFromDataTransfer(event.clipboardData);
+      if (pastedImage) {
+        event.preventDefault();
+        const fileInput = document.getElementById("ocrFile");
+        if (fileInput) {
+          fileInput.value = "";
+        }
+        setOcrImageFile(pastedImage, "剪贴板截图");
+        return;
+      }
+
+      const pasteZone = document.getElementById("ocrPasteZone");
+      if (pasteZone && pasteZone.contains(event.target)) {
+        event.preventDefault();
+        setMsg("importMsg", "剪贴板中未检测到图片，请先截图或复制图片后再粘贴", true);
+      }
+    }
+
+    /** 安全上下文（localhost / HTTPS）下主动读取系统剪贴板图片。 */
+    async function readClipboardImage() {
+      if (!navigator.clipboard || typeof navigator.clipboard.read !== "function") {
+        setMsg("importMsg", "当前地址请直接按 Cmd+V / Ctrl+V 粘贴截图", true);
+        return;
+      }
+
+      try {
+        const clipboardItems = await navigator.clipboard.read();
+        for (const item of clipboardItems) {
+          const imageType = (item.types || []).find((mime) => String(mime).startsWith("image/"));
+          if (imageType) {
+            const blob = await item.getType(imageType);
+            const fileInput = document.getElementById("ocrFile");
+            if (fileInput) {
+              fileInput.value = "";
+            }
+            setOcrImageFile(blob, "剪贴板截图");
+            return;
+          }
+        }
+        setMsg("importMsg", "剪贴板中未检测到图片，请先截图或复制图片", true);
+      } catch (err) {
+        setMsg("importMsg", "读取剪贴板失败（可能未授权），可直接按 Cmd+V / Ctrl+V 粘贴", true);
+      }
+    }
+
+    function initOcrPasteAndDrop() {
+      document.addEventListener("paste", handleOcrPaste);
+
+      const pasteZone = document.getElementById("ocrPasteZone");
+      if (pasteZone) {
+        pasteZone.addEventListener("dragover", (event) => {
+          event.preventDefault();
+          pasteZone.classList.add("dragover");
+        });
+        pasteZone.addEventListener("dragleave", () => {
+          pasteZone.classList.remove("dragover");
+        });
+        pasteZone.addEventListener("drop", (event) => {
+          event.preventDefault();
+          pasteZone.classList.remove("dragover");
+          const droppedImage = extractImageFromDataTransfer(event.dataTransfer);
+          if (!droppedImage) {
+            setMsg("importMsg", "拖入的文件不是图片格式", true);
+            return;
+          }
+          const fileInput = document.getElementById("ocrFile");
+          if (fileInput) {
+            fileInput.value = "";
+          }
+          const label = droppedImage.name ? `拖入图片（${droppedImage.name}）` : "拖入图片";
+          setOcrImageFile(droppedImage, label);
+        });
+      }
+
+      const readBtn = document.getElementById("ocrReadClipboardBtn");
+      const canAsyncRead = Boolean(
+        window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.read === "function"
+      );
+      if (readBtn && canAsyncRead) {
+        readBtn.style.display = "inline-block";
+      }
+    }
+
+    async function uploadOcrImage() {
+      if (isOcrSubmitting) {
+        return;
+      }
+
+      const fileInput = document.getElementById("ocrFile");
+      const file = pendingOcrImageFile || (fileInput && fileInput.files ? fileInput.files[0] : null);
+      if (!file) {
+        setMsg("importMsg", "请先按 Cmd+V / Ctrl+V 粘贴截图、拖入图片或选择截图文件", true);
+        return;
+      }
+
+      if (file.size > MAX_OCR_IMAGE_BYTES) {
+        setMsg("importMsg", `图片超过 ${formatByteSize(MAX_OCR_IMAGE_BYTES)} 上限，请裁剪后重试`, true);
+        return;
+      }
+
+      const mode = document.getElementById("ocrMode").value;
+      const submitBtn = document.getElementById("ocrSubmitBtn");
+      isOcrSubmitting = true;
+      if (submitBtn) {
+        submitBtn.disabled = true;
+      }
+
+      setMsg("importMsg", "正在调用 AI 视觉模型解析图片，请稍候...", false);
+      try {
+        const imageBase64 = await readFileBase64(file);
+        const res = await fetch("/api/import/ocr", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({
+            image_base64: imageBase64,
+            mime_type: file.type || "image/png",
+            mode,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setMsg("importMsg", data.message || "AI 识图失败", true);
+          return;
+        }
+
+        if (mode === "trades") {
+          renderTradesDraft(data.draft);
+          setMsg("importMsg", `AI 已提取 ${(data.draft.entries || []).length} 条流水，请核对勾选后批量入账`, false);
+        } else if (mode === "watchlist") {
+          renderWatchlistDraft(data.draft);
+          setMsg("importMsg", `AI 已识别 ${(data.draft.items || []).length} 只自选股，请确认导入`, false);
+        } else {
+          renderHoldingsDraft(data.draft);
+          setMsg("importMsg", "AI 持仓识别完成，请核对差异后确认覆盖", false);
+        }
+      } catch (err) {
+        setMsg("importMsg", `图片上传或解析请求失败：${err && err.message ? err.message : "网络异常"}`, true);
+      } finally {
+        isOcrSubmitting = false;
+        if (submitBtn) {
+          submitBtn.disabled = false;
+        }
+      }
+    }
+
+    async function applyTradesBatch() {
+      if (!pendingTradesDraft) {
+        return;
+      }
+
+      const selectedEntries = [];
+      document.querySelectorAll(".trade-chk").forEach((chk) => {
+        if (chk.checked) {
+          selectedEntries.push(pendingTradesDraft.entries[Number(chk.dataset.idx)]);
+        }
+      });
+      if (selectedEntries.length === 0) {
+        setMsg("importMsg", "请至少勾选一条要入账的流水记录", true);
+        return;
+      }
+
+      const shouldResetLedger = document.getElementById("batchResetMode").value === "true";
+      if (shouldResetLedger) {
+        const warnText =
+          "危险操作确认：你选择了「清空原持仓与历史，仅按此流水从头重算」！\n\n" +
+          "该操作会清除当前全部持仓、历史买卖流水与已清仓记录，仅保留本次勾选的 " +
+          `${selectedEntries.length} 条流水。\n` +
+          "如果只是补记今日或近期成交，请取消并改选「追加记入当前账本」。\n\n" +
+          "确定仍要清空重建吗？";
+        if (!window.confirm(warnText)) {
+          return;
+        }
+      }
+
+      const res = await fetch("/api/trades/batch", {
         method: "POST",
         headers: authHeaders(),
-        body: JSON.stringify({ image_base64: imageBase64, mime_type: file.type || "image/png" }),
+        body: JSON.stringify({
+          entries: selectedEntries,
+          reset_ledger: shouldResetLedger,
+          final_cash_balance: document.getElementById("batchFinalCash").value.trim(),
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
-        setMsg("importMsg", data.message || "OCR 识别失败", true);
+        setMsg("importMsg", data.message || "批量入账失败", true);
         return;
       }
-      renderDraft(data.draft);
-      setMsg("importMsg", "OCR 识别完成，请逐项核对差异后再确认覆盖", false);
+      pendingTradesDraft = null;
+      hideAllDraftAreas();
+      setMsg("importMsg", `已成功入账 ${selectedEntries.length} 条流水并重算移动加权平均成本`, false);
+      loadSnapshot();
+      loadActivityLog(1);
+      loadClearedPositions();
     }
 
-    async function applyPendingDraft() {
-      if (!pendingDraft) {
+    async function applyPendingHoldingsDraft() {
+      if (!pendingHoldingsDraft) {
         return;
       }
       const res = await fetch("/api/calibrate", {
         method: "POST",
         headers: authHeaders(),
         body: JSON.stringify({
-          cash_available: pendingDraft.cash_available,
+          cash_available: pendingHoldingsDraft.cash_available,
           cash_frozen: "0",
-          positions: pendingDraft.positions,
+          positions: pendingHoldingsDraft.positions,
         }),
       });
       const data = await res.json();
@@ -598,9 +1964,37 @@ INDEX_HTML = """<!doctype html>
         setMsg("importMsg", data.message || "应用失败", true);
         return;
       }
-      pendingDraft = null;
-      document.getElementById("draftArea").style.display = "none";
+      pendingHoldingsDraft = null;
+      hideAllDraftAreas();
       setMsg("importMsg", "草稿已确认并同步至账本与屏幕", false);
+      loadSnapshot();
+      loadClearedPositions();
+    }
+
+    async function applyWatchlistDraft() {
+      if (!pendingWatchlistDraft) {
+        return;
+      }
+      const chosen = [];
+      document.querySelectorAll(".wl-chk").forEach((chk) => {
+        if (chk.checked) {
+          chosen.push(pendingWatchlistDraft.items[Number(chk.dataset.idx)]);
+        }
+      });
+      const groupId = document.getElementById("ocrTargetGroup").value || activeWatchlistGroupId;
+      const res = await fetch("/api/watchlist/items", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ group_id: groupId, items: chosen }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMsg("importMsg", data.message || "自选股导入失败", true);
+        return;
+      }
+      pendingWatchlistDraft = null;
+      hideAllDraftAreas();
+      setMsg("importMsg", `已导入 ${chosen.length} 只自选股至目标分组`, false);
       loadSnapshot();
     }
 
@@ -612,6 +2006,8 @@ INDEX_HTML = """<!doctype html>
         etf_min_commission: document.getElementById("fEtfMin").value.trim(),
         stamp_duty_rate: document.getElementById("fStampRate").value.trim(),
         transfer_fee_rate: document.getElementById("fTransferRate").value.trim(),
+        regulatory_fee_rate: document.getElementById("fRegRate").value.trim(),
+        commission_includes_regulatory: document.getElementById("fInclReg").value === "true",
       };
       const res = await fetch("/api/fee-profile", {
         method: "POST",
@@ -624,6 +2020,58 @@ INDEX_HTML = """<!doctype html>
         return;
       }
       setMsg("settingsMsg", "费率模板已保存", false);
+    }
+
+    async function saveRuntimeSettings() {
+      const payload = {
+        trading_poll_seconds: document.getElementById("sTradingPoll").value.trim(),
+        idle_poll_seconds: document.getElementById("sIdlePoll").value.trim(),
+        screen_off_idle_seconds: document.getElementById("sScreenOffIdle").value.trim() || "0",
+        screen_schedule_enabled: document.getElementById("sScreenScheduleEnabled").value === "true",
+        screen_wake_time: document.getElementById("sScreenWakeTime").value.trim() || "09:10",
+        screen_sleep_time: document.getElementById("sScreenSleepTime").value.trim() || "15:30",
+        screen_schedule_trading_days_only: document.getElementById("sScreenTradingOnly").value === "true",
+        backlight_takeover: document.getElementById("sBacklightTakeover").value === "true",
+        backlight_active_percent: document.getElementById("sBacklightActive").value.trim(),
+        backlight_dim_percent: document.getElementById("sBacklightDim").value.trim(),
+        backlight_idle_timeout_seconds: document.getElementById("sBacklightTimeout").value.trim(),
+      };
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMsg("settingsMsg", data.message || "保存失败", true);
+        return;
+      }
+      setMsg("settingsMsg", "运行频率与屏幕电源设置已保存并实时生效", false);
+    }
+
+    async function restoreDbBackup() {
+      const file = document.getElementById("dbRestoreFile").files[0];
+      if (!file) {
+        setMsg("settingsMsg", "请先选择 SQLite .db 备份文件", true);
+        return;
+      }
+      const contentBase64 = await readFileBase64(file);
+      const res = await fetch("/api/import/db", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ content_base64: contentBase64 }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMsg("settingsMsg", data.message || "SQLite 备份恢复失败", true);
+        return;
+      }
+      document.getElementById("dbRestoreFile").value = "";
+      setMsg("settingsMsg", "SQLite 单文件账本备份已校验并恢复", false);
+      loadSnapshot();
+      loadLedger();
+      loadActivityLog(1);
+      loadClearedPositions();
     }
 
     async function restoreJsonBackup() {
@@ -646,6 +2094,8 @@ INDEX_HTML = """<!doctype html>
       setMsg("settingsMsg", "账本备份已恢复", false);
       loadSnapshot();
       loadLedger();
+      loadActivityLog(1);
+      loadClearedPositions();
     }
 
     async function triggerRefresh() {
@@ -653,8 +2103,134 @@ INDEX_HTML = """<!doctype html>
       setTimeout(loadSnapshot, 600);
     }
 
+    async function loadHealth() {
+      const res = await fetch("/api/health");
+      const data = await res.json();
+      const pinEl = document.getElementById("pinInput");
+      if (data.pin_enabled) {
+        pinEl.disabled = false;
+        pinEl.style.display = "inline-block";
+      } else {
+        pinEl.value = "";
+        pinEl.disabled = true;
+        pinEl.style.display = "none";
+      }
+      const dbRow = document.getElementById("dbBackupRow");
+      if (dbRow) {
+        dbRow.style.display = data.db_backup_supported === false ? "none" : "flex";
+      }
+    }
+
+    function toggleClearedCollapse() {
+      clearedCollapsed = !clearedCollapsed;
+      document.getElementById("clearedTableWrap").style.display = clearedCollapsed ? "none" : "block";
+      document.getElementById("clearedToggleBtn").textContent = clearedCollapsed ? "展开" : "收起";
+    }
+
+    function toggleClearedSort(th) {
+      const primaryKey = th.dataset.key;
+      const altKey = th.dataset.altKey || "";
+      const type = th.dataset.type || "num";
+      if (altKey) {
+        if (clearedSort.key === primaryKey && clearedSort.dir < 0) {
+          clearedSort = { key: primaryKey, type, dir: 1 };
+        } else if (clearedSort.key === primaryKey && clearedSort.dir > 0) {
+          clearedSort = { key: altKey, type, dir: -1 };
+        } else if (clearedSort.key === altKey && clearedSort.dir < 0) {
+          clearedSort = { key: altKey, type, dir: 1 };
+        } else {
+          clearedSort = { key: primaryKey, type, dir: -1 };
+        }
+      } else if (clearedSort.key === primaryKey) {
+        clearedSort.dir = -clearedSort.dir;
+      } else {
+        clearedSort = { key: primaryKey, type, dir: type === "text" ? -1 : -1 };
+      }
+      renderClearedPositionsView();
+    }
+
+    function inspectSymbolActivity(symbol) {
+      const tabBtns = document.querySelectorAll(".tab-btn");
+      let activityBtn = null;
+      tabBtns.forEach((btn) => {
+        if (btn.textContent.includes("成交与资金流水")) {
+          activityBtn = btn;
+        }
+      });
+      if (activityBtn) {
+        switchTab("activity", activityBtn);
+      }
+      document.getElementById("logActionFilter").value = "TRADE";
+      document.getElementById("logSymbolFilter").value = symbol;
+      document.getElementById("logDateFrom").value = "";
+      document.getElementById("logDateTo").value = "";
+      loadActivityLog(1);
+      const panel = document.getElementById("panel-activity");
+      if (panel && panel.scrollIntoView) {
+        panel.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    }
+
+    function renderClearedPositionsView() {
+      const data = latestClearedData;
+      const summaryEl = document.getElementById("clearedSummary");
+      const tbody = document.getElementById("clearedBody");
+      if (!data || !tbody) {
+        return;
+      }
+      const items = data.items || [];
+      if (!items.length) {
+        summaryEl.textContent = "暂无历史已清仓记录";
+        summaryEl.className = "badge";
+        tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:16px;">暂无历史已清仓股票</td></tr>`;
+        return;
+      }
+
+      const pnlText = fmtMoney(data.total_realized_pnl, true);
+      const winPct = fmtPct(data.win_rate, false);
+      summaryEl.textContent = `共 ${data.count} 只 · 累计落袋 ${pnlText} · 胜率 ${winPct} (${data.win_count}/${data.count})`;
+      summaryEl.className = "badge " + dirClass(data.total_realized_pnl);
+
+      const sorted = sortItems(items, clearedSort);
+      updateSortHeaderIcons("clearedHead", clearedSort);
+      tbody.innerHTML = "";
+      sorted.forEach((item) => {
+        const decimals = item.security_type === "ETF" ? 3 : 2;
+        const tr = document.createElement("tr");
+        const dateSub = item.trade_count > 0
+          ? `共 ${item.trade_count} 笔 · 始于 ${escapeHtml(item.first_trade_date || "-")}`
+          : "快照归档";
+        const buyPriceStr = Number(item.avg_buy_price || 0) > 0 ? Number(item.avg_buy_price).toFixed(decimals) : "-";
+        const sellPriceStr = Number(item.avg_sell_price || 0) > 0 ? Number(item.avg_sell_price).toFixed(decimals) : "-";
+        const feeStr = privacyMode ? "****" : `¥${Number(item.total_fees || 0).toFixed(2)}`;
+        const safeSym = String(item.symbol || "").replace(/'/g, "");
+        tr.innerHTML =
+          `<td><strong>${escapeHtml(item.name || item.symbol)}</strong><div class="sub">${escapeHtml(item.symbol)} · ${escapeHtml(item.security_type)}</div></td>` +
+          `<td><strong>${escapeHtml(item.last_sell_date || "-")}</strong><div class="sub">${dateSub}</div></td>` +
+          `<td>${buyPriceStr}<div class="sub">${fmtQty(item.total_buy_qty, " 股")}</div></td>` +
+          `<td>${sellPriceStr}<div class="sub">${fmtQty(item.total_sell_qty, " 股")}</div></td>` +
+          `<td class="${dirClass(item.realized_pnl)}">${fmtMoney(item.realized_pnl, true)}<div class="sub">${fmtPct(item.realized_pnl_rate, true)}</div></td>` +
+          `<td>${feeStr}</td>` +
+          `<td><button class="ghost" onclick="inspectSymbolActivity('${safeSym}')">查流水</button></td>`;
+        tbody.appendChild(tr);
+      });
+    }
+
+    async function loadClearedPositions() {
+      const res = await fetch("/api/cleared-positions");
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        latestClearedData = data;
+        renderClearedPositionsView();
+      }
+    }
+
+    initOcrPasteAndDrop();
+    loadHealth();
     loadSnapshot();
     loadLedger();
+    loadOcrConfig();
+    loadClearedPositions();
     setInterval(loadSnapshot, 4000);
   </script>
 </body>

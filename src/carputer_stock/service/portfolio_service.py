@@ -10,26 +10,42 @@
 from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Callable
+import json
 import threading
 import time
 
+from carputer_stock.config import OcrConfig, save_ocr_config
 from carputer_stock.domain.calculator import (
+    add_watchlist_items,
+    add_watchlist_items_to_groups,
+    apply_trade_batch,
     calibrate_ledger_snapshot,
+    compute_cleared_positions,
     compute_portfolio_snapshot,
+    delete_watchlist_group,
+    import_watchlist_groups,
     record_cash_transfer,
     record_trade,
+    remove_watchlist_item,
     rollover_trading_day_if_needed,
+    set_watchlist_item_groups,
+    upsert_watchlist_group,
 )
 from carputer_stock.domain.fees import estimate_trade_fee
-from carputer_stock.domain.market_hours import now_china
+from carputer_stock.domain.market_hours import now_china, resolve_effective_trading_date
 from carputer_stock.domain.models import (
+    ActivityLogItem,
+    ActivityLogPage,
+    ClearedPositionSummary,
     FeeBreakdown,
     FeeProfile,
     PortfolioLedger,
     PortfolioSnapshot,
     Quote,
     Result,
+    RuntimeSettings,
     SyncHealthState,
     TradeRecord,
     TradeSide,
@@ -37,13 +53,19 @@ from carputer_stock.domain.models import (
 )
 from carputer_stock.domain.symbol import SecurityType, infer_security_type, normalize_symbol
 from carputer_stock.infra.broker_import import parse_broker_holdings_table
-from carputer_stock.infra.ledger_store import LedgerStore
+from carputer_stock.infra.ledger_store import LedgerStore, make_trade_signature, make_transfer_signature
 from carputer_stock.infra.observability import MetricsRegistry, MetricsSnapshot, get_logger
-from carputer_stock.infra.ocr_provider import OcrProvider, build_calibration_diff
+from carputer_stock.infra.ocr_provider import (
+    OcrProvider,
+    OpenAICompatibleVisionOcrProvider,
+    build_calibration_diff,
+)
+from carputer_stock.infra.sqlite_store import SqliteLedgerStore
 
 
 _LOGGER = get_logger("service.portfolio")
 SnapshotListener = Callable[[PortfolioSnapshot], None]
+LedgerStoreLike = LedgerStore | SqliteLedgerStore
 
 
 class PortfolioService:
@@ -54,15 +76,21 @@ class PortfolioService:
 
     def __init__(
         self,
-        store: LedgerStore,
+        store: LedgerStoreLike,
         metrics: MetricsRegistry,
         ocr_provider: OcrProvider | None = None,
+        ocr_config: OcrConfig | None = None,
+        config_path: Path | None = None,
         clock: Callable[[], datetime] = now_china,
         monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._store = store
         self._metrics = metrics
+        self._ocr_config: OcrConfig = ocr_config or OcrConfig()
+        self._config_path = config_path
         self._ocr_provider = ocr_provider
+        if self._ocr_provider is None and self._ocr_config.is_configured:
+            self._ocr_provider = OpenAICompatibleVisionOcrProvider(self._ocr_config)
         self._clock = clock
         self._monotonic = monotonic_clock
 
@@ -91,9 +119,26 @@ class PortfolioService:
             return self._cached_snapshot
 
     def get_tracked_symbols(self) -> list[str]:
-        """返回当前需要拉取行情的所有有效持仓标准代码列表。"""
+        """返回需要拉取行情的全部标准代码（合并持仓股、当日清仓股与自选股并去重）。
+
+        说明：当日已清仓但有昨仓（prev_close_quantity > 0）的标的仍需拉取昨收价，
+        否则当日盈亏会因缺少昨收价而错误回退到持仓均价。
+        """
         with self._lock:
-            return [position.symbol for position in self._ledger.positions if position.quantity > 0]
+            ordered_symbols: list[str] = []
+            seen: set[str] = set()
+            for position in self._ledger.positions:
+                if (position.quantity > 0 or position.prev_close_quantity > 0) and position.symbol not in seen:
+                    seen.add(position.symbol)
+                    ordered_symbols.append(position.symbol)
+
+            for group in self._ledger.watchlist_groups:
+                for item in group.items:
+                    if item.symbol not in seen:
+                        seen.add(item.symbol)
+                        ordered_symbols.append(item.symbol)
+
+            return ordered_symbols
 
     def get_ledger_dict(self) -> dict[str, object]:
         """返回账本当前状态的只读字典副本（供 Web 表单回显）。"""
@@ -165,7 +210,17 @@ class PortfolioService:
 
         with self._lock:
             now_dt = self._clock()
-            rollover_trading_day_if_needed(self._ledger, self._quotes, now_dt)
+            self._rollover_if_needed_locked(now_dt)
+            resolved_name = name.strip()
+            if not resolved_name:
+                try:
+                    norm_sym = normalize_symbol(raw_symbol)
+                    quote = self._quotes.get(norm_sym)
+                    if quote is not None and quote.name:
+                        resolved_name = quote.name
+                except ValueError:
+                    pass
+
             try:
                 updated_ledger, trade = record_trade(
                     ledger=self._ledger,
@@ -174,20 +229,23 @@ class PortfolioService:
                     quantity=quantity,
                     price=price,
                     current_time=now_dt,
-                    name=name,
+                    name=resolved_name,
                     security_type=sec_type,
                     fee_override=fee_override,
                 )
             except ValueError as exc:
                 return Result.failure("TRADE_REJECTED", str(exc))
 
-            snapshot = self._commit_ledger_locked(updated_ledger)
+            self._store.commit_trade(updated_ledger, trade)
+            self._ledger = updated_ledger
+            self._cached_snapshot = self._rebuild_snapshot_locked()
+            snapshot = self._cached_snapshot
 
         self._notify_listeners(snapshot)
         _LOGGER.info("已记录成交: %s %s %d股 @ %s", trade.side.value, trade.symbol, trade.quantity, str(trade.price))
         return Result.success(trade)
 
-    def record_cash_transfer(self, amount_raw: object) -> Result[PortfolioSnapshot]:
+    def record_cash_transfer(self, amount_raw: object, note: str = "") -> Result[PortfolioSnapshot]:
         """记录银证转入或转出并原子落盘。"""
         try:
             amount = to_decimal(amount_raw, "amount")
@@ -196,13 +254,26 @@ class PortfolioService:
 
         with self._lock:
             now_dt = self._clock()
-            rollover_trading_day_if_needed(self._ledger, self._quotes, now_dt)
+            self._rollover_if_needed_locked(now_dt)
             try:
-                updated_ledger = record_cash_transfer(self._ledger, amount, now_dt)
+                updated_ledger = record_cash_transfer(
+                    self._ledger,
+                    amount,
+                    now_dt,
+                    quotes=self._quotes,
+                    note=note,
+                )
             except ValueError as exc:
                 return Result.failure("TRANSFER_REJECTED", str(exc))
 
-            snapshot = self._commit_ledger_locked(updated_ledger)
+            transfer_record = updated_ledger.cash_transfers[-1]
+            if self._store.keeps_history_external:
+                updated_ledger.cash_transfers = []
+
+            self._store.commit_cash_transfer(updated_ledger, transfer_record)
+            self._ledger = updated_ledger
+            self._cached_snapshot = self._rebuild_snapshot_locked()
+            snapshot = self._cached_snapshot
 
         self._notify_listeners(snapshot)
         _LOGGER.info("已记录银证转账: %s", str(amount))
@@ -245,6 +316,33 @@ class PortfolioService:
         _LOGGER.info("已完成持仓快照校准，当前持仓数=%d", len(snapshot.positions))
         return Result.success(snapshot)
 
+    def get_runtime_settings(self) -> RuntimeSettings:
+        """返回当前生效的运行策略设置（轮询频率与可选背光接管）。"""
+        with self._lock:
+            return self._ledger.runtime_settings
+
+    def update_runtime_settings(self, raw_settings: dict[str, object]) -> Result[RuntimeSettings]:
+        """校验并更新运行策略设置，原子落盘后立即生效。"""
+        try:
+            new_settings = RuntimeSettings.from_dict(raw_settings)
+        except ValueError as exc:
+            return Result.failure("INVALID_RUNTIME_SETTINGS", str(exc))
+
+        with self._lock:
+            updated_ledger = deepcopy(self._ledger)
+            updated_ledger.runtime_settings = new_settings
+            updated_ledger.updated_at = self._clock().isoformat(timespec="seconds")
+            snapshot = self._commit_ledger_locked(updated_ledger)
+
+        self._notify_listeners(snapshot)
+        _LOGGER.info(
+            "已更新运行设置: poll=%ss idle=%ss backlight_takeover=%s",
+            str(new_settings.trading_poll_seconds),
+            str(new_settings.idle_poll_seconds),
+            str(new_settings.backlight_takeover),
+        )
+        return Result.success(new_settings)
+
     def update_fee_profile(self, raw_profile: dict[str, object]) -> Result[FeeProfile]:
         """更新券商费率模板并原子落盘。"""
         try:
@@ -263,7 +361,7 @@ class PortfolioService:
         return Result.success(new_profile)
 
     def export_ledger_json(self) -> str:
-        """导出完整账本 JSON 文本。"""
+        """导出完整账本 JSON 文本（含全部买卖与银证转账历史）。"""
         with self._lock:
             return self._store.export_json_text(self._ledger)
 
@@ -275,11 +373,112 @@ class PortfolioService:
             return Result.failure("INVALID_LEDGER_JSON", str(exc))
 
         with self._lock:
-            snapshot = self._commit_ledger_locked(imported_ledger)
+            hot_ledger = self._store.replace_from_ledger(imported_ledger)
+            self._ledger = hot_ledger
+            self._cached_snapshot = self._rebuild_snapshot_locked()
+            snapshot = self._cached_snapshot
 
         self._notify_listeners(snapshot)
         _LOGGER.info("已导入完整账本备份，持仓数=%d", len(snapshot.positions))
         return Result.success(snapshot)
+
+    def supports_db_backup(self) -> bool:
+        """返回当前存储后端是否支持单文件 SQLite .db 备份导出与恢复。"""
+        return self._store.keeps_history_external
+
+    def export_db_bytes(self) -> Result[bytes]:
+        """导出独立一致的单文件 SQLite .db 备份字节流。"""
+        with self._lock:
+            try:
+                db_bytes = self._store.export_db_bytes()
+            except (OSError, ValueError) as exc:
+                return Result.failure("DB_EXPORT_FAILED", str(exc))
+
+        if db_bytes is None:
+            return Result.failure("DB_BACKUP_UNSUPPORTED", "当前存储模式不支持导出 SQLite .db 备份")
+
+        return Result.success(db_bytes)
+
+    def import_db_bytes(self, raw_bytes: bytes) -> Result[PortfolioSnapshot]:
+        """校验并从上传的 SQLite .db 备份原子恢复账本与全部历史流水。"""
+        with self._lock:
+            try:
+                hot_ledger = self._store.restore_db_bytes(raw_bytes)
+            except (OSError, ValueError) as exc:
+                return Result.failure("INVALID_DB_BACKUP", str(exc))
+
+            self._ledger = hot_ledger
+            self._cached_snapshot = self._rebuild_snapshot_locked()
+            snapshot = self._cached_snapshot
+
+        self._notify_listeners(snapshot)
+        _LOGGER.info("已从 SQLite .db 备份恢复账本，持仓数=%d", len(snapshot.positions))
+        return Result.success(snapshot)
+
+    def query_activity_log(
+        self,
+        page: int = 1,
+        page_size: int = 25,
+        action_filter: str = "",
+        symbol_filter: str = "",
+        date_from: str = "",
+        date_to: str = "",
+    ) -> ActivityLogPage:
+        """按条件分页查询买卖成交与银证转账联合流水（按时间倒序）。"""
+        with self._lock:
+            raw_page = self._store.query_activity_log(
+                ledger=self._ledger,
+                page=page,
+                page_size=page_size,
+                action_filter=action_filter,
+                symbol_filter=symbol_filter,
+                date_from=date_from,
+                date_to=date_to,
+            )
+            name_map = self._build_symbol_name_map_locked()
+
+        enriched_items: list[ActivityLogItem] = []
+        for item in raw_page.items:
+            if item.record_type == "TRADE" and (not item.name or item.name == item.symbol):
+                known_name = name_map.get(item.symbol, "")
+                if known_name and known_name != item.symbol:
+                    item = ActivityLogItem(
+                        record_id=item.record_id,
+                        record_type=item.record_type,
+                        trade_date=item.trade_date,
+                        timestamp=item.timestamp,
+                        action=item.action,
+                        symbol=item.symbol,
+                        name=known_name,
+                        quantity=item.quantity,
+                        price=item.price,
+                        amount=item.amount,
+                        fee_total=item.fee_total,
+                        fee_is_estimated=item.fee_is_estimated,
+                        note=item.note,
+                    )
+            enriched_items.append(item)
+
+        return ActivityLogPage(
+            items=tuple(enriched_items),
+            total=raw_page.total,
+            page=raw_page.page,
+            page_size=raw_page.page_size,
+        )
+
+    def get_cleared_positions(self) -> tuple[ClearedPositionSummary, ...]:
+        """返回历史已清仓（当前未持有）标的的聚合复盘统计列表（按最近清仓日期倒序）。"""
+        with self._lock:
+            all_trades, archived_positions = self._store.load_all_trades_and_archived(self._ledger)
+            positions_copy = list(self._ledger.positions)
+            name_map = self._build_symbol_name_map_locked()
+
+        return compute_cleared_positions(
+            trades=all_trades,
+            current_positions=positions_copy,
+            archived_positions=archived_positions,
+            name_map=name_map,
+        )
 
     def parse_broker_export_draft(self, raw_bytes: bytes) -> Result[dict[str, object]]:
         """解析长江证券汇智版/同花顺持仓导出表，返回草稿与 Diff 供人工确认。"""
@@ -313,17 +512,304 @@ class PortfolioService:
             }
         )
 
+    def get_ocr_public_config(self) -> dict[str, object]:
+        """返回脱敏后的 AI 视觉接口配置（不暴露明文 API Key）。"""
+        with self._lock:
+            return self._ocr_config.to_public_dict()
+
+    def update_ocr_config(self, raw_data: dict[str, object]) -> Result[dict[str, object]]:
+        """校验、持久化并热更新 AI 视觉解析（OpenRouter / 兼容 API）配置。"""
+        endpoint_url = str(raw_data.get("endpoint_url", "")).strip()
+        model = str(raw_data.get("model", "")).strip() or "google/gemini-2.5-flash"
+        raw_api_key = str(raw_data.get("api_key", "")).strip()
+        raw_timeout = raw_data.get("timeout_seconds", 30.0)
+
+        try:
+            timeout_val = float(to_decimal(raw_timeout, "timeout_seconds"))
+        except ValueError as exc:
+            return Result.failure("INVALID_OCR_CONFIG", str(exc))
+
+        if timeout_val < 5.0 or timeout_val > 120.0:
+            return Result.failure("INVALID_OCR_CONFIG", "OCR 超时须在 5~120 秒之间")
+
+        if endpoint_url and not endpoint_url.startswith(("http://", "https://")):
+            return Result.failure("INVALID_OCR_CONFIG", "接口地址必须以 http:// 或 https:// 开头")
+
+        with self._lock:
+            resolved_key = raw_api_key if raw_api_key else self._ocr_config.api_key
+            new_config = OcrConfig(
+                endpoint_url=endpoint_url,
+                api_key=resolved_key,
+                model=model,
+                timeout_seconds=timeout_val,
+            )
+            if self._config_path is not None:
+                try:
+                    save_ocr_config(self._config_path, new_config)
+                except OSError as exc:
+                    return Result.failure("OCR_CONFIG_SAVE_FAILED", str(exc))
+
+            self._ocr_config = new_config
+            self._ocr_provider = OpenAICompatibleVisionOcrProvider(new_config) if new_config.is_configured else None
+            public_view = new_config.to_public_dict()
+
+        _LOGGER.info("已更新 AI 视觉配置: endpoint=%s model=%s", endpoint_url or "(已清空)", model)
+        return Result.success(public_view)
+
+    def apply_trade_batch(
+        self,
+        entries: list[dict[str, object]],
+        reset_ledger: bool = False,
+        final_cash_raw: object | None = None,
+    ) -> Result[PortfolioSnapshot]:
+        """批量应用经用户确认的流水记录（转账/买入/卖出）并原子落盘。"""
+        final_cash: Decimal | None = None
+        if final_cash_raw is not None and str(final_cash_raw).strip() != "":
+            try:
+                final_cash = to_decimal(final_cash_raw, "final_cash_balance")
+            except ValueError as exc:
+                return Result.failure("INVALID_BATCH_INPUT", str(exc))
+
+        with self._lock:
+            now_dt = self._clock()
+            self._rollover_if_needed_locked(now_dt)
+            old_intra_len = len(self._ledger.intraday_trades)
+            old_hist_len = len(self._ledger.trade_history)
+            old_transfer_len = len(self._ledger.cash_transfers)
+            try:
+                updated_ledger = apply_trade_batch(
+                    ledger=self._ledger,
+                    entries=entries,
+                    current_time=now_dt,
+                    reset_ledger=reset_ledger,
+                    final_cash_override=final_cash,
+                )
+            except (ValueError, ArithmeticError) as exc:
+                return Result.failure("TRADE_BATCH_REJECTED", str(exc))
+
+            if reset_ledger:
+                new_trades = [*updated_ledger.trade_history, *updated_ledger.intraday_trades]
+                new_transfers = list(updated_ledger.cash_transfers)
+            else:
+                new_trades = [
+                    *updated_ledger.trade_history[old_hist_len:],
+                    *updated_ledger.intraday_trades[old_intra_len:],
+                ]
+                new_transfers = list(updated_ledger.cash_transfers[old_transfer_len:])
+
+            if self._store.keeps_history_external:
+                updated_ledger.trade_history = []
+                updated_ledger.cash_transfers = []
+
+            self._store.commit_batch(
+                updated_ledger,
+                new_trades=new_trades,
+                new_transfers=new_transfers,
+                replace_all_history=reset_ledger,
+            )
+            self._ledger = updated_ledger
+            self._cached_snapshot = self._rebuild_snapshot_locked()
+            snapshot = self._cached_snapshot
+
+        self._notify_listeners(snapshot)
+        _LOGGER.info("已批量入账交易流水，当前持仓数=%d", len(snapshot.positions))
+        return Result.success(snapshot)
+
+    def upsert_watchlist_group(self, group_id: str, name: str) -> Result[PortfolioSnapshot]:
+        """新建或重命名自选股分组并原子落盘。"""
+        with self._lock:
+            try:
+                updated = upsert_watchlist_group(self._ledger, group_id, name, self._clock())
+            except ValueError as exc:
+                return Result.failure("WATCHLIST_GROUP_REJECTED", str(exc))
+
+            snapshot = self._commit_ledger_locked(updated)
+
+        self._notify_listeners(snapshot)
+        return Result.success(snapshot)
+
+    def delete_watchlist_group(self, group_id: str) -> Result[PortfolioSnapshot]:
+        """删除指定自选股分组并原子落盘。"""
+        with self._lock:
+            try:
+                updated = delete_watchlist_group(self._ledger, group_id, self._clock())
+            except ValueError as exc:
+                return Result.failure("WATCHLIST_GROUP_REJECTED", str(exc))
+
+            snapshot = self._commit_ledger_locked(updated)
+
+        self._notify_listeners(snapshot)
+        return Result.success(snapshot)
+
+    def add_watchlist_items(self, group_id: str, items_input: list[dict[str, object]]) -> Result[PortfolioSnapshot]:
+        """向指定自选股分组批量添加标的并原子落盘。"""
+        return self.add_watchlist_items_to_groups([group_id], items_input)
+
+    def add_watchlist_items_to_groups(
+        self,
+        group_ids: list[str],
+        items_input: list[dict[str, object]],
+    ) -> Result[PortfolioSnapshot]:
+        """向一个或多个自选股分组批量添加标的并原子落盘。"""
+        with self._lock:
+            try:
+                updated = add_watchlist_items_to_groups(self._ledger, group_ids, items_input, self._clock())
+            except ValueError as exc:
+                return Result.failure("WATCHLIST_ITEM_REJECTED", str(exc))
+
+            snapshot = self._commit_ledger_locked(updated)
+
+        self._notify_listeners(snapshot)
+        return Result.success(snapshot)
+
+    def set_watchlist_item_groups(
+        self,
+        raw_symbol: str,
+        group_ids: list[str],
+        name: str = "",
+        note: str = "",
+    ) -> Result[PortfolioSnapshot]:
+        """设置单只自选股所属的多个分组并原子落盘。"""
+        with self._lock:
+            try:
+                updated = set_watchlist_item_groups(
+                    self._ledger,
+                    raw_symbol=raw_symbol,
+                    target_group_ids=group_ids,
+                    current_time=self._clock(),
+                    name=name,
+                    note=note,
+                )
+            except ValueError as exc:
+                return Result.failure("WATCHLIST_ITEM_REJECTED", str(exc))
+
+            snapshot = self._commit_ledger_locked(updated)
+
+        self._notify_listeners(snapshot)
+        return Result.success(snapshot)
+
+    def export_watchlist_json(self) -> str:
+        """导出全部自选股分组 JSON（不含资金、持仓或密钥）。"""
+        with self._lock:
+            payload = {
+                "schema": "carputerStock.watchlist.v1",
+                "exported_at": self._clock().isoformat(timespec="seconds"),
+                "watchlist_groups": [group.to_dict() for group in self._ledger.watchlist_groups],
+            }
+        return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+    def import_watchlist_json(
+        self,
+        json_text: str,
+        replace_all: bool = False,
+    ) -> Result[PortfolioSnapshot]:
+        """解析并导入自选股分组 JSON（支持合并或替换自选分组，不影响持仓与资金）。"""
+        try:
+            parsed = json.loads(json_text)
+        except json.JSONDecodeError as exc:
+            return Result.failure("INVALID_WATCHLIST_JSON", f"JSON 格式错误: {exc.msg}")
+
+        groups_input: object
+        if isinstance(parsed, list):
+            groups_input = parsed
+        elif isinstance(parsed, dict):
+            if "watchlist_groups" in parsed:
+                groups_input = parsed["watchlist_groups"]
+            elif "groups" in parsed:
+                groups_input = parsed["groups"]
+            else:
+                return Result.failure("INVALID_WATCHLIST_JSON", "JSON 缺少 watchlist_groups 或 groups 数组字段")
+        else:
+            return Result.failure("INVALID_WATCHLIST_JSON", "JSON 根节点必须为对象或分组数组")
+
+        if not isinstance(groups_input, list):
+            return Result.failure("INVALID_WATCHLIST_JSON", "watchlist_groups 必须为数组")
+
+        with self._lock:
+            try:
+                updated = import_watchlist_groups(
+                    ledger=self._ledger,
+                    groups_input=groups_input,
+                    current_time=self._clock(),
+                    replace_all=replace_all,
+                )
+            except ValueError as exc:
+                return Result.failure("WATCHLIST_IMPORT_REJECTED", str(exc))
+
+            snapshot = self._commit_ledger_locked(updated)
+
+        self._notify_listeners(snapshot)
+        _LOGGER.info("已导入自选股分组: 分组数=%d replace_all=%s", len(snapshot.watchlist_groups), str(replace_all))
+        return Result.success(snapshot)
+
+    def remove_watchlist_item(self, group_id: str, raw_symbol: str) -> Result[PortfolioSnapshot]:
+        """从指定自选股分组移除标的并原子落盘。"""
+        with self._lock:
+            try:
+                updated = remove_watchlist_item(self._ledger, group_id, raw_symbol, self._clock())
+            except ValueError as exc:
+                return Result.failure("WATCHLIST_ITEM_REJECTED", str(exc))
+
+            snapshot = self._commit_ledger_locked(updated)
+
+        self._notify_listeners(snapshot)
+        return Result.success(snapshot)
+
     def parse_ocr_screenshot_draft(
         self,
         image_bytes: bytes,
         mime_type: str = "image/png",
+        mode: str = "holdings",
     ) -> Result[dict[str, object]]:
-        """调用配置的 OCR 适配器识别持仓截图，返回草稿与 Diff 供人工核对。"""
-        if self._ocr_provider is None:
-            return Result.failure("OCR_NOT_CONFIGURED", "未配置 OCR 视觉接口")
+        """调用已配置的 AI 视觉适配器解析截图（支持 holdings / trades / watchlist 三模式）。"""
+        with self._lock:
+            provider = self._ocr_provider
 
+        if provider is None:
+            return Result.failure(
+                "OCR_NOT_CONFIGURED",
+                "未配置 AI 视觉解析接口，请先在「设置」页填写 OpenRouter 或兼容 API 地址与密钥",
+            )
+
+        clean_mode = mode.strip().lower() or "holdings"
         try:
-            draft = self._ocr_provider.recognize_holdings(image_bytes, mime_type=mime_type)
+            if clean_mode == "trades":
+                trade_draft = provider.recognize_trades(image_bytes, mime_type=mime_type)
+                with self._lock:
+                    annotated_entries, duplicate_count = self._annotate_duplicate_trade_entries_locked(
+                        list(trade_draft.entries)
+                    )
+                warnings = list(trade_draft.warnings)
+                if duplicate_count > 0:
+                    warnings.insert(
+                        0,
+                        f"检测到 {duplicate_count} 条记录与账本已有流水重复，已默认取消勾选（若为同价多笔成交可手动重新勾选）",
+                    )
+                return Result.success(
+                    {
+                        "mode": "trades",
+                        "final_cash_balance": (
+                            str(trade_draft.final_cash_balance)
+                            if trade_draft.final_cash_balance is not None
+                            else ""
+                        ),
+                        "entries": annotated_entries,
+                        "duplicate_count": duplicate_count,
+                        "warnings": warnings,
+                    }
+                )
+
+            if clean_mode == "watchlist":
+                watch_draft = provider.recognize_watchlist(image_bytes, mime_type=mime_type)
+                return Result.success(
+                    {
+                        "mode": "watchlist",
+                        "items": list(watch_draft.items),
+                        "warnings": list(watch_draft.warnings),
+                    }
+                )
+
+            draft = provider.recognize_holdings(image_bytes, mime_type=mime_type)
         except (RuntimeError, ValueError) as exc:
             return Result.failure("OCR_FAILED", str(exc))
 
@@ -338,6 +824,7 @@ class PortfolioService:
 
         return Result.success(
             {
+                "mode": "holdings",
                 "cash_available": resolved_cash,
                 "positions": draft_positions,
                 "warnings": list(draft.warnings),
@@ -355,7 +842,7 @@ class PortfolioService:
         with self._lock:
             now_dt = self._clock()
             self._quotes.update(new_quotes)
-            did_rollover = rollover_trading_day_if_needed(self._ledger, self._quotes, now_dt)
+            did_rollover = self._rollover_if_needed_locked(now_dt)
 
             # 若行情带来了更准确的股票中文名，顺手回填内存账本显示名
             name_updated = False
@@ -398,6 +885,93 @@ class PortfolioService:
         self._ledger = updated_ledger
         self._cached_snapshot = self._rebuild_snapshot_locked()
         return self._cached_snapshot
+
+    def _rollover_if_needed_locked(self, now_dt: datetime) -> bool:
+        """跨交易日切换；归档当日已清仓零股，使用外部历史库时保持内存 trade_history 为空。"""
+        prev_trading_date = self._ledger.trading_date
+        zero_positions = [deepcopy(pos) for pos in self._ledger.positions if pos.quantity <= 0]
+        did_rollover = rollover_trading_day_if_needed(self._ledger, self._quotes, now_dt)
+        if did_rollover:
+            if zero_positions:
+                try:
+                    self._store.archive_cleared_positions(zero_positions, prev_trading_date)
+                except OSError as exc:
+                    _LOGGER.warning("跨日归档已清仓标的失败（不阻塞切换）: %s", str(exc))
+            if self._store.keeps_history_external:
+                self._ledger.trade_history = []
+        return did_rollover
+
+    def _build_symbol_name_map_locked(self) -> dict[str, str]:
+        """构建证券代码到已知中文简称的只读映射，用于补全历史成交中的空名称。"""
+        name_map: dict[str, str] = {}
+        for group in self._ledger.watchlist_groups:
+            for item in group.items:
+                if item.name and item.name != item.symbol:
+                    name_map[item.symbol] = item.name
+
+        for pos in self._ledger.positions:
+            if pos.name and pos.name != pos.symbol:
+                name_map[pos.symbol] = pos.name
+
+        for sym, quote in self._quotes.items():
+            if quote.name:
+                name_map[sym] = quote.name
+
+        return name_map
+
+    def _annotate_duplicate_trade_entries_locked(
+        self,
+        entries: list[dict[str, object]],
+    ) -> tuple[list[dict[str, object]], int]:
+        """按多重集合频次比对 OCR 流水草稿与账本已有记录，标记疑似重复项并默认取消勾选。"""
+        today_str = resolve_effective_trading_date(self._clock()).isoformat()
+        query_dates: set[str] = set()
+        for entry in entries:
+            raw_date = str(entry.get("trade_date", "")).strip() or today_str
+            query_dates.add(raw_date)
+
+        trade_counts, transfer_counts = self._store.count_existing_signatures(self._ledger, query_dates)
+        annotated: list[dict[str, object]] = []
+        duplicate_count = 0
+
+        for entry in entries:
+            item = dict(entry)
+            action = str(item.get("action", "")).strip().upper()
+            entry_date = str(item.get("trade_date", "")).strip() or today_str
+            is_dup = False
+            reason = ""
+
+            if action in ("BUY", "SELL"):
+                try:
+                    norm_sym = normalize_symbol(str(item.get("symbol", "")))
+                    qty = abs(int(Decimal(str(item.get("quantity", 0)).strip())))
+                    price = to_decimal(item.get("price", "0"), "price")
+                    sig = make_trade_signature(entry_date, norm_sym, action, qty, price)
+                    if trade_counts.get(sig, 0) > 0:
+                        trade_counts[sig] -= 1
+                        is_dup = True
+                        reason = "账本中已有相同日期/代码/价量成交"
+                except (ValueError, ArithmeticError):
+                    pass
+            elif action in ("CASH_IN", "CASH_OUT"):
+                try:
+                    amount = abs(to_decimal(item.get("amount", "0"), "amount"))
+                    sig = make_transfer_signature(entry_date, action, amount)
+                    if transfer_counts.get(sig, 0) > 0:
+                        transfer_counts[sig] -= 1
+                        is_dup = True
+                        reason = "账本中已有相同日期与金额的银证转账"
+                except ValueError:
+                    pass
+
+            item["is_duplicate"] = is_dup
+            item["duplicate_reason"] = reason
+            if is_dup:
+                item["selected"] = False
+                duplicate_count += 1
+            annotated.append(item)
+
+        return annotated, duplicate_count
 
     def _compute_stale_seconds_locked(self) -> float:
         """计算距离上次成功拉取行情的单调时间差（秒）。"""

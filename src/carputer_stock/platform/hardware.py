@@ -26,7 +26,18 @@ class KeyAction(str, Enum):
     REFRESH = "REFRESH"
     TOGGLE_PRIVACY = "TOGGLE_PRIVACY"
     CYCLE_SORT = "CYCLE_SORT"
+    INVERT_SORT = "INVERT_SORT"
+    SORT_MARKET_VALUE = "SORT_MARKET_VALUE"
+    SORT_DAILY_PNL = "SORT_DAILY_PNL"
+    SORT_CHANGE_PCT = "SORT_CHANGE_PCT"
+    SORT_HOLDING_PNL = "SORT_HOLDING_PNL"
+    SORT_HOLDING_PNL_RATE = "SORT_HOLDING_PNL_RATE"
+    CYCLE_GROUP = "CYCLE_GROUP"
     CYCLE_BACKLIGHT = "CYCLE_BACKLIGHT"
+    JUMP_HOME = "JUMP_HOME"
+    JUMP_POSITIONS = "JUMP_POSITIONS"
+    JUMP_WATCHLIST = "JUMP_WATCHLIST"
+    JUMP_STATUS = "JUMP_STATUS"
     QUIT = "QUIT"
 
 
@@ -39,6 +50,14 @@ class DeviceTelemetry:
     battery_percent: int | None
     memory_rss_mb: float
     backlight_percent: int
+    cpu_percent: float | None = None
+    mem_used_percent: float | None = None
+    mem_used_mb: float | None = None
+    mem_total_mb: float | None = None
+    cpu_temp_c: float | None = None
+    battery_temp_c: float | None = None
+    battery_voltage_v: float | None = None
+    battery_status: str = ""
 
 
 def detect_lan_ip() -> str:

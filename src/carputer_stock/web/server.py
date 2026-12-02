@@ -8,9 +8,11 @@
 """
 
 from dataclasses import dataclass
+from decimal import Decimal
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Mapping
+from urllib.parse import parse_qs, urlsplit
 import base64
 import hmac
 import json
@@ -24,7 +26,7 @@ from carputer_stock.web.static_page import INDEX_HTML
 
 
 _LOGGER = get_logger("web.server")
-_MAX_BODY_BYTES = 10 * 1024 * 1024
+_MAX_BODY_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -58,6 +60,8 @@ def serialize_snapshot(snapshot: PortfolioSnapshot) -> dict[str, object]:
         "total_holding_pnl_rate": str(snapshot.total_holding_pnl_rate),
         "total_realized_pnl": str(snapshot.total_realized_pnl),
         "total_cum_pnl": str(snapshot.total_cum_pnl),
+        "unit_nav": str(snapshot.unit_nav),
+        "total_cum_pnl_rate": str(snapshot.total_cum_pnl_rate),
         "last_error": snapshot.last_error,
         "positions": [
             {
@@ -70,6 +74,9 @@ def serialize_snapshot(snapshot: PortfolioSnapshot) -> dict[str, object]:
                 "diluted_cost_price": str(pos.diluted_cost_price),
                 "last_price": str(pos.last_price),
                 "prev_close_price": str(pos.prev_close_price),
+                "open_price": str(pos.open_price),
+                "high_price": str(pos.high_price),
+                "low_price": str(pos.low_price),
                 "change_percent": str(pos.change_percent),
                 "market_value": str(pos.market_value),
                 "holding_cost": str(pos.holding_cost),
@@ -84,6 +91,31 @@ def serialize_snapshot(snapshot: PortfolioSnapshot) -> dict[str, object]:
                 "is_suspended": pos.is_suspended,
             }
             for pos in snapshot.positions
+        ],
+        "watchlist_groups": [
+            {
+                "group_id": group.group_id,
+                "name": group.name,
+                "items": [
+                    {
+                        "symbol": item.symbol,
+                        "name": item.name,
+                        "security_type": item.security_type.value,
+                        "note": item.note,
+                        "last_price": str(item.last_price),
+                        "prev_close_price": str(item.prev_close_price),
+                        "open_price": str(item.open_price),
+                        "high_price": str(item.high_price),
+                        "low_price": str(item.low_price),
+                        "change_percent": str(item.change_percent),
+                        "is_held": item.is_held,
+                        "has_live_quote": item.has_live_quote,
+                        "is_suspended": item.is_suspended,
+                    }
+                    for item in group.items
+                ],
+            }
+            for group in snapshot.watchlist_groups
         ],
     }
 
@@ -126,11 +158,13 @@ class WebApiRouter:
     ) -> HttpResponseData:
         """分发单个 HTTP 请求并返回结构化 HttpResponseData。"""
         self._metrics.increment("web_requests")
-        path = raw_path.split("?", 1)[0]
+        parsed_url = urlsplit(raw_path)
+        path = parsed_url.path
+        query_params = parse_qs(parsed_url.query)
         verb = method.strip().upper()
 
         if verb == "GET":
-            return self._handle_get(path)
+            return self._handle_get(path, query_params)
 
         if verb == "POST":
             return self._handle_post(path, headers, body_bytes)
@@ -140,13 +174,18 @@ class WebApiRouter:
             {"ok": False, "error_code": "METHOD_NOT_ALLOWED", "message": "不支持的请求方法"},
         )
 
-    def _handle_get(self, path: str) -> HttpResponseData:
+    def _handle_get(
+        self,
+        path: str,
+        query_params: dict[str, list[str]],
+    ) -> HttpResponseData:
         """处理所有只读 GET 路由。"""
         if path == "/":
             return HttpResponseData(
                 status=HTTPStatus.OK,
                 content_type="text/html; charset=utf-8",
                 body=INDEX_HTML.encode("utf-8"),
+                extra_headers=(("Cache-Control", "no-store"),),
             )
 
         if path == "/api/health":
@@ -160,6 +199,7 @@ class WebApiRouter:
                     "active_source": snap.active_source,
                     "stale_seconds": round(snap.stale_seconds, 1),
                     "pin_enabled": bool(self._write_pin),
+                    "db_backup_supported": self._service.supports_db_backup(),
                     "metrics": {
                         "counters": metric_snap.counters,
                         "last_quote_latency_ms": metric_snap.last_quote_latency_ms,
@@ -171,8 +211,80 @@ class WebApiRouter:
         if path == "/api/snapshot":
             return _json_response(HTTPStatus.OK, serialize_snapshot(self._service.get_snapshot()))
 
+        if path == "/api/ui-state":
+            snap = self._service.get_snapshot()
+            metric_snap = self._service.get_metrics()
+            settings = self._service.get_runtime_settings()
+            return _json_response(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "snapshot": serialize_snapshot(snap),
+                    "runtime_settings": settings.to_dict(),
+                    "metrics": {
+                        "counters": metric_snap.counters,
+                        "last_quote_latency_ms": metric_snap.last_quote_latency_ms,
+                        "avg_quote_latency_ms": metric_snap.avg_quote_latency_ms,
+                    },
+                },
+            )
+
         if path == "/api/ledger":
             return _json_response(HTTPStatus.OK, self._service.get_ledger_dict())
+
+        if path == "/api/activity-log":
+            page_num = self._parse_query_int(query_params, "page", default_val=1, min_val=1, max_val=100000)
+            page_size = self._parse_query_int(query_params, "page_size", default_val=25, min_val=1, max_val=200)
+            action_filter = self._parse_query_str(query_params, "action")
+            symbol_filter = self._parse_query_str(query_params, "symbol")
+            date_from = self._parse_query_str(query_params, "date_from")
+            date_to = self._parse_query_str(query_params, "date_to")
+            log_page = self._service.query_activity_log(
+                page=page_num,
+                page_size=page_size,
+                action_filter=action_filter,
+                symbol_filter=symbol_filter,
+                date_from=date_from,
+                date_to=date_to,
+            )
+            return _json_response(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "items": [item.to_dict() for item in log_page.items],
+                    "total": log_page.total,
+                    "page": log_page.page,
+                    "page_size": log_page.page_size,
+                    "total_pages": log_page.total_pages,
+                },
+            )
+
+        if path == "/api/cleared-positions":
+            cleared_items = self._service.get_cleared_positions()
+            total_pnl = sum((item.realized_pnl for item in cleared_items), Decimal("0.00"))
+            total_fees = sum((item.total_fees for item in cleared_items), Decimal("0.00"))
+            win_count = sum(1 for item in cleared_items if item.realized_pnl > Decimal("0"))
+            total_count = len(cleared_items)
+            win_rate = (
+                f"{(Decimal(win_count) / Decimal(total_count)):.6f}"
+                if total_count > 0
+                else "0.000000"
+            )
+            return _json_response(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "items": [item.to_dict() for item in cleared_items],
+                    "count": total_count,
+                    "win_count": win_count,
+                    "win_rate": win_rate,
+                    "total_realized_pnl": f"{total_pnl:.2f}",
+                    "total_fees": f"{total_fees:.2f}",
+                },
+            )
+
+        if path == "/api/ocr-config":
+            return _json_response(HTTPStatus.OK, {"ok": True, "ocr": self._service.get_ocr_public_config()})
 
         if path == "/api/export":
             exported_bytes = self._service.export_ledger_json().encode("utf-8")
@@ -181,6 +293,33 @@ class WebApiRouter:
                 content_type="application/json; charset=utf-8",
                 body=exported_bytes,
                 extra_headers=(("Content-Disposition", 'attachment; filename="ledger_backup.json"'),),
+            )
+
+        if path == "/api/export/db":
+            db_res = self._service.export_db_bytes()
+            if not db_res.ok or db_res.value is None:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": db_res.error_code, "message": db_res.message},
+                )
+
+            return HttpResponseData(
+                status=HTTPStatus.OK,
+                content_type="application/x-sqlite3",
+                body=db_res.value,
+                extra_headers=(
+                    ("Content-Disposition", 'attachment; filename="ledger_backup.db"'),
+                    ("Cache-Control", "no-store"),
+                ),
+            )
+
+        if path == "/api/watchlist/export":
+            wl_bytes = self._service.export_watchlist_json().encode("utf-8")
+            return HttpResponseData(
+                status=HTTPStatus.OK,
+                content_type="application/json; charset=utf-8",
+                body=wl_bytes,
+                extra_headers=(("Content-Disposition", 'attachment; filename="watchlist_groups.json"'),),
             )
 
         return _json_response(
@@ -242,6 +381,7 @@ class WebApiRouter:
                 {
                     "ok": True,
                     "commission": str(breakdown.commission),
+                    "regulatory_fee": str(breakdown.regulatory_fee),
                     "stamp_duty": str(breakdown.stamp_duty),
                     "transfer_fee": str(breakdown.transfer_fee),
                     "total": str(breakdown.total),
@@ -283,7 +423,10 @@ class WebApiRouter:
             return _json_response(HTTPStatus.OK, {"ok": True, "trade": result.value.to_dict()})
 
         if path == "/api/cash-transfer":
-            result = self._service.record_cash_transfer(body.get("amount", "0"))
+            result = self._service.record_cash_transfer(
+                body.get("amount", "0"),
+                note=str(body.get("note", "")),
+            )
             if not result.ok or result.value is None:
                 return _json_response(
                     HTTPStatus.BAD_REQUEST,
@@ -326,9 +469,181 @@ class WebApiRouter:
 
             return _json_response(HTTPStatus.OK, {"ok": True, "fee_profile": result.value.to_dict()})
 
+        if path == "/api/settings":
+            result = self._service.update_runtime_settings(body)
+            if not result.ok or result.value is None:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": result.error_code, "message": result.message},
+                )
+
+            if self._refresh_trigger is not None:
+                self._refresh_trigger()
+            return _json_response(HTTPStatus.OK, {"ok": True, "runtime_settings": result.value.to_dict()})
+
+        if path == "/api/ocr-config":
+            result = self._service.update_ocr_config(body)
+            if not result.ok or result.value is None:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": result.error_code, "message": result.message},
+                )
+
+            return _json_response(HTTPStatus.OK, {"ok": True, "ocr": result.value})
+
+        if path == "/api/trades/batch":
+            entries_raw = body.get("entries", [])
+            if not isinstance(entries_raw, list):
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": "INVALID_ENTRIES", "message": "entries 必须为数组"},
+                )
+
+            result = self._service.apply_trade_batch(
+                entries=entries_raw,
+                reset_ledger=bool(body.get("reset_ledger", False)),
+                final_cash_raw=body.get("final_cash_balance"),
+            )
+            if not result.ok or result.value is None:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": result.error_code, "message": result.message},
+                )
+
+            if self._refresh_trigger is not None:
+                self._refresh_trigger()
+            return _json_response(HTTPStatus.OK, {"ok": True, "snapshot": serialize_snapshot(result.value)})
+
+        if path == "/api/watchlist/groups":
+            result = self._service.upsert_watchlist_group(
+                group_id=str(body.get("group_id", "")),
+                name=str(body.get("name", "")),
+            )
+            if not result.ok or result.value is None:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": result.error_code, "message": result.message},
+                )
+
+            return _json_response(HTTPStatus.OK, {"ok": True, "snapshot": serialize_snapshot(result.value)})
+
+        if path == "/api/watchlist/groups/delete":
+            result = self._service.delete_watchlist_group(str(body.get("group_id", "")))
+            if not result.ok or result.value is None:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": result.error_code, "message": result.message},
+                )
+
+            return _json_response(HTTPStatus.OK, {"ok": True, "snapshot": serialize_snapshot(result.value)})
+
+        if path == "/api/watchlist/items":
+            items_raw = body.get("items", [])
+            if not isinstance(items_raw, list):
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": "INVALID_ITEMS", "message": "items 必须为数组"},
+                )
+
+            raw_group_ids = body.get("group_ids")
+            if isinstance(raw_group_ids, list) and raw_group_ids:
+                group_ids = [str(gid) for gid in raw_group_ids]
+            else:
+                group_ids = [str(body.get("group_id", "default"))]
+
+            result = self._service.add_watchlist_items_to_groups(
+                group_ids=group_ids,
+                items_input=items_raw,
+            )
+            if not result.ok or result.value is None:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": result.error_code, "message": result.message},
+                )
+
+            if self._refresh_trigger is not None:
+                self._refresh_trigger()
+            return _json_response(HTTPStatus.OK, {"ok": True, "snapshot": serialize_snapshot(result.value)})
+
+        if path == "/api/watchlist/item-groups":
+            raw_group_ids = body.get("group_ids", [])
+            if not isinstance(raw_group_ids, list):
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": "INVALID_GROUP_IDS", "message": "group_ids 必须为数组"},
+                )
+
+            result = self._service.set_watchlist_item_groups(
+                raw_symbol=str(body.get("symbol", "")),
+                group_ids=[str(gid) for gid in raw_group_ids],
+                name=str(body.get("name", "")),
+                note=str(body.get("note", "")),
+            )
+            if not result.ok or result.value is None:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": result.error_code, "message": result.message},
+                )
+
+            if self._refresh_trigger is not None:
+                self._refresh_trigger()
+            return _json_response(HTTPStatus.OK, {"ok": True, "snapshot": serialize_snapshot(result.value)})
+
+        if path == "/api/watchlist/import":
+            replace_all = bool(body.get("replace_all", False))
+            if "json_text" in body:
+                json_text = str(body.get("json_text", ""))
+            else:
+                json_text = json.dumps(body, ensure_ascii=False)
+
+            result = self._service.import_watchlist_json(json_text, replace_all=replace_all)
+            if not result.ok or result.value is None:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": result.error_code, "message": result.message},
+                )
+
+            if self._refresh_trigger is not None:
+                self._refresh_trigger()
+            return _json_response(HTTPStatus.OK, {"ok": True, "snapshot": serialize_snapshot(result.value)})
+
+        if path == "/api/watchlist/items/remove":
+            result = self._service.remove_watchlist_item(
+                group_id=str(body.get("group_id", "default")),
+                raw_symbol=str(body.get("symbol", "")),
+            )
+            if not result.ok or result.value is None:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": result.error_code, "message": result.message},
+                )
+
+            return _json_response(HTTPStatus.OK, {"ok": True, "snapshot": serialize_snapshot(result.value)})
+
         if path == "/api/import/json":
             json_text = str(body.get("json_text", ""))
             result = self._service.import_ledger_json(json_text)
+            if not result.ok or result.value is None:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": result.error_code, "message": result.message},
+                )
+
+            if self._refresh_trigger is not None:
+                self._refresh_trigger()
+            return _json_response(HTTPStatus.OK, {"ok": True, "snapshot": serialize_snapshot(result.value)})
+
+        if path == "/api/import/db":
+            content_b64 = str(body.get("content_base64", "")).strip()
+            try:
+                raw_bytes = base64.b64decode(content_b64, validate=True)
+            except ValueError:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": "INVALID_BASE64", "message": "数据库文件 Base64 解码失败"},
+                )
+
+            result = self._service.import_db_bytes(raw_bytes)
             if not result.ok or result.value is None:
                 return _json_response(
                     HTTPStatus.BAD_REQUEST,
@@ -361,6 +676,7 @@ class WebApiRouter:
         if path == "/api/import/ocr":
             image_b64 = str(body.get("image_base64", "")).strip()
             mime_type = str(body.get("mime_type", "image/png")).strip() or "image/png"
+            ocr_mode = str(body.get("mode", "holdings")).strip().lower() or "holdings"
             try:
                 image_bytes = base64.b64decode(image_b64, validate=True)
             except ValueError:
@@ -369,7 +685,11 @@ class WebApiRouter:
                     {"ok": False, "error_code": "INVALID_BASE64", "message": "图片 Base64 解码失败"},
                 )
 
-            result = self._service.parse_ocr_screenshot_draft(image_bytes, mime_type=mime_type)
+            result = self._service.parse_ocr_screenshot_draft(
+                image_bytes,
+                mime_type=mime_type,
+                mode=ocr_mode,
+            )
             if not result.ok or result.value is None:
                 return _json_response(
                     HTTPStatus.BAD_REQUEST,
@@ -382,6 +702,31 @@ class WebApiRouter:
             HTTPStatus.NOT_FOUND,
             {"ok": False, "error_code": "NOT_FOUND", "message": "接口不存在"},
         )
+
+    def _parse_query_str(self, query_params: dict[str, list[str]], key: str) -> str:
+        """从 URL 查询参数安全读取首个字符串值。"""
+        values = query_params.get(key)
+        if not values:
+            return ""
+        return str(values[0]).strip()
+
+    def _parse_query_int(
+        self,
+        query_params: dict[str, list[str]],
+        key: str,
+        default_val: int,
+        min_val: int,
+        max_val: int,
+    ) -> int:
+        """从 URL 查询参数安全解析并钳制整数分页参数。"""
+        raw = self._parse_query_str(query_params, key)
+        if not raw:
+            return default_val
+        try:
+            parsed = int(raw)
+        except ValueError:
+            return default_val
+        return max(min_val, min(max_val, parsed))
 
     def _verify_write_pin(self, headers: Mapping[str, str]) -> bool:
         """常量时间比对请求头中的写入 PIN（大小写不敏感匹配头名）。"""
@@ -418,6 +763,12 @@ class WebApiRouter:
         return parsed, None
 
 
+class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    """允许端口快速复用的多线程 HTTP 服务，避免 systemd 重启时触发 TIME_WAIT 端口占用。"""
+
+    allow_reuse_address = True
+
+
 class StockWebServer:
     """内嵌式多线程局域网 Web 管理服务。
 
@@ -442,7 +793,7 @@ class StockWebServer:
             refresh_trigger=refresh_trigger,
         )
         handler_cls = self._build_handler_class()
-        self._httpd = ThreadingHTTPServer((self._host, self._port), handler_cls)
+        self._httpd = _ReusableThreadingHTTPServer((self._host, self._port), handler_cls)
         self._httpd.daemon_threads = True
         self._thread: threading.Thread | None = None
 

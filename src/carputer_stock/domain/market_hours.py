@@ -11,6 +11,7 @@ from enum import Enum
 
 CHINA_TZ = timezone(timedelta(hours=8))
 
+_TRADING_DAY_ROLLOVER = time(8, 30)
 _PRE_MARKET_START = time(9, 15)
 _MORNING_OPEN = time(9, 30)
 _MORNING_CLOSE = time(11, 30)
@@ -35,6 +36,35 @@ class MarketSessionState(str, Enum):
 def now_china() -> datetime:
     """返回当前中国标准时间（UTC+8）。"""
     return datetime.now(tz=CHINA_TZ)
+
+
+def resolve_effective_trading_date(
+    current_time: datetime,
+    holidays: frozenset[date] | None = None,
+) -> date:
+    """解析当前时刻对应的有效 A 股交易日（与券商/同花顺 08:30 切日规则对齐）。
+
+    规则：
+    - 非交易日（周末或法定节假日）以及交易日 08:30 之前，行情源仍展示上一交易日收盘数据，
+      有效交易日回溯至最近一个交易日；
+    - 交易日 08:30（含）起，切入当日新交易日。
+    """
+    if current_time.tzinfo is None:
+        local_dt = current_time.replace(tzinfo=CHINA_TZ)
+    else:
+        local_dt = current_time.astimezone(CHINA_TZ)
+
+    holiday_set = holidays or frozenset()
+    candidate = local_dt.date()
+    is_today_trading = candidate.weekday() < 5 and candidate not in holiday_set
+    if is_today_trading and local_dt.time() >= _TRADING_DAY_ROLLOVER:
+        return candidate
+
+    candidate -= timedelta(days=1)
+    while candidate.weekday() >= 5 or candidate in holiday_set:
+        candidate -= timedelta(days=1)
+
+    return candidate
 
 
 def classify_market_session(

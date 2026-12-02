@@ -9,15 +9,18 @@ import argparse
 import signal
 import sys
 import time
+from typing import Callable
 
 from carputer_stock.config import AppConfig, load_app_config
-from carputer_stock.infra.ledger_store import LedgerStore
-from carputer_stock.infra.observability import MetricsRegistry, configure_logging, get_logger
+from carputer_stock.domain.models import PortfolioSnapshot, RuntimeSettings
+from carputer_stock.infra.observability import MetricsRegistry, MetricsSnapshot, configure_logging, get_logger
 from carputer_stock.infra.ocr_provider import OpenAICompatibleVisionOcrProvider
 from carputer_stock.infra.quote_provider import SinaQuoteProvider, TencentQuoteProvider
-from carputer_stock.platform.hardware import PlatformBackend
+from carputer_stock.infra.sqlite_store import SqliteLedgerStore
+from carputer_stock.platform.hardware import DeviceTelemetry, PlatformBackend
 from carputer_stock.platform.linux_zero import LinuxZeroPlatformBackend
 from carputer_stock.platform.simulator import TerminalPlatformBackend
+from carputer_stock.service.daemon_client import DaemonSnapshotClient
 from carputer_stock.service.market_sync_service import MarketSyncService
 from carputer_stock.service.portfolio_service import PortfolioService
 from carputer_stock.ui.controller import UiController
@@ -55,6 +58,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0,
         help="覆盖配置中的局域网 Web 监听端口",
     )
+    parser.add_argument(
+        "--daemon-url",
+        type=str,
+        default="auto",
+        help="前台模式附着的后台守护地址：auto(自动探测本机端口) / none(强制独立启动) / http://127.0.0.1:8080",
+    )
     return parser.parse_args(argv)
 
 
@@ -81,7 +90,8 @@ def _create_platform_backend(mode: str, config: AppConfig, evdev_path: str) -> P
 def main(argv: list[str] | None = None) -> int:
     """应用主入口。"""
     args = _parse_args(argv)
-    config = load_app_config(Path(args.config))
+    config_path = Path(args.config)
+    config = load_app_config(config_path)
     web_port = args.port if args.port > 0 else config.web_port
 
     enable_console_log = args.mode == "headless"
@@ -93,10 +103,58 @@ def main(argv: list[str] | None = None) -> int:
         enable_console=enable_console_log,
     )
 
+    stop_requested = False
+
+    def _handle_signal(signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        _LOGGER.info("收到退出信号(%d)，准备优雅关闭", signum)
+        stop_requested = True
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    backend = _create_platform_backend(args.mode, config, args.evdev)
+    controller = UiController(visible_rows=3)
+    frame_interval = 1.0 / max(1.0, config.ui_fps)
+
+    # 前台开屏模式（fb / tui / auto）优先探测常驻后台守护进程，在线时以薄显示客户端附着
+    daemon_client: DaemonSnapshotClient | None = None
+    daemon_arg = str(args.daemon_url).strip()
+    if backend is not None and daemon_arg.lower() != "none":
+        probe_url = f"http://127.0.0.1:{web_port}" if daemon_arg.lower() == "auto" else daemon_arg
+        candidate = DaemonSnapshotClient(base_url=probe_url)
+        if candidate.probe_and_fetch_once():
+            daemon_client = candidate
+            _LOGGER.info("已附着常驻后台守护进程(%s)，前台仅负责屏幕显示与按键交互", probe_url)
+
+    if daemon_client is not None:
+        try:
+            daemon_client.start()
+            last_render_key: object = None
+            while not stop_requested and not controller.state.should_quit:
+                last_render_key = _step_ui_loop(
+                    backend=backend,
+                    controller=controller,
+                    snapshot=daemon_client.get_snapshot(),
+                    runtime_settings=daemon_client.get_runtime_settings(),
+                    metric_snapshot=daemon_client.get_metrics(),
+                    web_port=web_port,
+                    frame_interval=frame_interval,
+                    config=config,
+                    refresh_callback=daemon_client.trigger_refresh_now,
+                    last_render_key=last_render_key,
+                )
+        finally:
+            backend.close()
+            daemon_client.stop()
+
+        return 0
+
     metrics = MetricsRegistry()
-    store = LedgerStore(
-        ledger_path=config.ledger_path,
+    store = SqliteLedgerStore(
+        db_path=config.db_path,
         backup_dir=config.backup_dir,
+        legacy_json_path=config.ledger_path,
         max_backups=config.max_backups,
         metrics=metrics,
     )
@@ -105,6 +163,8 @@ def main(argv: list[str] | None = None) -> int:
         store=store,
         metrics=metrics,
         ocr_provider=ocr_provider,
+        ocr_config=config.ocr,
+        config_path=config_path,
     )
     providers = [
         TencentQuoteProvider(timeout_seconds=config.http_timeout_seconds, metrics=metrics),
@@ -127,73 +187,28 @@ def main(argv: list[str] | None = None) -> int:
         refresh_trigger=market_sync.trigger_refresh_now,
     )
 
-    stop_requested = False
-
-    def _handle_signal(signum: int, _frame: object) -> None:
-        nonlocal stop_requested
-        _LOGGER.info("收到退出信号(%d)，准备优雅关闭", signum)
-        stop_requested = True
-
-    signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
-
-    backend = _create_platform_backend(args.mode, config, args.evdev)
-    controller = UiController(visible_rows=4)
-    frame_interval = 1.0 / max(1.0, config.ui_fps)
-
     try:
         market_sync.start()
         web_server.start()
+        last_render_key: object = None
 
         while not stop_requested and not controller.state.should_quit:
             if backend is None:
                 time.sleep(0.25)
                 continue
 
-            snapshot = portfolio_service.get_snapshot()
-            now_mono = time.monotonic()
-            key_action = backend.read_key_nonblocking(timeout_seconds=frame_interval)
-            if key_action is not None:
-                effect = controller.handle_key(key_action, snapshot, now_monotonic=now_mono)
-                if effect.request_refresh:
-                    market_sync.trigger_refresh_now()
-                if effect.new_backlight_percent is not None:
-                    backend.set_backlight_percent(effect.new_backlight_percent)
-            else:
-                auto_dim_level = controller.evaluate_power_saving(snapshot.session_state, now_mono)
-                if auto_dim_level is not None:
-                    backend.set_backlight_percent(auto_dim_level)
-
-            telemetry = backend.read_telemetry(web_port=web_server.bound_port)
-            metric_snapshot = portfolio_service.get_metrics()
-
-            if backend.supports_rgb_framebuffer:
-                rgb_frame = render_rgb_frame(
-                    snapshot=snapshot,
-                    ui_state=controller.state,
-                    telemetry=telemetry,
-                    metrics=metric_snapshot,
-                    width=config.display_width,
-                    height=config.display_height,
-                    color_scheme=config.color_scheme,
-                    stale_warn_seconds=config.stale_warn_seconds,
-                    font_path=config.font_path,
-                    visible_rows=controller.visible_rows,
-                )
-                if rgb_frame is not None:
-                    backend.present_rgb_frame(rgb_frame, config.display_width, config.display_height)
-                    continue
-
-            tui_frame = render_tui_frame(
-                snapshot=snapshot,
-                ui_state=controller.state,
-                telemetry=telemetry,
-                metrics=metric_snapshot,
-                color_scheme=config.color_scheme,
-                stale_warn_seconds=config.stale_warn_seconds,
-                visible_rows=controller.visible_rows,
+            last_render_key = _step_ui_loop(
+                backend=backend,
+                controller=controller,
+                snapshot=portfolio_service.get_snapshot(),
+                runtime_settings=portfolio_service.get_runtime_settings(),
+                metric_snapshot=portfolio_service.get_metrics(),
+                web_port=web_server.bound_port,
+                frame_interval=frame_interval,
+                config=config,
+                refresh_callback=market_sync.trigger_refresh_now,
+                last_render_key=last_render_key,
             )
-            backend.present_tui_frame(tui_frame)
     finally:
         if backend is not None:
             backend.close()
@@ -201,6 +216,158 @@ def main(argv: list[str] | None = None) -> int:
         market_sync.stop()
 
     return 0
+
+
+_MAX_COALESCED_KEYS_PER_FRAME = 8
+_SCREEN_OFF_RENDER_KEY = ("__SCREEN_OFF__",)
+
+
+def _build_render_signature(
+    snapshot: PortfolioSnapshot,
+    controller: UiController,
+    telemetry: DeviceTelemetry,
+    metric_snapshot: MetricsSnapshot,
+    runtime_settings: RuntimeSettings,
+) -> tuple[object, ...]:
+    """构建轻量脏帧签名，画面输入未变化时跳过 Pillow 渲染与帧缓冲写入。"""
+    state = controller.state
+    ui_sig = (
+        state.active_view,
+        state.selected_index,
+        state.scroll_offset,
+        state.watchlist_group_index,
+        state.watchlist_selected_index,
+        state.watchlist_scroll_offset,
+        state.sort_mode,
+        state.sort_descending,
+        state.sort_header_focused,
+        state.sort_header_column,
+        state.status_scroll_offset,
+        state.privacy_mode,
+        state.backlight_index,
+        state.is_auto_dimmed,
+        state.is_screen_off,
+    )
+    metrics_sig = (
+        tuple(sorted(metric_snapshot.counters.items())),
+        metric_snapshot.last_quote_latency_ms,
+        metric_snapshot.avg_quote_latency_ms,
+    )
+    return (snapshot, ui_sig, telemetry, metrics_sig, runtime_settings)
+
+
+def _step_ui_loop(
+    backend: PlatformBackend,
+    controller: UiController,
+    snapshot: PortfolioSnapshot,
+    runtime_settings: RuntimeSettings,
+    metric_snapshot: MetricsSnapshot,
+    web_port: int,
+    frame_interval: float,
+    config: AppConfig,
+    refresh_callback: Callable[[], None],
+    last_render_key: object,
+) -> object:
+    """执行单轮 UI 事件排空、节电评估与按需脏帧渲染，返回最新渲染签名。"""
+    wait_timeout = 0.0 if last_render_key is None else frame_interval
+    now_mono = time.monotonic()
+    key_action = backend.read_key_nonblocking(timeout_seconds=wait_timeout)
+
+    if key_action is not None:
+        processed = 0
+        while key_action is not None and processed < _MAX_COALESCED_KEYS_PER_FRAME:
+            effect = controller.handle_key(
+                key_action,
+                snapshot,
+                now_monotonic=now_mono,
+                settings=runtime_settings,
+            )
+            if effect.request_refresh:
+                refresh_callback()
+            if effect.new_backlight_percent is not None:
+                backend.set_backlight_percent(effect.new_backlight_percent)
+            if controller.state.should_quit:
+                return last_render_key
+
+            processed += 1
+            key_action = backend.read_key_nonblocking(timeout_seconds=0.0)
+            now_mono = time.monotonic()
+    else:
+        auto_dim_level = controller.evaluate_power_saving(
+            snapshot.session_state,
+            now_mono,
+            runtime_settings,
+        )
+        if auto_dim_level is not None:
+            backend.set_backlight_percent(auto_dim_level)
+
+    if controller.state.is_screen_off:
+        return _SCREEN_OFF_RENDER_KEY
+
+    telemetry = backend.read_telemetry(web_port=web_port)
+    render_key = _build_render_signature(
+        snapshot=snapshot,
+        controller=controller,
+        telemetry=telemetry,
+        metric_snapshot=metric_snapshot,
+        runtime_settings=runtime_settings,
+    )
+    if render_key == last_render_key:
+        return last_render_key
+
+    _present_frame(
+        backend=backend,
+        snapshot=snapshot,
+        controller=controller,
+        telemetry=telemetry,
+        metric_snapshot=metric_snapshot,
+        config=config,
+        runtime_settings=runtime_settings,
+    )
+    return render_key
+
+
+def _present_frame(
+    backend: PlatformBackend,
+    snapshot: PortfolioSnapshot,
+    controller: UiController,
+    telemetry: DeviceTelemetry,
+    metric_snapshot: MetricsSnapshot,
+    config: AppConfig,
+    runtime_settings: RuntimeSettings,
+) -> None:
+    """将当前快照按平台能力渲染到 RGB 帧缓冲或终端。"""
+    stale_warn = max(config.stale_warn_seconds, runtime_settings.trading_poll_seconds * 4.0)
+    idle_poll = runtime_settings.idle_poll_seconds
+    if backend.supports_rgb_framebuffer:
+        rgb_frame = render_rgb_frame(
+            snapshot=snapshot,
+            ui_state=controller.state,
+            telemetry=telemetry,
+            metrics=metric_snapshot,
+            width=config.display_width,
+            height=config.display_height,
+            color_scheme=config.color_scheme,
+            stale_warn_seconds=stale_warn,
+            idle_poll_seconds=idle_poll,
+            font_path=config.font_path,
+            visible_rows=controller.visible_rows,
+        )
+        if rgb_frame is not None:
+            backend.present_rgb_frame(rgb_frame, config.display_width, config.display_height)
+            return
+
+    tui_frame = render_tui_frame(
+        snapshot=snapshot,
+        ui_state=controller.state,
+        telemetry=telemetry,
+        metrics=metric_snapshot,
+        color_scheme=config.color_scheme,
+        stale_warn_seconds=stale_warn,
+        idle_poll_seconds=idle_poll,
+        visible_rows=controller.visible_rows,
+    )
+    backend.present_tui_frame(tui_frame)
 
 
 if __name__ == "__main__":

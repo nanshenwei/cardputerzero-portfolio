@@ -8,13 +8,26 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from carputer_stock.domain.models import AccountState, PortfolioLedger, PositionRecord
+from carputer_stock.domain.models import (
+    AccountState,
+    CashTransferRecord,
+    PortfolioLedger,
+    PositionRecord,
+    TradeRecord,
+    TradeSide,
+)
 from carputer_stock.domain.symbol import SecurityType
 from carputer_stock.infra.broker_import import parse_broker_holdings_table
 from carputer_stock.infra.ledger_store import LedgerStore
 from carputer_stock.infra.observability import MetricsRegistry
-from carputer_stock.infra.ocr_provider import build_calibration_diff, parse_ocr_json_payload
+from carputer_stock.infra.ocr_provider import (
+    build_calibration_diff,
+    parse_ocr_json_payload,
+    parse_trades_ocr_json_payload,
+    parse_watchlist_ocr_json_payload,
+)
 from carputer_stock.infra.quote_provider import SinaQuoteProvider, TencentQuoteProvider
+from carputer_stock.infra.sqlite_store import SqliteLedgerStore
 
 
 class TestQuoteParsers(unittest.TestCase):
@@ -104,6 +117,151 @@ class TestLedgerStore(unittest.TestCase):
             self.assertEqual(metrics.snapshot().counters["ledger_backup_recovery"], 1)
 
 
+class TestSqliteLedgerStore(unittest.TestCase):
+    """测试 SQLite 单文件存储：自动迁移、冷热分离、分页查询、.db 备份恢复与损坏回滚。"""
+
+    def test_auto_migration_from_legacy_json_and_hot_memory_separation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            json_path = root / "ledger.json"
+            db_path = root / "ledger.db"
+            backup_dir = root / "backups"
+
+            legacy_store = LedgerStore(json_path, backup_dir)
+            legacy_ledger = PortfolioLedger(
+                trading_date="2026-11-30",
+                account=AccountState(cash_available=Decimal("25000.00")),
+                positions=[
+                    PositionRecord(
+                        symbol="sh600519",
+                        name="贵州茅台",
+                        security_type=SecurityType.STOCK,
+                        quantity=100,
+                        avg_cost_price=Decimal("1500.0000"),
+                    )
+                ],
+                intraday_trades=[
+                    TradeRecord(
+                        trade_date="2026-11-30",
+                        symbol="sh600519",
+                        side=TradeSide.BUY,
+                        quantity=100,
+                        price=Decimal("1500.00"),
+                        fee_total=Decimal("5.00"),
+                        fee_is_estimated=False,
+                        timestamp="2026-11-30T10:15:00+08:00",
+                        name="贵州茅台",
+                    )
+                ],
+                trade_history=[
+                    TradeRecord(
+                        trade_date="2026-11-20",
+                        symbol="sz000001",
+                        side=TradeSide.BUY,
+                        quantity=500,
+                        price=Decimal("10.50"),
+                        fee_total=Decimal("5.00"),
+                        fee_is_estimated=True,
+                        timestamp="2026-11-20T09:40:00+08:00",
+                        name="平安银行",
+                    )
+                ],
+                cash_transfers=[
+                    CashTransferRecord(
+                        transfer_date="2026-11-19",
+                        direction="CASH_IN",
+                        amount=Decimal("50000.00"),
+                        timestamp="2026-11-19T09:05:00+08:00",
+                        note="招行转入",
+                    )
+                ],
+            )
+            legacy_store.save(legacy_ledger)
+
+            metrics = MetricsRegistry()
+            sqlite_store = SqliteLedgerStore(
+                db_path=db_path,
+                backup_dir=backup_dir,
+                legacy_json_path=json_path,
+                metrics=metrics,
+            )
+            hot_ledger = sqlite_store.load()
+
+            # 自动迁移成功且保留原 JSON 文件；内存仅保留当日流水，历史留存在 SQLite 表
+            self.assertTrue(db_path.exists())
+            self.assertTrue(json_path.exists())
+            self.assertEqual(hot_ledger.account.cash_available, Decimal("25000.00"))
+            self.assertEqual(len(hot_ledger.intraday_trades), 1)
+            self.assertEqual(len(hot_ledger.trade_history), 0)
+            self.assertEqual(len(hot_ledger.cash_transfers), 0)
+
+            # 联合流水倒序分页查询与多维筛选
+            all_page = sqlite_store.query_activity_log(hot_ledger, page=1, page_size=2)
+            self.assertEqual(all_page.total, 3)
+            self.assertEqual(all_page.total_pages, 2)
+            self.assertEqual([item.trade_date for item in all_page.items], ["2026-11-30", "2026-11-20"])
+
+            transfer_page = sqlite_store.query_activity_log(hot_ledger, action_filter="TRANSFER")
+            self.assertEqual(transfer_page.total, 1)
+            self.assertEqual(transfer_page.items[0].amount, Decimal("50000.00"))
+
+            sym_page = sqlite_store.query_activity_log(hot_ledger, symbol_filter="平安")
+            self.assertEqual(sym_page.total, 1)
+            self.assertEqual(sym_page.items[0].symbol, "sz000001")
+
+            # JSON 兼容导出包含全部历史买卖与银证转账
+            exported = sqlite_store.parse_json_text(sqlite_store.export_json_text(hot_ledger))
+            self.assertEqual(len(exported.intraday_trades), 1)
+            self.assertEqual(len(exported.trade_history), 1)
+            self.assertEqual(len(exported.cash_transfers), 1)
+
+    def test_sqlite_backup_export_restore_and_corruption_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            db_path = root / "ledger.db"
+            backup_dir = root / "backups"
+            metrics = MetricsRegistry()
+            store = SqliteLedgerStore(db_path=db_path, backup_dir=backup_dir, max_backups=3, metrics=metrics)
+
+            ledger = store.load()
+            ledger.trading_date = "2026-11-30"
+            ledger.account.cash_available = Decimal("18888.00")
+            trade = TradeRecord(
+                trade_date="2026-11-30",
+                symbol="sh600519",
+                side=TradeSide.BUY,
+                quantity=100,
+                price=Decimal("1520.00"),
+                fee_total=Decimal("5.10"),
+                fee_is_estimated=True,
+                timestamp="2026-11-30T10:00:00+08:00",
+                name="贵州茅台",
+            )
+            ledger.intraday_trades.append(trade)
+            store.commit_trade(ledger, trade)
+
+            # 导出独立 .db 字节流并拒绝非法文件恢复
+            exported_db = store.export_db_bytes()
+            self.assertIsNotNone(exported_db)
+            assert exported_db is not None
+            self.assertTrue(exported_db.startswith(b"SQLite format 3\x00"))
+            with self.assertRaises(ValueError):
+                store.restore_db_bytes(b"invalid_not_sqlite_payload")
+
+            # 修改线上数据后从导出 .db 单文件完整恢复
+            ledger.account.cash_available = Decimal("1.00")
+            store.save(ledger)
+            restored = store.restore_db_bytes(exported_db)
+            self.assertEqual(restored.account.cash_available, Decimal("18888.00"))
+            self.assertEqual(len(restored.intraday_trades), 1)
+
+            # 模拟主数据库文件被断电截断损坏，自动从滚动备份回滚
+            db_path.write_bytes(b"corrupted_sqlite_bytes")
+            recovered = store.load()
+            self.assertEqual(recovered.account.cash_available, Decimal("1.00"))
+            self.assertEqual(metrics.snapshot().counters["ledger_backup_recovery"], 1)
+
+
 class TestBrokerImportAndOcr(unittest.TestCase):
     """测试长江证券汇智版 GBK/TSV 导出解析与 OCR 草稿 Diff 比对。"""
 
@@ -155,6 +313,40 @@ class TestBrokerImportAndOcr(unittest.TestCase):
         self.assertEqual(actions["sh600519"], "UPDATE")
         self.assertEqual(actions["sh510300"], "ADD")
         self.assertEqual(actions["sz000001"], "REMOVE")
+
+    def test_trades_ocr_parse_infers_exact_fees_and_ignores_repo_and_ipo(self) -> None:
+        raw_reply = (
+            '{"final_cash_balance": "54448.51", "entries": ['
+            '{"trade_date": "20261113", "symbol": "", "name": "银行转存", '
+            '"action": "CASH_IN", "net_amount": "50000.000"},'
+            '{"trade_date": "20261116", "symbol": "714016", "name": "百龙配号", '
+            '"action": "BUY", "quantity": 1000, "price": "0"},'
+            '{"trade_date": "20261116", "symbol": "131800", "name": "R-003", '
+            '"action": "BUY", "quantity": 520, "price": "1.28"},'
+            '{"trade_date": "20261117", "symbol": "589560", "name": "科创AITF", "action": "BUY", '
+            '"quantity": 6400, "price": "0.773", "net_amount": "-4952.200"},'
+            '{"trade_date": "20261120", "symbol": "603296", "name": "华勤技术", "action": "BUY", '
+            '"quantity": 200, "price": "58.490", "net_amount": "-11703.120"},'
+            '{"trade_date": "20261127", "symbol": "603296", "name": "华勤技术", "action": "SELL", '
+            '"quantity": -100, "price": "64.460", "net_amount": "6437.720"}'
+            "]}"
+        )
+        draft = parse_trades_ocr_json_payload(raw_reply)
+        self.assertEqual(draft.final_cash_balance, Decimal("54448.51"))
+        self.assertEqual(draft.entries[1]["action"], "IGNORE")
+        self.assertEqual(draft.entries[2]["action"], "IGNORE")
+        # 6400 * 0.773 = 4947.20 -> 4952.20 - 4947.20 = 5.00
+        self.assertEqual(draft.entries[3]["fee_total"], "5.00")
+        # 200 * 58.49 = 11698.00 -> 11703.12 - 11698.00 = 5.12
+        self.assertEqual(draft.entries[4]["fee_total"], "5.12")
+        # 100 * 64.46 = 6446.00 -> 6446.00 - 6437.72 = 8.28
+        self.assertEqual(draft.entries[5]["fee_total"], "8.28")
+
+    def test_watchlist_ocr_parse(self) -> None:
+        raw_reply = '{"items": [{"symbol": "603296", "name": "华勤技术"}, {"symbol": "589560", "name": "科创AIETF"}]}'
+        draft = parse_watchlist_ocr_json_payload(raw_reply)
+        self.assertEqual(len(draft.items), 2)
+        self.assertEqual(draft.items[1]["security_type"], "ETF")
 
 
 if __name__ == "__main__":

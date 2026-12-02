@@ -21,8 +21,8 @@ class MetricsSnapshot:
     """只读可观测指标快照，供状态页与诊断接口展示。"""
 
     counters: dict[str, int]
-    last_quote_latency_ms: float
-    avg_quote_latency_ms: float
+    last_quote_latency_ms: float | None
+    avg_quote_latency_ms: float | None
 
 
 class MetricsRegistry:
@@ -44,7 +44,7 @@ class MetricsRegistry:
             "web_requests": 0,
             "web_auth_denied": 0,
         }
-        self._last_latency_ms = 0.0
+        self._last_latency_ms: float | None = None
         self._latency_sum_ms = 0.0
         self._latency_samples = 0
 
@@ -66,17 +66,17 @@ class MetricsRegistry:
         """返回当前指标的不可变副本。"""
         with self._lock:
             copied_counters = dict(self._counters)
-            avg_latency = (
-                self._latency_sum_ms / self._latency_samples
-                if self._latency_samples > 0
-                else 0.0
-            )
-            last_latency = self._last_latency_ms
+            if self._latency_samples > 0 and self._last_latency_ms is not None:
+                avg_latency: float | None = round(self._latency_sum_ms / self._latency_samples, 1)
+                last_latency: float | None = round(self._last_latency_ms, 1)
+            else:
+                avg_latency = None
+                last_latency = None
 
         return MetricsSnapshot(
             counters=copied_counters,
-            last_quote_latency_ms=round(last_latency, 1),
-            avg_quote_latency_ms=round(avg_latency, 1),
+            last_quote_latency_ms=last_latency,
+            avg_quote_latency_ms=avg_latency,
         )
 
 

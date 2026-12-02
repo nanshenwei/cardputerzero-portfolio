@@ -83,16 +83,24 @@ class Result(Generic[T]):
 
 @dataclass(frozen=True)
 class FeeProfile:
-    """用户券商费率模板（A 股默认：股票万2.5最低5元、卖出印花税万5、双向过户费十万分之一；ETF免税）。"""
+    """用户券商费率模板（参考长江证券 2025-07-04 费用公示）。
 
-    stock_commission_rate: Decimal = Decimal("0.00025")
+    说明：
+    - 默认全佣模式（commission_includes_regulatory=True）：佣金已含经手费(0.0341‰)与证管费(0.02‰)；
+    - 若券商采用净佣模式（commission_includes_regulatory=False）：另加收 regulatory_fee_rate(默认 0.0000541)；
+    - 股票双向过户费 0.001%(0.00001)、卖出印花税 0.05%(0.0005)；ETF 免印花税与过户费。
+    """
+
+    stock_commission_rate: Decimal = Decimal("0.0002154")
     stock_min_commission: Decimal = Decimal("5.00")
-    etf_commission_rate: Decimal = Decimal("0.00010")
-    etf_min_commission: Decimal = Decimal("0.10")
+    etf_commission_rate: Decimal = Decimal("0.0002154")
+    etf_min_commission: Decimal = Decimal("5.00")
     stamp_duty_rate: Decimal = Decimal("0.00050")
     transfer_fee_rate: Decimal = Decimal("0.00001")
+    regulatory_fee_rate: Decimal = Decimal("0.0000541")
+    commission_includes_regulatory: bool = True
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, object]:
         """序列化为字符串保留精度的字典。"""
         return {
             "stock_commission_rate": str(self.stock_commission_rate),
@@ -101,6 +109,8 @@ class FeeProfile:
             "etf_min_commission": str(self.etf_min_commission),
             "stamp_duty_rate": str(self.stamp_duty_rate),
             "transfer_fee_rate": str(self.transfer_fee_rate),
+            "regulatory_fee_rate": str(self.regulatory_fee_rate),
+            "commission_includes_regulatory": self.commission_includes_regulatory,
         }
 
     @classmethod
@@ -131,6 +141,18 @@ class FeeProfile:
             raw_data.get("transfer_fee_rate", default_profile.transfer_fee_rate),
             "transfer_fee_rate",
         )
+        regulatory_rate = to_decimal(
+            raw_data.get("regulatory_fee_rate", default_profile.regulatory_fee_rate),
+            "regulatory_fee_rate",
+        )
+        raw_incl = raw_data.get(
+            "commission_includes_regulatory",
+            default_profile.commission_includes_regulatory,
+        )
+        if isinstance(raw_incl, str):
+            includes_regulatory = raw_incl.strip().lower() not in ("false", "0", "no")
+        else:
+            includes_regulatory = bool(raw_incl)
 
         for field_name, field_value in (
             ("stock_commission_rate", stock_rate),
@@ -139,6 +161,7 @@ class FeeProfile:
             ("etf_min_commission", etf_min),
             ("stamp_duty_rate", stamp_rate),
             ("transfer_fee_rate", transfer_rate),
+            ("regulatory_fee_rate", regulatory_rate),
         ):
             if field_value < ZERO:
                 raise ValueError(f"费率字段 {field_name} 不能为负数")
@@ -150,6 +173,8 @@ class FeeProfile:
             etf_min_commission=etf_min,
             stamp_duty_rate=stamp_rate,
             transfer_fee_rate=transfer_rate,
+            regulatory_fee_rate=regulatory_rate,
+            commission_includes_regulatory=includes_regulatory,
         )
 
 
@@ -160,11 +185,12 @@ class FeeBreakdown:
     commission: Decimal
     stamp_duty: Decimal
     transfer_fee: Decimal
+    regulatory_fee: Decimal = ZERO
 
     @property
     def total(self) -> Decimal:
         """总费用（元）。"""
-        return self.commission + self.stamp_duty + self.transfer_fee
+        return self.commission + self.regulatory_fee + self.stamp_duty + self.transfer_fee
 
 
 @dataclass
@@ -175,6 +201,8 @@ class AccountState:
     cash_frozen: Decimal = ZERO
     prev_close_total_asset: Decimal = ZERO
     net_cash_transfer_today: Decimal = ZERO
+    archived_realized_pnl: Decimal = ZERO
+    nav_shares: Decimal = ZERO
 
     def to_dict(self) -> dict[str, str]:
         """序列化为字典。"""
@@ -183,6 +211,8 @@ class AccountState:
             "cash_frozen": str(self.cash_frozen),
             "prev_close_total_asset": str(self.prev_close_total_asset),
             "net_cash_transfer_today": str(self.net_cash_transfer_today),
+            "archived_realized_pnl": str(self.archived_realized_pnl),
+            "nav_shares": str(self.nav_shares),
         }
 
     @classmethod
@@ -198,6 +228,11 @@ class AccountState:
             raw_data.get("net_cash_transfer_today", "0"),
             "net_cash_transfer_today",
         )
+        archived_realized_pnl = to_decimal(
+            raw_data.get("archived_realized_pnl", "0"),
+            "archived_realized_pnl",
+        )
+        nav_shares = to_decimal(raw_data.get("nav_shares", "0"), "nav_shares")
 
         if cash_frozen < ZERO:
             raise ValueError("冻结资金不能为负数")
@@ -205,11 +240,16 @@ class AccountState:
         if prev_close_total_asset < ZERO:
             raise ValueError("昨日收盘基准总资产不能为负数")
 
+        if nav_shares < ZERO:
+            raise ValueError("账户净值份额不能为负数")
+
         return cls(
             cash_available=cash_available,
             cash_frozen=cash_frozen,
             prev_close_total_asset=prev_close_total_asset,
             net_cash_transfer_today=net_cash_transfer_today,
+            archived_realized_pnl=archived_realized_pnl,
+            nav_shares=nav_shares,
         )
 
 
@@ -299,12 +339,14 @@ class TradeRecord:
     fee_total: Decimal
     fee_is_estimated: bool
     timestamp: str
+    name: str = ""
 
     def to_dict(self) -> dict[str, object]:
         """序列化为持久化字典。"""
         return {
             "trade_date": self.trade_date,
             "symbol": self.symbol,
+            "name": self.name,
             "side": self.side.value,
             "quantity": self.quantity,
             "price": str(self.price),
@@ -318,6 +360,7 @@ class TradeRecord:
         """从字典校验构造 TradeRecord。"""
         trade_date = str(raw_data.get("trade_date", "")).strip()
         symbol = str(raw_data.get("symbol", "")).strip()
+        name = str(raw_data.get("name", "")).strip()
         side = TradeSide(str(raw_data.get("side", "")).strip().upper())
 
         raw_qty = raw_data.get("quantity", 0)
@@ -344,7 +387,288 @@ class TradeRecord:
             fee_total=fee_total,
             fee_is_estimated=fee_is_estimated,
             timestamp=timestamp,
+            name=name,
         )
+
+
+@dataclass(frozen=True)
+class CashTransferRecord:
+    """单笔银证转账（转入/转出）流水记录。"""
+
+    transfer_date: str
+    direction: str
+    amount: Decimal
+    timestamp: str
+    note: str = ""
+
+    @property
+    def signed_amount(self) -> Decimal:
+        """带符号转账金额（转入为正，转出为负）。"""
+        return self.amount if self.direction == "CASH_IN" else -self.amount
+
+    def to_dict(self) -> dict[str, object]:
+        """序列化为持久化字典。"""
+        return {
+            "transfer_date": self.transfer_date,
+            "direction": self.direction,
+            "amount": str(self.amount),
+            "timestamp": self.timestamp,
+            "note": self.note,
+        }
+
+    @classmethod
+    def from_dict(cls, raw_data: dict[str, object]) -> "CashTransferRecord":
+        """从字典校验构造 CashTransferRecord。"""
+        transfer_date = str(raw_data.get("transfer_date", "")).strip()
+        direction = str(raw_data.get("direction", "")).strip().upper()
+        if direction not in ("CASH_IN", "CASH_OUT"):
+            raise ValueError(f"银证转账方向非法: {direction!r}")
+
+        amount = abs(to_decimal(raw_data.get("amount", "0"), "amount"))
+        if amount <= ZERO:
+            raise ValueError("银证转账金额必须大于 0")
+
+        timestamp = str(raw_data.get("timestamp", "")).strip()
+        note = str(raw_data.get("note", "")).strip()
+        return cls(
+            transfer_date=transfer_date,
+            direction=direction,
+            amount=amount,
+            timestamp=timestamp,
+            note=note,
+        )
+
+
+def _parse_bool_flag(raw_value: object, default_value: bool) -> bool:
+    """安全解析布尔字段，兼容 JSON 布尔与表单字符串。"""
+    if raw_value is None:
+        return default_value
+    if isinstance(raw_value, bool):
+        return raw_value
+    if isinstance(raw_value, str):
+        return raw_value.strip().lower() not in ("false", "0", "no", "")
+    return bool(raw_value)
+
+
+def normalize_hhmm(raw_value: object, field_name: str) -> str:
+    """校验并规范化 24 小时制时刻字符串（如 '9:10' -> '09:10'）。"""
+    text = str(raw_value).strip()
+    parts = text.split(":")
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        raise ValueError(f"{field_name} 须为 HH:MM 格式（如 09:10）")
+
+    hour = int(parts[0])
+    minute = int(parts[1])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"{field_name} 超出 00:00~23:59 范围: {text!r}")
+
+    return f"{hour:02d}:{minute:02d}"
+
+
+@dataclass(frozen=True)
+class RuntimeSettings:
+    """可通过局域网 Web 热更新的运行策略配置（行情轮询、自动息屏与定时开关屏）。"""
+
+    trading_poll_seconds: float = 3.0
+    idle_poll_seconds: float = 60.0
+    backlight_takeover: bool = False
+    backlight_active_percent: int = 80
+    backlight_dim_percent: int = 15
+    backlight_idle_timeout_seconds: int = 300
+    screen_off_idle_seconds: int = 0
+    screen_schedule_enabled: bool = False
+    screen_wake_time: str = "09:10"
+    screen_sleep_time: str = "15:30"
+    screen_schedule_trading_days_only: bool = True
+
+    def to_dict(self) -> dict[str, object]:
+        """序列化为 JSON 兼容字典。"""
+        return {
+            "trading_poll_seconds": self.trading_poll_seconds,
+            "idle_poll_seconds": self.idle_poll_seconds,
+            "backlight_takeover": self.backlight_takeover,
+            "backlight_active_percent": self.backlight_active_percent,
+            "backlight_dim_percent": self.backlight_dim_percent,
+            "backlight_idle_timeout_seconds": self.backlight_idle_timeout_seconds,
+            "screen_off_idle_seconds": self.screen_off_idle_seconds,
+            "screen_schedule_enabled": self.screen_schedule_enabled,
+            "screen_wake_time": self.screen_wake_time,
+            "screen_sleep_time": self.screen_sleep_time,
+            "screen_schedule_trading_days_only": self.screen_schedule_trading_days_only,
+        }
+
+    @classmethod
+    def from_dict(cls, raw_data: dict[str, object]) -> "RuntimeSettings":
+        """从字典校验构造 RuntimeSettings，拒绝越界参数。"""
+        default = cls()
+        trading_poll = float(
+            to_decimal(
+                raw_data.get("trading_poll_seconds", default.trading_poll_seconds),
+                "trading_poll_seconds",
+            )
+        )
+        idle_poll = float(
+            to_decimal(
+                raw_data.get("idle_poll_seconds", default.idle_poll_seconds),
+                "idle_poll_seconds",
+            )
+        )
+
+        if not (1.0 <= trading_poll <= 60.0):
+            raise ValueError("盘中刷新间隔须在 1.0~60.0 秒之间")
+
+        if not (5.0 <= idle_poll <= 600.0):
+            raise ValueError("休市刷新间隔须在 5.0~600.0 秒之间")
+
+        takeover = _parse_bool_flag(raw_data.get("backlight_takeover"), default.backlight_takeover)
+        active_pct = int(
+            to_decimal(
+                raw_data.get("backlight_active_percent", default.backlight_active_percent),
+                "backlight_active_percent",
+            )
+        )
+        dim_pct = int(
+            to_decimal(
+                raw_data.get("backlight_dim_percent", default.backlight_dim_percent),
+                "backlight_dim_percent",
+            )
+        )
+        timeout_sec = int(
+            to_decimal(
+                raw_data.get("backlight_idle_timeout_seconds", default.backlight_idle_timeout_seconds),
+                "backlight_idle_timeout_seconds",
+            )
+        )
+        screen_off_sec = int(
+            to_decimal(
+                raw_data.get("screen_off_idle_seconds", default.screen_off_idle_seconds),
+                "screen_off_idle_seconds",
+            )
+        )
+        schedule_enabled = _parse_bool_flag(
+            raw_data.get("screen_schedule_enabled"),
+            default.screen_schedule_enabled,
+        )
+        wake_time = normalize_hhmm(
+            raw_data.get("screen_wake_time", default.screen_wake_time),
+            "screen_wake_time",
+        )
+        sleep_time = normalize_hhmm(
+            raw_data.get("screen_sleep_time", default.screen_sleep_time),
+            "screen_sleep_time",
+        )
+        trading_days_only = _parse_bool_flag(
+            raw_data.get("screen_schedule_trading_days_only"),
+            default.screen_schedule_trading_days_only,
+        )
+
+        if not (10 <= active_pct <= 100):
+            raise ValueError("正常背光亮度须在 10~100 之间")
+
+        if not (0 <= dim_pct <= 100):
+            raise ValueError("调暗背光亮度须在 0~100 之间")
+
+        if not (10 <= timeout_sec <= 3600):
+            raise ValueError("自动调暗超时须在 10~3600 秒之间")
+
+        if screen_off_sec != 0 and not (30 <= screen_off_sec <= 86400):
+            raise ValueError("无操作自动息屏时长须为 0（关闭）或 30~86400 秒之间")
+
+        if wake_time == sleep_time:
+            raise ValueError("定时亮屏与定时息屏时间不能相同")
+
+        return cls(
+            trading_poll_seconds=round(trading_poll, 1),
+            idle_poll_seconds=round(idle_poll, 1),
+            backlight_takeover=takeover,
+            backlight_active_percent=active_pct,
+            backlight_dim_percent=dim_pct,
+            backlight_idle_timeout_seconds=timeout_sec,
+            screen_off_idle_seconds=screen_off_sec,
+            screen_schedule_enabled=schedule_enabled,
+            screen_wake_time=wake_time,
+            screen_sleep_time=sleep_time,
+            screen_schedule_trading_days_only=trading_days_only,
+        )
+
+
+@dataclass(frozen=True)
+class WatchlistItem:
+    """自选股条目（独立于持仓，不要求已持有该标的）。"""
+
+    symbol: str
+    name: str
+    security_type: SecurityType
+    note: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        """序列化为字典。"""
+        return {
+            "symbol": self.symbol,
+            "name": self.name,
+            "security_type": self.security_type.value,
+            "note": self.note,
+        }
+
+    @classmethod
+    def from_dict(cls, raw_data: dict[str, object]) -> "WatchlistItem":
+        """从字典校验构造 WatchlistItem。"""
+        symbol = str(raw_data.get("symbol", "")).strip()
+        if not symbol:
+            raise ValueError("自选股条目缺少 symbol")
+
+        name = str(raw_data.get("name", "")).strip() or symbol
+        raw_type = str(raw_data.get("security_type", SecurityType.STOCK.value)).strip().upper()
+        security_type = SecurityType(raw_type)
+        note = str(raw_data.get("note", "")).strip()
+        return cls(symbol=symbol, name=name, security_type=security_type, note=note)
+
+
+@dataclass
+class WatchlistGroup:
+    """自选股分组（支持按题材/策略自由分组管理）。"""
+
+    group_id: str
+    name: str
+    items: list[WatchlistItem] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, object]:
+        """序列化为字典。"""
+        return {
+            "group_id": self.group_id,
+            "name": self.name,
+            "items": [item.to_dict() for item in self.items],
+        }
+
+    @classmethod
+    def from_dict(cls, raw_data: dict[str, object]) -> "WatchlistGroup":
+        """从字典校验构造 WatchlistGroup。"""
+        group_id = str(raw_data.get("group_id", "")).strip()
+        name = str(raw_data.get("name", "")).strip()
+        if not group_id or not name:
+            raise ValueError("自选分组缺少 group_id 或 name")
+
+        raw_items = raw_data.get("items", [])
+        if not isinstance(raw_items, list):
+            raise ValueError("自选分组 items 必须为数组")
+
+        items: list[WatchlistItem] = []
+        seen: set[str] = set()
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            item = WatchlistItem.from_dict(entry)
+            if item.symbol in seen:
+                continue
+            seen.add(item.symbol)
+            items.append(item)
+
+        return cls(group_id=group_id, name=name, items=items)
+
+
+def _default_watchlist_groups() -> list[WatchlistGroup]:
+    """返回包含默认自选组的初始列表。"""
+    return [WatchlistGroup(group_id="default", name="默认自选", items=[])]
 
 
 @dataclass
@@ -355,23 +679,34 @@ class PortfolioLedger:
     updated_at: str = ""
     trading_date: str = ""
     fee_profile: FeeProfile = field(default_factory=FeeProfile)
+    runtime_settings: RuntimeSettings = field(default_factory=RuntimeSettings)
     account: AccountState = field(default_factory=AccountState)
     positions: list[PositionRecord] = field(default_factory=list)
+    watchlist_groups: list[WatchlistGroup] = field(default_factory=_default_watchlist_groups)
     intraday_trades: list[TradeRecord] = field(default_factory=list)
     trade_history: list[TradeRecord] = field(default_factory=list)
+    cash_transfers: list[CashTransferRecord] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, object]:
-        """序列化为可写入 JSON 的字典。"""
+    def to_hot_state_dict(self) -> dict[str, object]:
+        """仅序列化不含历史流水数组的热状态（供 SQLite meta 紧凑原子保存）。"""
         return {
             "schema_version": self.schema_version,
             "updated_at": self.updated_at,
             "trading_date": self.trading_date,
             "fee_profile": self.fee_profile.to_dict(),
+            "runtime_settings": self.runtime_settings.to_dict(),
             "account": self.account.to_dict(),
             "positions": [position.to_dict() for position in self.positions],
-            "intraday_trades": [trade.to_dict() for trade in self.intraday_trades],
-            "trade_history": [trade.to_dict() for trade in self.trade_history],
+            "watchlist_groups": [group.to_dict() for group in self.watchlist_groups],
         }
+
+    def to_dict(self) -> dict[str, object]:
+        """序列化为可写入 JSON 的完整字典。"""
+        payload = self.to_hot_state_dict()
+        payload["intraday_trades"] = [trade.to_dict() for trade in self.intraday_trades]
+        payload["trade_history"] = [trade.to_dict() for trade in self.trade_history]
+        payload["cash_transfers"] = [transfer.to_dict() for transfer in self.cash_transfers]
+        return payload
 
     @classmethod
     def from_dict(cls, raw_data: dict[str, object]) -> "PortfolioLedger":
@@ -388,6 +723,13 @@ class PortfolioLedger:
 
         fee_raw = raw_data.get("fee_profile")
         fee_profile = FeeProfile.from_dict(fee_raw) if isinstance(fee_raw, dict) else FeeProfile()
+
+        settings_raw = raw_data.get("runtime_settings")
+        runtime_settings = (
+            RuntimeSettings.from_dict(settings_raw)
+            if isinstance(settings_raw, dict)
+            else RuntimeSettings()
+        )
 
         account_raw = raw_data.get("account")
         account = AccountState.from_dict(account_raw) if isinstance(account_raw, dict) else AccountState()
@@ -407,6 +749,22 @@ class PortfolioLedger:
             seen_symbols.add(record.symbol)
             positions.append(record)
 
+        watchlist_raw = raw_data.get("watchlist_groups")
+        watchlist_groups: list[WatchlistGroup] = []
+        if isinstance(watchlist_raw, list):
+            seen_group_ids: set[str] = set()
+            for group_entry in watchlist_raw:
+                if not isinstance(group_entry, dict):
+                    continue
+                group_obj = WatchlistGroup.from_dict(group_entry)
+                if group_obj.group_id in seen_group_ids:
+                    continue
+                seen_group_ids.add(group_obj.group_id)
+                watchlist_groups.append(group_obj)
+
+        if not watchlist_groups:
+            watchlist_groups = _default_watchlist_groups()
+
         intraday_raw = raw_data.get("intraday_trades", [])
         if not isinstance(intraday_raw, list):
             raise ValueError("intraday_trades 必须为数组")
@@ -417,15 +775,23 @@ class PortfolioLedger:
             raise ValueError("trade_history 必须为数组")
         trade_history = [TradeRecord.from_dict(item) for item in history_raw if isinstance(item, dict)]
 
+        transfers_raw = raw_data.get("cash_transfers", [])
+        if not isinstance(transfers_raw, list):
+            raise ValueError("cash_transfers 必须为数组")
+        cash_transfers = [CashTransferRecord.from_dict(item) for item in transfers_raw if isinstance(item, dict)]
+
         return cls(
             schema_version=raw_version,
             updated_at=str(raw_data.get("updated_at", "")).strip(),
             trading_date=str(raw_data.get("trading_date", "")).strip(),
             fee_profile=fee_profile,
+            runtime_settings=runtime_settings,
             account=account,
             positions=positions,
+            watchlist_groups=watchlist_groups,
             intraday_trades=intraday_trades,
             trade_history=trade_history,
+            cash_transfers=cash_transfers,
         )
 
 
@@ -476,6 +842,34 @@ class PositionSnapshot:
 
 
 @dataclass(frozen=True)
+class WatchlistItemSnapshot:
+    """供 UI 与 Web 消费的单只自选股实时快照。"""
+
+    symbol: str
+    name: str
+    security_type: SecurityType
+    note: str
+    last_price: Decimal
+    prev_close_price: Decimal
+    open_price: Decimal
+    high_price: Decimal
+    low_price: Decimal
+    change_percent: Decimal
+    is_held: bool
+    has_live_quote: bool
+    is_suspended: bool
+
+
+@dataclass(frozen=True)
+class WatchlistGroupSnapshot:
+    """供 UI 与 Web 消费的自选股分组只读快照。"""
+
+    group_id: str
+    name: str
+    items: tuple[WatchlistItemSnapshot, ...]
+
+
+@dataclass(frozen=True)
 class PortfolioSnapshot:
     """供 CardputerZero UI 与 Web 后台只读消费的完整账户快照。"""
 
@@ -497,4 +891,103 @@ class PortfolioSnapshot:
     total_realized_pnl: Decimal
     total_cum_pnl: Decimal
     positions: tuple[PositionSnapshot, ...]
+    watchlist_groups: tuple[WatchlistGroupSnapshot, ...] = ()
     last_error: str = ""
+    unit_nav: Decimal = Decimal("1.0000")
+    total_cum_pnl_rate: Decimal = ZERO
+
+
+@dataclass(frozen=True)
+class ActivityLogItem:
+    """供 Web 分页查询展示的统一成交与银证转账流水项。"""
+
+    record_id: int
+    record_type: str
+    trade_date: str
+    timestamp: str
+    action: str
+    symbol: str
+    name: str
+    quantity: int
+    price: Decimal
+    amount: Decimal
+    fee_total: Decimal
+    fee_is_estimated: bool = False
+    note: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        """序列化为 JSON 兼容字典。"""
+        return {
+            "record_id": self.record_id,
+            "record_type": self.record_type,
+            "trade_date": self.trade_date,
+            "timestamp": self.timestamp,
+            "action": self.action,
+            "symbol": self.symbol,
+            "name": self.name,
+            "quantity": self.quantity,
+            "price": str(self.price),
+            "amount": str(self.amount),
+            "fee_total": str(self.fee_total),
+            "fee_is_estimated": self.fee_is_estimated,
+            "note": self.note,
+        }
+
+
+@dataclass(frozen=True)
+class ActivityLogPage:
+    """分页操作流水查询结果契约。"""
+
+    items: tuple[ActivityLogItem, ...]
+    total: int
+    page: int
+    page_size: int
+
+    @property
+    def total_pages(self) -> int:
+        """计算总页数（至少返回 1）。"""
+        if self.page_size <= 0 or self.total <= 0:
+            return 1
+
+        return (self.total + self.page_size - 1) // self.page_size
+
+
+@dataclass(frozen=True)
+class ClearedPositionSummary:
+    """历史已清仓股票的聚合复盘统计只读契约。"""
+
+    symbol: str
+    name: str
+    security_type: str
+    first_trade_date: str
+    last_sell_date: str
+    trade_count: int
+    total_buy_qty: int
+    total_sell_qty: int
+    avg_buy_price: Decimal
+    avg_sell_price: Decimal
+    total_buy_cost: Decimal
+    total_sell_proceeds: Decimal
+    total_fees: Decimal
+    realized_pnl: Decimal
+    realized_pnl_rate: Decimal
+
+    def to_dict(self) -> dict[str, object]:
+        """序列化为 JSON 兼容字典。"""
+        return {
+            "symbol": self.symbol,
+            "name": self.name,
+            "security_type": self.security_type,
+            "first_trade_date": self.first_trade_date,
+            "last_sell_date": self.last_sell_date,
+            "trade_count": self.trade_count,
+            "total_buy_qty": self.total_buy_qty,
+            "total_sell_qty": self.total_sell_qty,
+            "avg_buy_price": str(self.avg_buy_price),
+            "avg_sell_price": str(self.avg_sell_price),
+            "total_buy_cost": str(self.total_buy_cost),
+            "total_sell_proceeds": str(self.total_sell_proceeds),
+            "total_fees": str(self.total_fees),
+            "realized_pnl": str(self.realized_pnl),
+            "realized_pnl_rate": str(self.realized_pnl_rate),
+        }

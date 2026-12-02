@@ -21,12 +21,21 @@ from carputer_stock.platform.linux_zero import (
     EscHoldTracker,
     convert_rgb888_to_bgra32,
     convert_rgb888_to_rgb565,
+    resolve_evdev_keycode,
     rotate_rgb888_90_cw,
 )
 from carputer_stock.service.market_sync_service import MarketSyncService
 from carputer_stock.service.portfolio_service import PortfolioService
-from carputer_stock.ui.controller import SortMode, UiController, UiView
-from carputer_stock.ui.renderer import render_tui_frame
+from carputer_stock.ui.controller import (
+    STATUS_HELP_ITEMS,
+    STATUS_HELP_VISIBLE_ROWS,
+    SortColumn,
+    SortMode,
+    UiController,
+    UiView,
+    sort_positions,
+)
+from carputer_stock.ui.renderer import render_rgb_frame, render_tui_frame
 
 
 class _FakeProvider(QuoteProvider):
@@ -128,8 +137,22 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
             controller.handle_key(KeyAction.RIGHT, snap)
             self.assertEqual(controller.state.active_view, UiView.POSITIONS)
 
+            # O 进入表头选择框 -> D 移到持仓列 -> Enter 切换持仓盈亏排序 -> S 回到列表 -> Enter 进入详情
             controller.handle_key(KeyAction.CYCLE_SORT, snap)
-            self.assertEqual(controller.state.sort_mode, SortMode.CHANGE_PCT)
+            self.assertTrue(controller.state.sort_header_focused)
+            self.assertEqual(controller.state.sort_header_column, SortColumn.DAILY)
+
+            controller.handle_key(KeyAction.RIGHT, snap)
+            self.assertEqual(controller.state.active_view, UiView.POSITIONS)
+            self.assertEqual(controller.state.sort_header_column, SortColumn.HOLDING)
+
+            controller.handle_key(KeyAction.ENTER, snap)
+            self.assertEqual(controller.state.sort_mode, SortMode.HOLDING_PNL)
+            self.assertTrue(controller.state.sort_descending)
+            self.assertTrue(controller.state.sort_header_focused)
+
+            controller.handle_key(KeyAction.DOWN, snap)
+            self.assertFalse(controller.state.sort_header_focused)
 
             controller.handle_key(KeyAction.ENTER, snap)
             self.assertEqual(controller.state.active_view, UiView.DETAIL)
@@ -146,15 +169,304 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
             )
             frame = render_tui_frame(snap, controller.state, telemetry, service.get_metrics())
             self.assertIn("****", frame)
+            self.assertIn("股数:****", frame)
             self.assertIn("摊薄保本价", frame)
 
-            # 盘后超过无操作阈值自动调暗，按键立即唤醒恢复
-            dim_level = controller.evaluate_power_saving(MarketSessionState.POST_CLOSE, now_monotonic=400.0)
-            self.assertEqual(dim_level, 15)
-            self.assertTrue(controller.state.is_auto_dimmed)
-            wake_effect = controller.handle_key(KeyAction.RIGHT, snap, now_monotonic=405.0)
-            self.assertEqual(wake_effect.new_backlight_percent, 100)
-            self.assertFalse(controller.state.is_auto_dimmed)
+            # 无网络采样时延迟显示 '--' 而非 '0ms'，并支持 W/S 上下滚动查看完整快捷键教程
+            controller.handle_key(KeyAction.JUMP_STATUS, snap)
+            status_frame = render_tui_frame(snap, controller.state, telemetry, service.get_metrics())
+            self.assertIn("延迟: --", status_frame)
+            self.assertNotIn("0.0ms", status_frame)
+            self.assertIn("1-4/10", status_frame)
+            self.assertIn("O / W到顶", status_frame)
+
+            # 向下滚动到底并验证越界钳制与 5-9 排序教程可见
+            max_offset = len(STATUS_HELP_ITEMS) - STATUS_HELP_VISIBLE_ROWS
+            for _ in range(max_offset + 3):
+                controller.handle_key(KeyAction.DOWN, snap)
+            self.assertEqual(controller.state.status_scroll_offset, max_offset)
+            scrolled_frame = render_tui_frame(snap, controller.state, telemetry, service.get_metrics())
+            self.assertIn("8 / 9", scrolled_frame)
+            self.assertIn("ESC 键", scrolled_frame)
+
+            controller.handle_key(KeyAction.UP, snap)
+            self.assertEqual(controller.state.status_scroll_offset, max_offset - 1)
+
+    def test_direct_arrow_keys_without_fn_and_input_mode_restore(self) -> None:
+        # CardputerZero 实机 46 键：免 Fn、免符号直按 WASD / FZXC / 1-9 / G / O / I
+        self.assertEqual(resolve_evdev_keycode(17, text_input_mode=False), KeyAction.UP)
+        self.assertEqual(resolve_evdev_keycode(31, text_input_mode=False), KeyAction.DOWN)
+        self.assertEqual(resolve_evdev_keycode(30, text_input_mode=False), KeyAction.LEFT)
+        self.assertEqual(resolve_evdev_keycode(32, text_input_mode=False), KeyAction.RIGHT)
+        self.assertEqual(resolve_evdev_keycode(4, text_input_mode=False), KeyAction.JUMP_WATCHLIST)
+        self.assertEqual(resolve_evdev_keycode(6, text_input_mode=False), KeyAction.SORT_MARKET_VALUE)
+        self.assertEqual(resolve_evdev_keycode(7, text_input_mode=False), KeyAction.SORT_DAILY_PNL)
+        self.assertEqual(resolve_evdev_keycode(8, text_input_mode=False), KeyAction.SORT_CHANGE_PCT)
+        self.assertEqual(resolve_evdev_keycode(9, text_input_mode=False), KeyAction.SORT_HOLDING_PNL)
+        self.assertEqual(resolve_evdev_keycode(10, text_input_mode=False), KeyAction.SORT_HOLDING_PNL_RATE)
+        self.assertEqual(resolve_evdev_keycode(34, text_input_mode=False), KeyAction.CYCLE_GROUP)
+        self.assertEqual(resolve_evdev_keycode(24, text_input_mode=False), KeyAction.CYCLE_SORT)
+        self.assertEqual(resolve_evdev_keycode(23, text_input_mode=False), KeyAction.INVERT_SORT)
+        # 文字输入态恢复全部字母与数字为普通输入，仅标准方向键生效
+        self.assertIsNone(resolve_evdev_keycode(17, text_input_mode=True))
+        self.assertIsNone(resolve_evdev_keycode(30, text_input_mode=True))
+        self.assertIsNone(resolve_evdev_keycode(10, text_input_mode=True))
+        self.assertIsNone(resolve_evdev_keycode(23, text_input_mode=True))
+        self.assertEqual(resolve_evdev_keycode(103, text_input_mode=True), KeyAction.UP)
+
+    def test_positions_header_focus_direct_sort_and_invert(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            metrics = MetricsRegistry()
+            store = LedgerStore(root / "ledger.json", root / "backups", metrics=metrics)
+            fixed_now = datetime(2026, 11, 27, 14, 0, tzinfo=CHINA_TZ)
+            service = PortfolioService(store=store, metrics=metrics, clock=lambda: fixed_now)
+            service.calibrate_snapshot(
+                cash_available_raw="20000",
+                cash_frozen_raw="0",
+                positions_input=[
+                    {"symbol": "600519", "name": "贵州茅台", "quantity": 100, "avg_cost_price": "1500"},
+                    {"symbol": "000001", "name": "平安银行", "quantity": 2000, "avg_cost_price": "10"},
+                    {"symbol": "510300", "name": "沪深300ETF", "quantity": 5000, "avg_cost_price": "4.0"},
+                ],
+            )
+            service.update_quotes(
+                new_quotes={
+                    # 茅台：市值最大(153000)，日盈亏+3000(+2%)，浮盈+3000(+2%)
+                    "sh600519": Quote(
+                        symbol="sh600519",
+                        name="贵州茅台",
+                        last_price=Decimal("1530.00"),
+                        prev_close=Decimal("1500.00"),
+                        source="tencent",
+                    ),
+                    # 平安：市值24000，日盈亏+2000(+9.09%)，浮盈+4000(+20%)
+                    "sz000001": Quote(
+                        symbol="sz000001",
+                        name="平安银行",
+                        last_price=Decimal("12.00"),
+                        prev_close=Decimal("11.00"),
+                        source="tencent",
+                    ),
+                    # ETF：市值19000，日盈亏-1000(-5%)，浮盈-1000(-5%)
+                    "sh510300": Quote(
+                        symbol="sh510300",
+                        name="沪深300ETF",
+                        last_price=Decimal("3.800"),
+                        prev_close=Decimal("4.000"),
+                        source="tencent",
+                    ),
+                },
+                source_name="tencent",
+                health_state=SyncHealthState.HEALTHY,
+            )
+            snap = service.get_snapshot()
+
+            # 验证 5 个排序维度在降序与升序下的精确结果
+            self.assertEqual(
+                [p.symbol for p in sort_positions(snap.positions, SortMode.MARKET_VALUE, True)],
+                ["sh600519", "sz000001", "sh510300"],
+            )
+            self.assertEqual(
+                [p.symbol for p in sort_positions(snap.positions, SortMode.DAILY_PNL, True)],
+                ["sh600519", "sz000001", "sh510300"],
+            )
+            self.assertEqual(
+                [p.symbol for p in sort_positions(snap.positions, SortMode.CHANGE_PCT, True)],
+                ["sz000001", "sh600519", "sh510300"],
+            )
+            self.assertEqual(
+                [p.symbol for p in sort_positions(snap.positions, SortMode.HOLDING_PNL, True)],
+                ["sz000001", "sh600519", "sh510300"],
+            )
+            self.assertEqual(
+                [p.symbol for p in sort_positions(snap.positions, SortMode.HOLDING_PNL_RATE, True)],
+                ["sz000001", "sh600519", "sh510300"],
+            )
+            self.assertEqual(
+                [p.symbol for p in sort_positions(snap.positions, SortMode.HOLDING_PNL_RATE, False)],
+                ["sh510300", "sh600519", "sz000001"],
+            )
+
+            controller = UiController(visible_rows=3)
+            controller.handle_key(KeyAction.JUMP_POSITIONS, snap)
+
+            # 在第 0 行按 W(UP) 进入表头选择框
+            controller.handle_key(KeyAction.UP, snap)
+            self.assertTrue(controller.state.sort_header_focused)
+            self.assertEqual(controller.state.sort_header_column, SortColumn.DAILY)
+
+            # 中列(今日)按 Enter 执行 4 态循环：额▼ -> 额▲ -> %▼ -> %▲ -> 额▼
+            controller.handle_key(KeyAction.ENTER, snap)
+            self.assertEqual(
+                (controller.state.sort_mode, controller.state.sort_descending),
+                (SortMode.DAILY_PNL, False),
+            )
+            controller.handle_key(KeyAction.ENTER, snap)
+            self.assertEqual(
+                (controller.state.sort_mode, controller.state.sort_descending),
+                (SortMode.CHANGE_PCT, True),
+            )
+            controller.handle_key(KeyAction.ENTER, snap)
+            self.assertEqual(
+                (controller.state.sort_mode, controller.state.sort_descending),
+                (SortMode.CHANGE_PCT, False),
+            )
+            controller.handle_key(KeyAction.ENTER, snap)
+            self.assertEqual(
+                (controller.state.sort_mode, controller.state.sort_descending),
+                (SortMode.DAILY_PNL, True),
+            )
+
+            # 右移到持仓列，按 3 次 Enter 切到持仓浮盈%降序，再按 I 键秒反转成升序
+            controller.handle_key(KeyAction.RIGHT, snap)
+            self.assertEqual(controller.state.sort_header_column, SortColumn.HOLDING)
+            controller.handle_key(KeyAction.ENTER, snap)
+            self.assertEqual(
+                (controller.state.sort_mode, controller.state.sort_descending),
+                (SortMode.HOLDING_PNL, True),
+            )
+            controller.handle_key(KeyAction.ENTER, snap)
+            self.assertEqual(
+                (controller.state.sort_mode, controller.state.sort_descending),
+                (SortMode.HOLDING_PNL, False),
+            )
+            controller.handle_key(KeyAction.ENTER, snap)
+            self.assertEqual(
+                (controller.state.sort_mode, controller.state.sort_descending),
+                (SortMode.HOLDING_PNL_RATE, True),
+            )
+
+            controller.handle_key(KeyAction.INVERT_SORT, snap)
+            self.assertEqual(
+                (controller.state.sort_mode, controller.state.sort_descending),
+                (SortMode.HOLDING_PNL_RATE, False),
+            )
+
+            # 短按 BACK 退出表头聚焦并留在持仓页
+            controller.handle_key(KeyAction.BACK, snap)
+            self.assertFalse(controller.state.sort_header_focused)
+            self.assertEqual(controller.state.active_view, UiView.POSITIONS)
+
+            # 在列表态直按数字 9 切持仓%（已为升序 -> 切回降序），再按 5 切市值降序，再按 5 切市值升序
+            controller.handle_key(KeyAction.DOWN, snap)
+            self.assertEqual(controller.state.selected_index, 1)
+            controller.handle_key(KeyAction.SORT_HOLDING_PNL_RATE, snap)
+            self.assertEqual(
+                (controller.state.sort_mode, controller.state.sort_descending),
+                (SortMode.HOLDING_PNL_RATE, True),
+            )
+            self.assertEqual(controller.state.selected_index, 0)
+
+            controller.handle_key(KeyAction.SORT_MARKET_VALUE, snap)
+            self.assertEqual(
+                (controller.state.sort_mode, controller.state.sort_descending),
+                (SortMode.MARKET_VALUE, True),
+            )
+            controller.handle_key(KeyAction.SORT_MARKET_VALUE, snap)
+            self.assertEqual(
+                (controller.state.sort_mode, controller.state.sort_descending),
+                (SortMode.MARKET_VALUE, False),
+            )
+
+            # 在列表深处按 O 一键进入表头且自动框选当前排序列(市值)，再按 O 退出保留原行，按 S 则回第 0 行
+            controller.handle_key(KeyAction.DOWN, snap)
+            controller.handle_key(KeyAction.CYCLE_SORT, snap)
+            self.assertTrue(controller.state.sort_header_focused)
+            self.assertEqual(controller.state.sort_header_column, SortColumn.MARKET_VALUE)
+
+            telemetry = DeviceTelemetry(
+                lan_ip="192.0.2.10",
+                web_port=8080,
+                battery_percent=92,
+                memory_rss_mb=22.0,
+                backlight_percent=80,
+            )
+            tui_focused = render_tui_frame(snap, controller.state, telemetry, service.get_metrics())
+            self.assertIn("[市值▲]", tui_focused)
+            rgb_focused = render_rgb_frame(snap, controller.state, telemetry, service.get_metrics())
+            if rgb_focused is not None:
+                self.assertEqual(len(rgb_focused), 320 * 170 * 3)
+
+            controller.handle_key(KeyAction.DOWN, snap)
+            self.assertFalse(controller.state.sort_header_focused)
+            self.assertEqual(controller.state.selected_index, 0)
+
+            # 升序状态下进入 DETAIL 应精确打开排名第 0 的标（市值最小的 510300）
+            controller.handle_key(KeyAction.ENTER, snap)
+            self.assertEqual(controller.state.active_view, UiView.DETAIL)
+            detail_tui = render_tui_frame(snap, controller.state, telemetry, service.get_metrics())
+            self.assertIn("沪深300ETF", detail_tui)
+
+    def test_post_close_stale_badge_not_false_alarm(self) -> None:
+        from carputer_stock.ui.renderer import _sync_badge
+        from carputer_stock.domain.models import PortfolioSnapshot
+
+        closed_snap = PortfolioSnapshot(
+            generated_at="2026-11-27T18:00:00+08:00",
+            trading_date="2026-11-27",
+            session_state=MarketSessionState.POST_CLOSE,
+            sync_health=SyncHealthState.HEALTHY,
+            active_source="tencent",
+            stale_seconds=50.0,
+            total_asset=Decimal("10000"),
+            total_market_value=Decimal("0"),
+            cash_available=Decimal("10000"),
+            cash_frozen=Decimal("0"),
+            position_ratio=Decimal("0"),
+            daily_pnl=Decimal("0"),
+            daily_pnl_rate=Decimal("0"),
+            total_holding_pnl=Decimal("0"),
+            total_holding_pnl_rate=Decimal("0"),
+            total_realized_pnl=Decimal("0"),
+            total_cum_pnl=Decimal("0"),
+            positions=(),
+        )
+        label, is_warn = _sync_badge(closed_snap, stale_warn_seconds=20.0, idle_poll_seconds=60.0)
+        self.assertFalse(is_warn)
+        self.assertNotIn("陈旧", label)
+
+    def test_backlight_takeover_off_by_default_and_configurable(self) -> None:
+        from carputer_stock.domain.models import PortfolioSnapshot, RuntimeSettings
+
+        snap = PortfolioSnapshot(
+            generated_at="2026-11-27T18:00:00+08:00",
+            trading_date="2026-11-27",
+            session_state=MarketSessionState.POST_CLOSE,
+            sync_health=SyncHealthState.HEALTHY,
+            active_source="tencent",
+            stale_seconds=0.0,
+            total_asset=Decimal("0"),
+            total_market_value=Decimal("0"),
+            cash_available=Decimal("0"),
+            cash_frozen=Decimal("0"),
+            position_ratio=Decimal("0"),
+            daily_pnl=Decimal("0"),
+            daily_pnl_rate=Decimal("0"),
+            total_holding_pnl=Decimal("0"),
+            total_holding_pnl_rate=Decimal("0"),
+            total_realized_pnl=Decimal("0"),
+            total_cum_pnl=Decimal("0"),
+            positions=(),
+        )
+        # 默认不接管系统背光（即便系统运行时间很大也不改动）
+        controller = UiController(visible_rows=3, initial_monotonic=10000.0)
+        default_settings = RuntimeSettings()
+        self.assertFalse(default_settings.backlight_takeover)
+        self.assertIsNone(controller.evaluate_power_saving(MarketSessionState.POST_CLOSE, 10500.0, default_settings))
+
+        # 用户显式开启接管后：首次应用正常亮度，达到超时后才调暗，按键立即唤醒
+        enabled = RuntimeSettings(
+            backlight_takeover=True,
+            backlight_active_percent=85,
+            backlight_dim_percent=10,
+            backlight_idle_timeout_seconds=120,
+        )
+        self.assertEqual(controller.evaluate_power_saving(MarketSessionState.POST_CLOSE, 10500.0, enabled), 85)
+        self.assertIsNone(controller.evaluate_power_saving(MarketSessionState.POST_CLOSE, 10560.0, enabled))
+        self.assertEqual(controller.evaluate_power_saving(MarketSessionState.POST_CLOSE, 10630.0, enabled), 10)
+        wake = controller.handle_key(KeyAction.RIGHT, snap, now_monotonic=10635.0, settings=enabled)
+        self.assertEqual(wake.new_backlight_percent, 85)
 
     def test_framebuffer_pixel_converters(self) -> None:
         # 2x1 像素：纯红 + 纯蓝
@@ -182,6 +494,194 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
         self.assertIsNone(tracker.poll_timeout(21.0))
         self.assertEqual(tracker.poll_timeout(21.6), KeyAction.QUIT)
         self.assertIsNone(tracker.on_esc_event(0, 21.8))
+
+    def test_intraday_cleared_position_still_fetches_prev_close_for_daily_pnl(self) -> None:
+        """当日清仓的昨仓标的必须继续拉取行情以获取昨收价，避免当日盈亏回退均价。"""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            metrics = MetricsRegistry()
+            store = LedgerStore(root / "ledger.json", root / "backups", metrics=metrics)
+            fixed_now = datetime(2026, 11, 27, 14, 30, tzinfo=CHINA_TZ)
+            service = PortfolioService(store=store, metrics=metrics, clock=lambda: fixed_now)
+
+            service.calibrate_snapshot(
+                cash_available_raw="10000",
+                cash_frozen_raw="0",
+                positions_input=[
+                    {
+                        "symbol": "002261",
+                        "name": "拓维信息",
+                        "quantity": 1900,
+                        "avg_cost_price": "20.4976",
+                        "prev_close_quantity": 1900,
+                    }
+                ],
+            )
+            # 当日全部清仓
+            sell_res = service.record_trade(
+                raw_symbol="002261",
+                side_str="SELL",
+                quantity=1900,
+                price_raw="21.880",
+                fee_override_raw="30.16",
+            )
+            self.assertTrue(sell_res.ok)
+
+            # 即便 quantity == 0，因为 prev_close_quantity == 1900，仍须在行情追踪列表中
+            self.assertIn("sz002261", service.get_tracked_symbols())
+
+            provider = _FakeProvider(
+                "tencent",
+                quotes={
+                    "sz002261": Quote(
+                        symbol="sz002261",
+                        name="拓维信息",
+                        last_price=Decimal("23.06"),
+                        prev_close=Decimal("20.96"),
+                        source="tencent",
+                    )
+                },
+            )
+            sync = MarketSyncService(
+                portfolio_service=service,
+                providers=[provider],
+                metrics=metrics,
+                clock=lambda: fixed_now,
+            )
+            self.assertTrue(sync.poll_once())
+            snap = service.get_snapshot()
+            # (21.880 - 20.96) * 1900 - 30.16 = 1748.00 - 30.16 = 1717.84
+            self.assertEqual(snap.daily_pnl, Decimal("1717.84"))
+
+    def test_evdev_read_skips_syn_msc_and_keyup_without_spurious_none(self) -> None:
+        """验证单次按键伴随的 EV_MSC/EV_SYN/松键事件会在内部跳过，不阻塞连按响应。"""
+        import os
+        from carputer_stock.platform.linux_zero import (
+            LinuxZeroPlatformBackend,
+            _EVDEV_EVENT_STRUCT,
+        )
+
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
+        backend = LinuxZeroPlatformBackend.__new__(LinuxZeroPlatformBackend)
+        backend._evdev_fd = read_fd
+        backend._terminal_fallback = None
+        backend._esc_tracker = EscHoldTracker()
+        backend._text_input_mode = False
+        try:
+            # 模拟快速连按 S 两次：每次包含 EV_MSC(4) + EV_KEY down(1) + EV_SYN(0) + EV_KEY up(0) + EV_SYN(0)
+            events = b"".join(
+                [
+                    _EVDEV_EVENT_STRUCT.pack(0, 0, 4, 4, 31),
+                    _EVDEV_EVENT_STRUCT.pack(0, 0, 1, 31, 1),
+                    _EVDEV_EVENT_STRUCT.pack(0, 0, 0, 0, 0),
+                    _EVDEV_EVENT_STRUCT.pack(0, 0, 1, 31, 0),
+                    _EVDEV_EVENT_STRUCT.pack(0, 0, 0, 0, 0),
+                    _EVDEV_EVENT_STRUCT.pack(0, 0, 4, 4, 31),
+                    _EVDEV_EVENT_STRUCT.pack(0, 0, 1, 31, 1),
+                    _EVDEV_EVENT_STRUCT.pack(0, 0, 0, 0, 0),
+                ]
+            )
+            os.write(write_fd, events)
+            self.assertEqual(backend.read_key_nonblocking(timeout_seconds=0.05), KeyAction.DOWN)
+            self.assertEqual(backend.read_key_nonblocking(timeout_seconds=0.0), KeyAction.DOWN)
+            self.assertIsNone(backend.read_key_nonblocking(timeout_seconds=0.0))
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
+    def test_screen_idle_auto_off_and_schedule_wake_sleep(self) -> None:
+        """验证无操作自动关屏、开盘前定时亮屏、盘后定时息屏、周末不误亮及按键唤醒。"""
+        from carputer_stock.domain.models import PortfolioSnapshot, RuntimeSettings
+
+        snap = PortfolioSnapshot(
+            generated_at="2026-11-30T15:30:00+08:00",
+            trading_date="2026-11-30",
+            session_state=MarketSessionState.POST_CLOSE,
+            sync_health=SyncHealthState.HEALTHY,
+            active_source="tencent",
+            stale_seconds=0.0,
+            total_asset=Decimal("0"),
+            total_market_value=Decimal("0"),
+            cash_available=Decimal("0"),
+            cash_frozen=Decimal("0"),
+            position_ratio=Decimal("0"),
+            daily_pnl=Decimal("0"),
+            daily_pnl_rate=Decimal("0"),
+            total_holding_pnl=Decimal("0"),
+            total_holding_pnl_rate=Decimal("0"),
+            total_realized_pnl=Decimal("0"),
+            total_cum_pnl=Decimal("0"),
+            positions=(),
+        )
+
+        # 配置解析校验：规范化 HH:MM 并拒绝非法/相同时间
+        parsed = RuntimeSettings.from_dict(
+            {
+                "screen_off_idle_seconds": 300,
+                "screen_schedule_enabled": True,
+                "screen_wake_time": "9:10",
+                "screen_sleep_time": "15:30",
+                "screen_schedule_trading_days_only": True,
+                "backlight_active_percent": 75,
+            }
+        )
+        self.assertEqual(parsed.screen_wake_time, "09:10")
+        self.assertEqual(parsed.screen_sleep_time, "15:30")
+        with self.assertRaises(ValueError):
+            RuntimeSettings.from_dict({"screen_wake_time": "09:10", "screen_sleep_time": "09:10"})
+        with self.assertRaises(ValueError):
+            RuntimeSettings.from_dict({"screen_off_idle_seconds": 10})
+
+        controller = UiController(visible_rows=3, initial_monotonic=1000.0)
+        mon_0915 = datetime(2026, 11, 30, 9, 15, tzinfo=CHINA_TZ)
+        mon_1520 = datetime(2026, 11, 30, 15, 20, tzinfo=CHINA_TZ)
+        mon_1530 = datetime(2026, 11, 30, 15, 30, tzinfo=CHINA_TZ)
+        mon_2005 = datetime(2026, 11, 30, 20, 5, tzinfo=CHINA_TZ)
+        sat_0915 = datetime(2026, 12, 5, 9, 15, tzinfo=CHINA_TZ)
+        tue_0910 = datetime(2026, 12, 1, 9, 10, tzinfo=CHINA_TZ)
+
+        # 交易日定时窗内(09:10~15:30)即使超过 300s 无操作也保持常亮
+        self.assertIsNone(
+            controller.evaluate_power_saving(MarketSessionState.TRADING, 1000.0, parsed, now_dt=mon_0915)
+        )
+        self.assertIsNone(
+            controller.evaluate_power_saving(MarketSessionState.POST_CLOSE, 1500.0, parsed, now_dt=mon_1520)
+        )
+        self.assertFalse(controller.state.is_screen_off)
+
+        # 15:30 离开定时亮屏窗口 -> 自动关屏 (0%)
+        self.assertEqual(
+            controller.evaluate_power_saving(MarketSessionState.POST_CLOSE, 1600.0, parsed, now_dt=mon_1530),
+            0,
+        )
+        self.assertTrue(controller.state.is_screen_off)
+
+        # 盘后手动按任意键 -> 立即唤醒回 75%，5 分钟无操作后再次自动息屏
+        wake_effect = controller.handle_key(KeyAction.RIGHT, snap, now_monotonic=2000.0, settings=parsed)
+        self.assertEqual(wake_effect.new_backlight_percent, 75)
+        self.assertFalse(controller.state.is_screen_off)
+        self.assertIsNone(
+            controller.evaluate_power_saving(MarketSessionState.POST_CLOSE, 2100.0, parsed, now_dt=mon_2005)
+        )
+        self.assertEqual(
+            controller.evaluate_power_saving(MarketSessionState.POST_CLOSE, 2305.0, parsed, now_dt=mon_2005),
+            0,
+        )
+        self.assertTrue(controller.state.is_screen_off)
+
+        # 周六 09:15（非交易日）不自动亮屏
+        self.assertIsNone(
+            controller.evaluate_power_saving(MarketSessionState.CLOSED_WEEKEND, 3000.0, parsed, now_dt=sat_0915)
+        )
+        self.assertTrue(controller.state.is_screen_off)
+
+        # 次交易日周二 09:10 -> 开盘前自动亮屏回 75%
+        self.assertEqual(
+            controller.evaluate_power_saving(MarketSessionState.PRE_OPEN, 4000.0, parsed, now_dt=tue_0910),
+            75,
+        )
+        self.assertFalse(controller.state.is_screen_off)
 
 
 if __name__ == "__main__":

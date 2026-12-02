@@ -139,6 +139,42 @@ class TestFeeEstimation(unittest.TestCase):
         self.assertEqual(breakdown.transfer_fee, Decimal("0"))
         self.assertEqual(breakdown.total, Decimal("4.00"))
 
+    def test_changjiang_full_and_net_commission_modes(self) -> None:
+        # 1. 长江全佣模式（万2.3 扣减 2023 年经手费降幅 0.0146‰ = 0.0002154）对账 1900 股 @ 21.880
+        full_profile = FeeProfile()
+        full_res = estimate_trade_fee(
+            price=Decimal("21.880"),
+            quantity=1900,
+            side=TradeSide.SELL,
+            security_type=SecurityType.STOCK,
+            fee_profile=full_profile,
+        )
+        self.assertEqual(full_res.commission, Decimal("8.95"))
+        self.assertEqual(full_res.regulatory_fee, Decimal("0"))
+        self.assertEqual(full_res.stamp_duty, Decimal("20.79"))
+        self.assertEqual(full_res.transfer_fee, Decimal("0.42"))
+        self.assertEqual(full_res.total, Decimal("30.16"))
+
+        # 2. 长江净佣模式（commission_includes_regulatory=False）：额外单收规费 0.0541‰（经手0.0341‰+证管0.02‰）
+        net_profile = FeeProfile(
+            stock_commission_rate=Decimal("0.0001613"),
+            stock_min_commission=Decimal("5.00"),
+            regulatory_fee_rate=Decimal("0.0000541"),
+            commission_includes_regulatory=False,
+        )
+        net_res = estimate_trade_fee(
+            price=Decimal("100.00"),
+            quantity=100,
+            side=TradeSide.BUY,
+            security_type=SecurityType.STOCK,
+            fee_profile=net_profile,
+        )
+        # 10,000 元买入：净佣最低 5.00 + 规费 0.54 + 过户费 0.10 = 5.64
+        self.assertEqual(net_res.commission, Decimal("5.00"))
+        self.assertEqual(net_res.regulatory_fee, Decimal("0.54"))
+        self.assertEqual(net_res.transfer_fee, Decimal("0.10"))
+        self.assertEqual(net_res.total, Decimal("5.64"))
+
 
 if __name__ == "__main__":
     unittest.main()

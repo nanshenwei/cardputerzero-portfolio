@@ -1,16 +1,17 @@
 [Unit]
-Description=carputerStock A-Share Portfolio Monitor for CardputerZero
-After=network-online.target
-Wants=network-online.target
+Description=carputerStock Background Quote & Web Daemon for CardputerZero
+After=network.target
 
 [Service]
 Type=simple
+User=pi
+Group=pi
 WorkingDirectory=/home/pi/carputerStock
 Environment=PYTHONPATH=/home/pi/carputerStock/src
-ExecStart=/usr/bin/python3 -m carputer_stock --config /home/pi/carputerStock/config/local.json --mode auto
+ExecStart=/usr/bin/python3 -m carputer_stock --config /home/pi/carputerStock/config/local.json --mode headless
 Restart=always
-RestartSec=5
-MemoryMax=160M
+RestartSec=3
+MemoryMax=128M
 StandardOutput=journal
 StandardError=journal
 

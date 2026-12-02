@@ -7,6 +7,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 import json
+import os
 
 
 DEFAULT_WEB_HOST = "0.0.0.0"
@@ -39,6 +40,28 @@ class OcrConfig:
         """判断 OCR 端点是否已配置。"""
         return bool(self.endpoint_url.strip())
 
+    def masked_api_key(self) -> str:
+        """返回脱敏后的 API Key 展示文本，避免前端回显明文密钥。"""
+        key = self.api_key.strip()
+        if not key:
+            return ""
+
+        if len(key) <= 8:
+            return "****"
+
+        return f"{key[:4]}****{key[-4:]}"
+
+    def to_public_dict(self) -> dict[str, object]:
+        """导出不含明文密钥的展示字典，供 Web 设置页回显。"""
+        return {
+            "endpoint_url": self.endpoint_url,
+            "model": self.model,
+            "timeout_seconds": self.timeout_seconds,
+            "has_api_key": bool(self.api_key.strip()),
+            "api_key_masked": self.masked_api_key(),
+            "is_configured": self.is_configured,
+        }
+
 
 @dataclass(frozen=True)
 class AppConfig:
@@ -68,8 +91,13 @@ class AppConfig:
 
     @property
     def ledger_path(self) -> Path:
-        """主账本 JSON 文件路径。"""
+        """旧版主账本 JSON 文件路径（用于首次启动自动无感迁移）。"""
         return self.data_dir / "ledger.json"
+
+    @property
+    def db_path(self) -> Path:
+        """主账本 SQLite 单文件数据库路径。"""
+        return self.data_dir / "ledger.db"
 
     @property
     def backup_dir(self) -> Path:
@@ -194,3 +222,37 @@ def load_app_config(config_path: Path | None = None) -> AppConfig:
         color_scheme=color_scheme,
         ocr=ocr_config,
     )
+
+
+def save_ocr_config(config_path: Path, ocr_config: OcrConfig) -> None:
+    """将 OCR 视觉接口配置原子写入本地 config/local.json（不污染 ledger.json 备份）。
+
+    Args:
+        config_path: 本地配置文件路径（如 config/local.json）。
+        ocr_config: 校验后的新 OcrConfig 对象。
+    """
+    existing: dict[str, object] = {}
+    if config_path.exists():
+        try:
+            raw = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                existing = raw
+        except (OSError, json.JSONDecodeError):
+            existing = {}
+
+    existing["ocr"] = {
+        "endpoint_url": ocr_config.endpoint_url.strip(),
+        "api_key": ocr_config.api_key.strip(),
+        "model": ocr_config.model.strip() or "google/gemini-2.5-flash",
+        "timeout_seconds": float(ocr_config.timeout_seconds),
+    }
+
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = config_path.with_suffix(".json.tmp")
+    payload = json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
+    with open(tmp_path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+    os.replace(tmp_path, config_path)

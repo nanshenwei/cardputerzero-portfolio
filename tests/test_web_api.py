@@ -5,6 +5,7 @@
 """
 
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 import base64
 import json
@@ -14,6 +15,9 @@ import unittest
 from carputer_stock.domain.market_hours import CHINA_TZ
 from carputer_stock.infra.ledger_store import LedgerStore
 from carputer_stock.infra.observability import MetricsRegistry
+from carputer_stock.infra.ocr_provider import OcrHoldingsDraft, OcrProvider, OcrTradesDraft, OcrWatchlistDraft
+from carputer_stock.infra.sqlite_store import SqliteLedgerStore
+from carputer_stock.service.daemon_client import DaemonSnapshotClient, deserialize_ui_state_payload
 from carputer_stock.service.portfolio_service import PortfolioService
 from carputer_stock.web.server import WebApiRouter
 
@@ -27,7 +31,13 @@ class TestWebApiIntegration(unittest.TestCase):
         self._metrics = MetricsRegistry()
         store = LedgerStore(root / "ledger.json", root / "backups", metrics=self._metrics)
         fixed_now = datetime(2026, 11, 27, 11, 0, tzinfo=CHINA_TZ)
-        self._service = PortfolioService(store=store, metrics=self._metrics, clock=lambda: fixed_now)
+        self._config_path = root / "local.json"
+        self._service = PortfolioService(
+            store=store,
+            metrics=self._metrics,
+            config_path=self._config_path,
+            clock=lambda: fixed_now,
+        )
         self._refresh_count = 0
 
         def _on_refresh() -> None:
@@ -62,10 +72,18 @@ class TestWebApiIntegration(unittest.TestCase):
         return int(response.status), json.loads(response.body.decode("utf-8"))
 
     def test_end_to_end_pin_trade_calibrate_import_export(self) -> None:
-        # 1. 首页 HTML 与只读健康检查
+        # 1. 首页 HTML 与只读健康检查（确保批量流水默认采用安全的追加模式，防误清空原账本）
         home_resp = self._router.dispatch("GET", "/", {})
         self.assertEqual(int(home_resp.status), 200)
-        self.assertIn("carputerStock", home_resp.body.decode("utf-8"))
+        home_html = home_resp.body.decode("utf-8")
+        self.assertIn("carputerStock", home_html)
+        append_opt_pos = home_html.find('<option value="false" selected>追加记入当前账本')
+        reset_opt_pos = home_html.find('<option value="true">清空原持仓与历史')
+        self.assertGreater(append_opt_pos, 0)
+        self.assertGreater(reset_opt_pos, append_opt_pos)
+        self.assertIn("window.confirm(warnText)", home_html)
+        self.assertIn('id="ocrPasteZone"', home_html)
+        self.assertIn("handleOcrPaste", home_html)
 
         status, health = self._call_json("GET", "/api/health")
         self.assertEqual(status, 200)
@@ -142,7 +160,166 @@ class TestWebApiIntegration(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(ocr_res["error_code"], "OCR_NOT_CONFIGURED")
 
-        # 7. JSON 备份导出与恢复
+        # 7. 运行与背光设置热更新接口校验
+        status, settings_res = self._call_json(
+            "POST",
+            "/api/settings",
+            {
+                "trading_poll_seconds": "2.5",
+                "idle_poll_seconds": "60",
+                "backlight_takeover": True,
+                "backlight_active_percent": 80,
+                "backlight_dim_percent": 15,
+                "backlight_idle_timeout_seconds": 180,
+            },
+            pin="2468",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(settings_res["runtime_settings"]["trading_poll_seconds"], 2.5)
+        self.assertTrue(settings_res["runtime_settings"]["backlight_takeover"])
+
+        # 8. AI 视觉接口配置热更新与脱敏回显
+        status, ocr_cfg = self._call_json(
+            "POST",
+            "/api/ocr-config",
+            {
+                "endpoint_url": "https://openrouter.ai/api/v1/chat/completions",
+                "model": "google/gemini-2.5-flash",
+                "api_key": "demo-0000-key",
+                "timeout_seconds": 30,
+            },
+            pin="2468",
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(ocr_cfg["ocr"]["is_configured"])
+        self.assertNotIn("0000", str(ocr_cfg["ocr"]["api_key_masked"]))
+
+        # 9. 自选股多分组 CRUD、单票多归属、以及 JSON 导出/导入（不影响持仓与资金）
+        status, grp_res = self._call_json(
+            "POST",
+            "/api/watchlist/groups",
+            {"group_id": "ai", "name": "AI算力"},
+            pin="2468",
+        )
+        self.assertEqual(status, 200)
+        status, grp2_res = self._call_json(
+            "POST",
+            "/api/watchlist/groups",
+            {"group_id": "semi", "name": "半导体"},
+            pin="2468",
+        )
+        self.assertEqual(status, 200)
+        status, wl_res = self._call_json(
+            "POST",
+            "/api/watchlist/items",
+            {"group_ids": ["ai", "semi"], "items": [{"symbol": "603296", "note": "观察"}, {"symbol": "589560"}]},
+            pin="2468",
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("sh603296", self._service.get_tracked_symbols())
+        self.assertIn("sh589560", self._service.get_tracked_symbols())
+        # 同一只股票同时存在于 ai 和 semi 两个分组，但 tracked_symbols 自动去重
+        self.assertEqual(self._service.get_tracked_symbols().count("sh603296"), 1)
+
+        # 通过 item-groups 将 589560 改为仅归属 default 与 ai 两组
+        status, ig_res = self._call_json(
+            "POST",
+            "/api/watchlist/item-groups",
+            {"symbol": "589560", "group_ids": ["default", "ai"]},
+            pin="2468",
+        )
+        self.assertEqual(status, 200)
+        group_symbols = {
+            g["group_id"]: [item["symbol"] for item in g["items"]]
+            for g in ig_res["snapshot"]["watchlist_groups"]
+        }
+        self.assertIn("sh589560", group_symbols["default"])
+        self.assertIn("sh589560", group_symbols["ai"])
+        self.assertNotIn("sh589560", group_symbols["semi"])
+
+        # 自选股 JSON 导出与替换导入（不影响已有持仓）
+        wl_export = self._router.dispatch("GET", "/api/watchlist/export", {})
+        self.assertEqual(int(wl_export.status), 200)
+        import_payload = json.dumps(
+            {
+                "watchlist_groups": [
+                    {
+                        "group_id": "core",
+                        "name": "非常打算持有",
+                        "items": [{"symbol": "600584", "name": "长电科技"}, {"symbol": "000938", "name": "紫光股份"}],
+                    },
+                    {
+                        "group_id": "chip",
+                        "name": "半导体",
+                        "items": [{"symbol": "600584", "name": "长电科技"}, {"symbol": "603893", "name": "瑞芯微"}],
+                    },
+                ]
+            },
+            ensure_ascii=False,
+        )
+        status, wl_imp = self._call_json(
+            "POST",
+            "/api/watchlist/import",
+            {"json_text": import_payload, "replace_all": True},
+            pin="2468",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(wl_imp["snapshot"]["watchlist_groups"]), 2)
+        # 验证原持仓 600519 毫发无损
+        self.assertEqual(wl_imp["snapshot"]["positions"][0]["symbol"], "sh600519")
+
+        # 10. 批量交易流水入账（含精确手续费与减仓均价不变）
+        status, batch_res = self._call_json(
+            "POST",
+            "/api/trades/batch",
+            {
+                "reset_ledger": True,
+                "final_cash_balance": "54448.51",
+                "entries": [
+                    {"trade_date": "2026-11-13", "action": "CASH_IN", "amount": "50000"},
+                    {
+                        "trade_date": "2026-11-20",
+                        "action": "BUY",
+                        "symbol": "603296",
+                        "name": "华勤技术",
+                        "quantity": 200,
+                        "price": "58.490",
+                        "fee_total": "5.12",
+                    },
+                    {
+                        "trade_date": "2026-11-27",
+                        "action": "SELL",
+                        "symbol": "603296",
+                        "name": "华勤技术",
+                        "quantity": 100,
+                        "price": "64.460",
+                        "fee_total": "8.28",
+                    },
+                ],
+            },
+            pin="2468",
+        )
+        self.assertEqual(status, 200)
+        pos_after = batch_res["snapshot"]["positions"][0]
+        self.assertEqual(pos_after["quantity"], 100)
+        # (200 * 58.49 + 5.12) / 200 = 58.5156，减仓后均价严格不变
+        self.assertEqual(pos_after["avg_cost_price"], "58.5156")
+        self.assertEqual(batch_res["snapshot"]["cash_available"], "54448.51")
+
+        # 11. /api/ui-state 守护接口与前台客户端反序列化无损往返校验
+        client = DaemonSnapshotClient("http://127.0.0.1:18080")
+        self.assertIsNone(client.get_metrics().last_quote_latency_ms)
+        status, ui_state_payload = self._call_json("GET", "/api/ui-state")
+        self.assertEqual(status, 200)
+        restored_snap, restored_settings, restored_metrics = deserialize_ui_state_payload(ui_state_payload)
+        self.assertEqual(len(restored_snap.positions), 1)
+        self.assertEqual(restored_snap.positions[0].symbol, "sh603296")
+        self.assertEqual(len(restored_snap.watchlist_groups), 2)
+        self.assertEqual(restored_settings.trading_poll_seconds, 2.5)
+        self.assertTrue(restored_settings.backlight_takeover)
+        self.assertGreater(restored_metrics.counters.get("web_requests", 0), 0)
+
+        # 12. JSON 备份导出与恢复
         export_resp = self._router.dispatch("GET", "/api/export", {})
         self.assertEqual(int(export_resp.status), 200)
         status, restore_res = self._call_json(
@@ -153,6 +330,287 @@ class TestWebApiIntegration(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertTrue(restore_res["ok"])
+
+
+class _FakeTradesOcrProvider(OcrProvider):
+    """测试用交易流水 OCR 桩适配器。"""
+
+    def __init__(self, draft: OcrTradesDraft) -> None:
+        self._draft = draft
+
+    def recognize_holdings(self, image_bytes: bytes, mime_type: str = "image/png") -> OcrHoldingsDraft:
+        _ = (image_bytes, mime_type)
+        return OcrHoldingsDraft(cash_available=None, positions=(), warnings=())
+
+    def recognize_trades(self, image_bytes: bytes, mime_type: str = "image/png") -> OcrTradesDraft:
+        _ = (image_bytes, mime_type)
+        return self._draft
+
+    def recognize_watchlist(self, image_bytes: bytes, mime_type: str = "image/png") -> OcrWatchlistDraft:
+        _ = (image_bytes, mime_type)
+        return OcrWatchlistDraft(items=(), warnings=())
+
+
+class TestSqliteWebApiAndOcrDedup(unittest.TestCase):
+    """测试 SQLite 后端下的分页流水查询、.db 备份恢复与 AI 交易流水多重集合查重。"""
+
+    def test_activity_log_db_backup_and_ocr_multiset_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            metrics = MetricsRegistry()
+            store = SqliteLedgerStore(
+                db_path=root / "ledger.db",
+                backup_dir=root / "backups",
+                metrics=metrics,
+            )
+            fixed_now = datetime(2026, 11, 30, 14, 0, tzinfo=CHINA_TZ)
+            fake_draft = OcrTradesDraft(
+                final_cash_balance=Decimal("10000.00"),
+                entries=(
+                    {
+                        "trade_date": "2026-11-30",
+                        "symbol": "",
+                        "name": "银行转存",
+                        "action": "CASH_IN",
+                        "quantity": 0,
+                        "price": "0",
+                        "amount": "50000.000",
+                        "fee_total": "0.00",
+                        "selected": True,
+                    },
+                    {
+                        "trade_date": "2026-11-30",
+                        "symbol": "sh600519",
+                        "name": "贵州茅台",
+                        "action": "BUY",
+                        "quantity": 100,
+                        "price": "150.000",
+                        "amount": "-15005.00",
+                        "fee_total": "5.00",
+                        "selected": True,
+                    },
+                    {
+                        "trade_date": "2026-11-30",
+                        "symbol": "sh600519",
+                        "name": "贵州茅台",
+                        "action": "BUY",
+                        "quantity": 100,
+                        "price": "150.000",
+                        "amount": "-15005.00",
+                        "fee_total": "5.00",
+                        "selected": True,
+                    },
+                    {
+                        "trade_date": "2026-11-30",
+                        "symbol": "sh600519",
+                        "name": "贵州茅台",
+                        "action": "SELL",
+                        "quantity": 100,
+                        "price": "155.00",
+                        "amount": "15490.00",
+                        "fee_total": "10.00",
+                        "selected": True,
+                    },
+                ),
+                warnings=(),
+            )
+            service = PortfolioService(
+                store=store,
+                metrics=metrics,
+                ocr_provider=_FakeTradesOcrProvider(fake_draft),
+                clock=lambda: fixed_now,
+            )
+            router = WebApiRouter(portfolio_service=service, metrics=metrics, write_pin="1357")
+
+            def _call(
+                method: str,
+                path: str,
+                payload: dict[str, object] | None = None,
+                pin: str | None = None,
+            ) -> tuple[int, dict[str, object]]:
+                headers: dict[str, str] = {}
+                body = b""
+                if payload is not None:
+                    body = json.dumps(payload).encode("utf-8")
+                    headers["Content-Type"] = "application/json"
+                if pin is not None:
+                    headers["X-Write-Pin"] = pin
+                resp = router.dispatch(method, path, headers, body)
+                return int(resp.status), json.loads(resp.body.decode("utf-8"))
+
+            # 1. 健康检查报告支持 SQLite 单文件备份
+            status, health = _call("GET", "/api/health")
+            self.assertEqual(status, 200)
+            self.assertTrue(health["db_backup_supported"])
+
+            # 2. 先记一笔当日银证转入 + 一笔当日买入（模拟盘中手工已记）
+            status, _ = _call(
+                "POST",
+                "/api/cash-transfer",
+                {"amount": "50000", "note": "招行转入"},
+                pin="1357",
+            )
+            self.assertEqual(status, 200)
+            status, _ = _call(
+                "POST",
+                "/api/trades",
+                {
+                    "symbol": "600519",
+                    "side": "BUY",
+                    "price": "150",
+                    "quantity": 100,
+                    "name": "贵州茅台",
+                    "fee_override": "5.00",
+                },
+                pin="1357",
+            )
+            self.assertEqual(status, 200)
+
+            # 3. 查分页操作流水与筛选（按时间倒序）
+            status, log_all = _call("GET", "/api/activity-log?page=1&page_size=1")
+            self.assertEqual(status, 200)
+            self.assertEqual(log_all["total"], 2)
+            self.assertEqual(log_all["total_pages"], 2)
+            self.assertEqual(log_all["items"][0]["action"], "BUY")
+            self.assertEqual(log_all["items"][0]["name"], "贵州茅台")
+
+            status, log_transfer = _call("GET", "/api/activity-log?action=TRANSFER")
+            self.assertEqual(status, 200)
+            self.assertEqual(log_transfer["total"], 1)
+            self.assertEqual(log_transfer["items"][0]["action"], "CASH_IN")
+            self.assertEqual(log_transfer["items"][0]["note"], "招行转入")
+
+            # 4. AI 交易流水识图多重集合查重：
+            #    第 1 条转账重复(不勾选)，第 2 条买入重复(不勾选)，第 3 条同价第二笔买入保留勾选，第 4 条新卖出保留勾选
+            status, ocr_res = _call(
+                "POST",
+                "/api/import/ocr",
+                {
+                    "image_base64": base64.b64encode(b"fake_img").decode("ascii"),
+                    "mime_type": "image/png",
+                    "mode": "trades",
+                },
+                pin="1357",
+            )
+            self.assertEqual(status, 200)
+            draft = ocr_res["draft"]
+            self.assertEqual(draft["duplicate_count"], 2)
+            entries = draft["entries"]
+            self.assertTrue(entries[0]["is_duplicate"])
+            self.assertFalse(entries[0]["selected"])
+            self.assertTrue(entries[1]["is_duplicate"])
+            self.assertFalse(entries[1]["selected"])
+            self.assertFalse(entries[2]["is_duplicate"])
+            self.assertTrue(entries[2]["selected"])
+            self.assertFalse(entries[3]["is_duplicate"])
+            self.assertTrue(entries[3]["selected"])
+
+            # 5. 导出 SQLite 单文件备份、篡改状态后再通过 /api/import/db 原子恢复
+            db_export = router.dispatch("GET", "/api/export/db", {})
+            self.assertEqual(int(db_export.status), 200)
+            self.assertTrue(db_export.body.startswith(b"SQLite format 3\x00"))
+
+            status, _ = _call(
+                "POST",
+                "/api/calibrate",
+                {"cash_available": "10", "cash_frozen": "0", "positions": []},
+                pin="1357",
+            )
+            self.assertEqual(status, 200)
+
+            # 错误数据应被拒绝
+            status, bad_db = _call(
+                "POST",
+                "/api/import/db",
+                {"content_base64": base64.b64encode(b"not_sqlite").decode("ascii")},
+                pin="1357",
+            )
+            self.assertEqual(status, 400)
+            self.assertEqual(bad_db["error_code"], "INVALID_DB_BACKUP")
+
+            # 正确 .db 备份恢复原现金与流水
+            status, restored = _call(
+                "POST",
+                "/api/import/db",
+                {"content_base64": base64.b64encode(db_export.body).decode("ascii")},
+                pin="1357",
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(restored["snapshot"]["cash_available"], "34995.00")
+            self.assertEqual(len(restored["snapshot"]["positions"]), 1)
+
+            # 6. 清仓该股并验证 /api/cleared-positions 返回完整买卖均价、费用、落袋盈亏与胜率
+            status, _ = _call(
+                "POST",
+                "/api/trades",
+                {
+                    "symbol": "600519",
+                    "side": "SELL",
+                    "price": "165",
+                    "quantity": 100,
+                    "name": "贵州茅台",
+                    "fee_override": "15.00",
+                },
+                pin="1357",
+            )
+            self.assertEqual(status, 200)
+
+            status, cleared = _call("GET", "/api/cleared-positions")
+            self.assertEqual(status, 200)
+            self.assertEqual(cleared["count"], 1)
+            self.assertEqual(cleared["win_count"], 1)
+            # 买投入 = 15005.00，卖净得 = 16485.00，落袋盈亏 = +1480.00，总费用 = 20.00
+            self.assertEqual(cleared["total_realized_pnl"], "1480.00")
+            self.assertEqual(cleared["items"][0]["symbol"], "sh600519")
+            self.assertEqual(cleared["items"][0]["total_buy_qty"], 100)
+            self.assertEqual(cleared["items"][0]["total_sell_qty"], 100)
+            self.assertEqual(cleared["items"][0]["total_fees"], "20.00")
+            self.assertEqual(cleared["items"][0]["realized_pnl"], "1480.00")
+
+            # 7. 验证 page_size 支持到 200
+            status, big_page = _call("GET", "/api/activity-log?page=1&page_size=200")
+            self.assertEqual(status, 200)
+            self.assertEqual(big_page["page_size"], 200)
+            self.assertEqual(big_page["total"], 3)
+
+    def test_cleared_position_persists_across_trading_day_rollover_from_calibration(self) -> None:
+        """验证经快照校准建仓后清仓、即使跨交易日清理零股后仍可在历史已清仓列表查到准确盈亏。"""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            metrics = MetricsRegistry()
+            store = SqliteLedgerStore(db_path=root / "ledger.db", backup_dir=root / "backups", metrics=metrics)
+            clock_state = {"now": datetime(2026, 11, 30, 14, 0, tzinfo=CHINA_TZ)}
+            service = PortfolioService(store=store, metrics=metrics, clock=lambda: clock_state["now"])
+
+            # 快照校准建仓（无 BUY 流水），当日卖出清仓
+            res = service.calibrate_snapshot(
+                cash_available_raw="10000",
+                cash_frozen_raw="0",
+                positions_input=[
+                    {"symbol": "002261", "name": "拓维信息", "quantity": 1000, "avg_cost_price": "20.0000"},
+                ],
+            )
+            self.assertTrue(res.ok)
+            sell_res = service.record_trade(
+                raw_symbol="002261",
+                side_str="SELL",
+                quantity=1000,
+                price_raw="22.00",
+                fee_override_raw="20.00",
+            )
+            self.assertTrue(sell_res.ok)
+
+            # 推进到次交易日 09:30 并触发跨日清理零股，验证归档后仍保留清仓统计
+            clock_state["now"] = datetime(2026, 12, 1, 9, 30, tzinfo=CHINA_TZ)
+            service.update_quotes({}, source_name="tencent")
+            self.assertEqual(len(service.get_snapshot().positions), 0)
+
+            cleared = service.get_cleared_positions()
+            self.assertEqual(len(cleared), 1)
+            self.assertEqual(cleared[0].symbol, "sz002261")
+            self.assertEqual(cleared[0].name, "拓维信息")
+            self.assertEqual(cleared[0].avg_buy_price, Decimal("20.0000"))
+            self.assertEqual(cleared[0].realized_pnl, Decimal("1980.00"))
 
 
 if __name__ == "__main__":

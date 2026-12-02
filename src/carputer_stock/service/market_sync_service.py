@@ -146,11 +146,15 @@ class MarketSyncService:
         return False
 
     def compute_next_sleep_seconds(self) -> float:
-        """结合当前交易时段与连续失败次数计算下一次等待秒数（指数退避）。"""
+        """结合当前交易时段、最新运行设置与连续失败次数计算下一次等待秒数（指数退避）。"""
+        settings = self._portfolio_service.get_runtime_settings()
+        trading_poll = settings.trading_poll_seconds if settings is not None else self._trading_poll_seconds
+        idle_poll = settings.idle_poll_seconds if settings is not None else self._idle_poll_seconds
+
         base_interval = recommended_poll_interval(
             current_time=self._clock(),
-            trading_poll_seconds=self._trading_poll_seconds,
-            idle_poll_seconds=self._idle_poll_seconds,
+            trading_poll_seconds=trading_poll,
+            idle_poll_seconds=idle_poll,
         )
         if self._consecutive_failures <= 0:
             return base_interval

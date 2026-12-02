@@ -1,23 +1,30 @@
 """CardputerZero 表现层交互状态机（遵循附录 B.1）。
 
-职责：管理 4 个主视图切换、持仓列表选中与滚动、排序维度、隐私脱敏模式与背光档位循环。
+职责：管理总览/持仓/自选/状态 4 个主视图及详情页切换、列表选中与滚动、
+      自选分组切换、排序维度、隐私脱敏模式与可选背光接管。
 边界：纯状态转换逻辑，不发起网络请求、不落盘、不依赖具体渲染框架。
 """
 
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
 from enum import Enum
+import time
+from typing import Callable
 
-from carputer_stock.domain.market_hours import MarketSessionState
-from carputer_stock.domain.models import PortfolioSnapshot, PositionSnapshot
+from carputer_stock.domain.market_hours import CHINA_TZ, MarketSessionState, now_china
+from carputer_stock.domain.models import PortfolioSnapshot, PositionSnapshot, RuntimeSettings
 from carputer_stock.platform.hardware import KeyAction
 
 
 class UiView(str, Enum):
-    """CardputerZero 四个主界面视图。"""
+    """CardputerZero 主界面与详情视图。"""
 
     HOME = "HOME"
     POSITIONS = "POSITIONS"
     DETAIL = "DETAIL"
+    WATCHLIST = "WATCHLIST"
+    WATCHLIST_DETAIL = "WATCHLIST_DETAIL"
     STATUS = "STATUS"
 
 
@@ -26,14 +33,72 @@ class SortMode(str, Enum):
 
     DAILY_PNL = "DAILY_PNL"
     CHANGE_PCT = "CHANGE_PCT"
+    HOLDING_PNL = "HOLDING_PNL"
+    HOLDING_PNL_RATE = "HOLDING_PNL_RATE"
     MARKET_VALUE = "MARKET_VALUE"
 
 
-_TOP_LEVEL_VIEWS = (UiView.HOME, UiView.POSITIONS, UiView.STATUS)
-_SORT_CYCLE = (SortMode.DAILY_PNL, SortMode.CHANGE_PCT, SortMode.MARKET_VALUE)
-_BACKLIGHT_LEVELS = (100, 60, 25, 0)
-_IDLE_DIM_PERCENT = 15
-_IDLE_DIM_TIMEOUT_SECONDS = 300.0
+class SortColumn(str, Enum):
+    """持仓页 3 列可视化表头标识（从左到右与 320×170 屏幕三列严格对应）。"""
+
+    MARKET_VALUE = "MARKET_VALUE"
+    DAILY = "DAILY"
+    HOLDING = "HOLDING"
+
+
+_TOP_LEVEL_VIEWS = (UiView.HOME, UiView.POSITIONS, UiView.WATCHLIST, UiView.STATUS)
+_SORT_COLUMNS = (SortColumn.MARKET_VALUE, SortColumn.DAILY, SortColumn.HOLDING)
+_BACKLIGHT_LEVELS = (100, 70, 40, 15)
+
+STATUS_HELP_VISIBLE_ROWS = 4
+STATUS_HELP_ITEMS: tuple[tuple[str, str], ...] = (
+    ("1-4 / A·D", "切换主页面(总览/持仓/自选/状态)"),
+    ("W·S / Ent", "列表上下选股 · 确认进入详情页"),
+    ("O / W到顶", "持仓页进出表头排序选择框"),
+    ("表头 A·D", "切列(市值/今日/持仓) Ent排序"),
+    ("I 键", "一键反转当前持仓排序 正序/倒序"),
+    ("5 / 6 / 7", "直达: 市值 / 今日额 / 今日涨跌%"),
+    ("8 / 9", "直达: 持仓额 / 持仓%(再按反序)"),
+    ("G 键", "自选股页面切换自选分组"),
+    ("H·P / R", "H/P脱敏隐藏 · R刷新 · B调背光"),
+    ("ESC 键", "短按返回上页 · 长按1.5s退出"),
+)
+
+# 各列头按 Enter 时的状态循环顺序（双维列与 Web 端保持一致：额▼ -> 额▲ -> %▼ -> %▲）
+_COLUMN_SORT_STATES: dict[SortColumn, tuple[tuple[SortMode, bool], ...]] = {
+    SortColumn.MARKET_VALUE: (
+        (SortMode.MARKET_VALUE, True),
+        (SortMode.MARKET_VALUE, False),
+    ),
+    SortColumn.DAILY: (
+        (SortMode.DAILY_PNL, True),
+        (SortMode.DAILY_PNL, False),
+        (SortMode.CHANGE_PCT, True),
+        (SortMode.CHANGE_PCT, False),
+    ),
+    SortColumn.HOLDING: (
+        (SortMode.HOLDING_PNL, True),
+        (SortMode.HOLDING_PNL, False),
+        (SortMode.HOLDING_PNL_RATE, True),
+        (SortMode.HOLDING_PNL_RATE, False),
+    ),
+}
+
+_DIRECT_SORT_ACTIONS: dict[KeyAction, SortMode] = {
+    KeyAction.SORT_MARKET_VALUE: SortMode.MARKET_VALUE,
+    KeyAction.SORT_DAILY_PNL: SortMode.DAILY_PNL,
+    KeyAction.SORT_CHANGE_PCT: SortMode.CHANGE_PCT,
+    KeyAction.SORT_HOLDING_PNL: SortMode.HOLDING_PNL,
+    KeyAction.SORT_HOLDING_PNL_RATE: SortMode.HOLDING_PNL_RATE,
+}
+
+_SORT_KEY_EXTRACTORS: dict[SortMode, Callable[[PositionSnapshot], Decimal]] = {
+    SortMode.DAILY_PNL: lambda item: item.daily_pnl,
+    SortMode.CHANGE_PCT: lambda item: item.change_percent,
+    SortMode.HOLDING_PNL: lambda item: item.holding_pnl,
+    SortMode.HOLDING_PNL_RATE: lambda item: item.holding_pnl_rate,
+    SortMode.MARKET_VALUE: lambda item: item.market_value,
+}
 
 
 @dataclass
@@ -43,18 +108,23 @@ class UiState:
     active_view: UiView = UiView.HOME
     selected_index: int = 0
     scroll_offset: int = 0
+    watchlist_group_index: int = 0
+    watchlist_selected_index: int = 0
+    watchlist_scroll_offset: int = 0
     sort_mode: SortMode = SortMode.DAILY_PNL
+    sort_descending: bool = True
+    sort_header_focused: bool = False
+    sort_header_column: SortColumn = SortColumn.DAILY
+    status_scroll_offset: int = 0
     privacy_mode: bool = False
     backlight_index: int = 0
     is_auto_dimmed: bool = False
+    is_screen_off: bool = False
     should_quit: bool = False
 
     @property
     def backlight_percent(self) -> int:
-        """当前目标背光亮度百分比（自动调暗时返回低功耗档位）。"""
-        if self.is_auto_dimmed:
-            return min(_BACKLIGHT_LEVELS[self.backlight_index], _IDLE_DIM_PERCENT)
-
+        """手动切档后的目标背光百分比。"""
         return _BACKLIGHT_LEVELS[self.backlight_index]
 
 
@@ -66,37 +136,106 @@ class UiActionEffect:
     new_backlight_percent: int | None = None
 
 
+def sort_column_for_mode(sort_mode: SortMode) -> SortColumn:
+    """返回指定排序维度归属的表头列标识。"""
+    if sort_mode == SortMode.MARKET_VALUE:
+        return SortColumn.MARKET_VALUE
+
+    if sort_mode in (SortMode.HOLDING_PNL, SortMode.HOLDING_PNL_RATE):
+        return SortColumn.HOLDING
+
+    return SortColumn.DAILY
+
+
 def sort_positions(
     positions: tuple[PositionSnapshot, ...],
     sort_mode: SortMode,
+    descending: bool = True,
 ) -> list[PositionSnapshot]:
-    """按当前排序维度返回只读持仓快照的有序列表。"""
-    if sort_mode == SortMode.CHANGE_PCT:
-        return sorted(positions, key=lambda item: item.change_percent, reverse=True)
+    """按当前排序维度与方向返回只读持仓快照的稳定有序列表。
 
-    if sort_mode == SortMode.MARKET_VALUE:
-        return sorted(positions, key=lambda item: item.market_value, reverse=True)
+    主指标相同时按证券代码升序兜底，避免休市或停牌零值标的在轮询刷新时抖动换位。
+    """
+    extractor = _SORT_KEY_EXTRACTORS.get(sort_mode, _SORT_KEY_EXTRACTORS[SortMode.DAILY_PNL])
+    symbol_ordered = sorted(positions, key=lambda item: item.symbol)
+    return sorted(symbol_ordered, key=extractor, reverse=descending)
 
-    return sorted(positions, key=lambda item: item.daily_pnl, reverse=True)
 
-
-def sort_mode_label(sort_mode: SortMode) -> str:
-    """返回排序维度中文短标签。"""
+def sort_mode_label(sort_mode: SortMode, descending: bool | None = None) -> str:
+    """返回排序维度中文短标签；提供 descending 时附带方向箭头。"""
     labels = {
-        SortMode.DAILY_PNL: "日盈亏",
-        SortMode.CHANGE_PCT: "涨跌幅",
+        SortMode.DAILY_PNL: "今日额",
+        SortMode.CHANGE_PCT: "今日%",
+        SortMode.HOLDING_PNL: "持仓额",
+        SortMode.HOLDING_PNL_RATE: "持仓%",
         SortMode.MARKET_VALUE: "市值",
     }
-    return labels[sort_mode]
+    base_label = labels[sort_mode]
+    if descending is None:
+        return base_label
+
+    arrow = "▼" if descending else "▲"
+    return f"{base_label}{arrow}"
+
+
+def sort_column_label(column: SortColumn, active_mode: SortMode) -> str:
+    """返回表头列的基础文案（不含方向箭头，便于 LCD 绘制矢量三角与 TUI 拼接箭头）。"""
+    if column == SortColumn.MARKET_VALUE:
+        return "市值"
+
+    if column == SortColumn.DAILY:
+        if active_mode == SortMode.DAILY_PNL:
+            return "今日额"
+        if active_mode == SortMode.CHANGE_PCT:
+            return "今日%"
+        return "今日盈亏"
+
+    if active_mode == SortMode.HOLDING_PNL:
+        return "持仓额"
+    if active_mode == SortMode.HOLDING_PNL_RATE:
+        return "持仓%"
+    return "持仓盈亏"
+
+
+def _hhmm_to_minutes(hhmm: str) -> int:
+    """将 HH:MM 时刻字符串换算为自当日 00:00 起的分钟数。"""
+    parts = hhmm.strip().split(":")
+    if len(parts) != 2:
+        return 0
+    return int(parts[0]) * 60 + int(parts[1])
+
+
+def is_in_screen_schedule_window(now_dt: datetime, settings: RuntimeSettings) -> bool:
+    """判定指定时刻是否处于用户配置的定时亮屏窗口内（按北京时间计算）。"""
+    local_dt = now_dt.replace(tzinfo=CHINA_TZ) if now_dt.tzinfo is None else now_dt.astimezone(CHINA_TZ)
+    if settings.screen_schedule_trading_days_only and local_dt.weekday() >= 5:
+        return False
+
+    wake_mins = _hhmm_to_minutes(settings.screen_wake_time)
+    sleep_mins = _hhmm_to_minutes(settings.screen_sleep_time)
+    now_mins = local_dt.hour * 60 + local_dt.minute
+    if wake_mins < sleep_mins:
+        return wake_mins <= now_mins < sleep_mins
+
+    return now_mins >= wake_mins or now_mins < sleep_mins
 
 
 class UiController:
-    """驱动 CardputerZero 46 键交互的纯状态控制器。"""
+    """驱动 CardputerZero 46 键交互的纯状态控制器。
 
-    def __init__(self, visible_rows: int = 4) -> None:
+    说明：支持可选的无操作自动关屏、定时自动开关屏（如开盘前亮屏/盘后息屏）
+    以及盘后背光调暗；三项全关闭时不干涉系统默认背光与休眠。
+    """
+
+    def __init__(self, visible_rows: int = 3, initial_monotonic: float | None = None) -> None:
         self._visible_rows = max(1, visible_rows)
         self._state = UiState()
-        self._last_interaction_monotonic: float = 0.0
+        self._last_interaction_monotonic: float = (
+            initial_monotonic if initial_monotonic is not None else time.monotonic()
+        )
+        self._last_applied_takeover: bool = False
+        self._last_schedule_in_window: bool | None = None
+        self._manual_backlight_percent: int | None = None
 
     @property
     def state(self) -> UiState:
@@ -105,31 +244,98 @@ class UiController:
 
     @property
     def visible_rows(self) -> int:
-        """持仓列表单屏最大可见行数。"""
+        """列表单屏最大可见行数。"""
         return self._visible_rows
+
+    def _resolve_active_backlight(self, settings: RuntimeSettings | None) -> int:
+        """解析唤醒或亮屏时的目标亮度，优先尊重用户手动 B 键档位。"""
+        if self._manual_backlight_percent is not None:
+            return self._manual_backlight_percent
+
+        if settings is not None:
+            return settings.backlight_active_percent
+
+        return self._state.backlight_percent
 
     def evaluate_power_saving(
         self,
         session_state: MarketSessionState,
         now_monotonic: float,
+        settings: RuntimeSettings,
+        now_dt: datetime | None = None,
     ) -> int | None:
-        """在收盘/休市且超过无操作阈值时自动调暗背光，开盘时自动恢复。
+        """按用户显式配置评估定时开关屏、无操作自动息屏与盘后自动调暗。"""
+        has_schedule = settings.screen_schedule_enabled
+        has_idle_off = settings.screen_off_idle_seconds > 0
+        has_takeover = settings.backlight_takeover
 
-        Returns:
-            若背光档位发生变化则返回目标百分比，否则返回 None。
-        """
-        is_closed = session_state in (MarketSessionState.POST_CLOSE, MarketSessionState.CLOSED_WEEKEND)
+        if not (has_schedule or has_idle_off or has_takeover):
+            self._state.is_auto_dimmed = False
+            self._state.is_screen_off = False
+            self._last_applied_takeover = False
+            self._last_schedule_in_window = None
+            return None
+
+        active_pct = self._resolve_active_backlight(settings)
+        in_schedule_window = False
+        if has_schedule:
+            current_dt = now_dt if now_dt is not None else now_china()
+            in_schedule_window = is_in_screen_schedule_window(current_dt, settings)
+            previous_window = self._last_schedule_in_window
+            self._last_schedule_in_window = in_schedule_window
+
+            if previous_window is False and in_schedule_window:
+                self._state.is_screen_off = False
+                self._state.is_auto_dimmed = False
+                self._last_interaction_monotonic = now_monotonic
+                return active_pct
+
+            if previous_window is True and not in_schedule_window:
+                self._state.is_screen_off = True
+                self._state.is_auto_dimmed = False
+                return 0
+
+            if previous_window is None and in_schedule_window and self._state.is_screen_off:
+                self._state.is_screen_off = False
+                self._state.is_auto_dimmed = False
+                self._last_interaction_monotonic = now_monotonic
+                return active_pct
+        else:
+            self._last_schedule_in_window = None
+
         idle_elapsed = max(0.0, now_monotonic - self._last_interaction_monotonic)
+        if has_idle_off and not (has_schedule and in_schedule_window):
+            if idle_elapsed >= float(settings.screen_off_idle_seconds):
+                if not self._state.is_screen_off:
+                    self._state.is_screen_off = True
+                    self._state.is_auto_dimmed = False
+                    return 0
+                return None
 
-        if is_closed and idle_elapsed >= _IDLE_DIM_TIMEOUT_SECONDS:
+        if self._state.is_screen_off:
+            return None
+
+        if not has_takeover:
+            self._state.is_auto_dimmed = False
+            self._last_applied_takeover = False
+            return None
+
+        if not self._last_applied_takeover:
+            self._last_applied_takeover = True
+            self._last_interaction_monotonic = now_monotonic
+            self._state.is_auto_dimmed = False
+            return active_pct
+
+        is_closed = session_state in (MarketSessionState.POST_CLOSE, MarketSessionState.CLOSED_WEEKEND)
+        if is_closed and idle_elapsed >= float(settings.backlight_idle_timeout_seconds):
             if not self._state.is_auto_dimmed:
                 self._state.is_auto_dimmed = True
-                return self._state.backlight_percent
+                return settings.backlight_dim_percent
             return None
 
         if not is_closed and self._state.is_auto_dimmed:
             self._state.is_auto_dimmed = False
-            return self._state.backlight_percent
+            return active_pct
 
         return None
 
@@ -137,17 +343,21 @@ class UiController:
         self,
         action: KeyAction,
         snapshot: PortfolioSnapshot,
-        now_monotonic: float = 0.0,
+        now_monotonic: float | None = None,
+        settings: RuntimeSettings | None = None,
     ) -> UiActionEffect:
         """根据按键动作更新 UI 状态，并返回需由外层触发的副作用指令。"""
-        position_count = len(snapshot.positions)
-        self._clamp_selection(position_count)
-        self._last_interaction_monotonic = now_monotonic
+        self._clamp_all(snapshot)
+        self._last_interaction_monotonic = (
+            now_monotonic if now_monotonic is not None else time.monotonic()
+        )
 
-        if self._state.is_auto_dimmed and action != KeyAction.QUIT:
+        if (self._state.is_screen_off or self._state.is_auto_dimmed) and action != KeyAction.QUIT:
+            self._state.is_screen_off = False
             self._state.is_auto_dimmed = False
             if action != KeyAction.CYCLE_BACKLIGHT:
-                return UiActionEffect(new_backlight_percent=self._state.backlight_percent)
+                restore_pct = self._resolve_active_backlight(settings)
+                return UiActionEffect(new_backlight_percent=restore_pct)
 
         if action == KeyAction.QUIT:
             self._state.should_quit = True
@@ -162,62 +372,216 @@ class UiController:
 
         if action == KeyAction.CYCLE_BACKLIGHT:
             self._state.backlight_index = (self._state.backlight_index + 1) % len(_BACKLIGHT_LEVELS)
+            self._manual_backlight_percent = self._state.backlight_percent
             return UiActionEffect(new_backlight_percent=self._state.backlight_percent)
 
+        if action == KeyAction.JUMP_HOME:
+            self._state.sort_header_focused = False
+            self._state.active_view = UiView.HOME
+            return UiActionEffect()
+
+        if action == KeyAction.JUMP_POSITIONS:
+            self._state.sort_header_focused = False
+            self._state.active_view = UiView.POSITIONS
+            return UiActionEffect()
+
+        if action == KeyAction.JUMP_WATCHLIST:
+            self._state.sort_header_focused = False
+            self._state.active_view = UiView.WATCHLIST
+            return UiActionEffect()
+
+        if action == KeyAction.JUMP_STATUS:
+            self._state.sort_header_focused = False
+            self._state.active_view = UiView.STATUS
+            return UiActionEffect()
+
         if action == KeyAction.CYCLE_SORT:
-            current_pos = _SORT_CYCLE.index(self._state.sort_mode)
-            self._state.sort_mode = _SORT_CYCLE[(current_pos + 1) % len(_SORT_CYCLE)]
-            self._state.selected_index = 0
-            self._state.scroll_offset = 0
+            if not snapshot.positions:
+                self._state.sort_header_focused = False
+                return UiActionEffect()
+
+            if self._state.active_view != UiView.POSITIONS:
+                self._state.active_view = UiView.POSITIONS
+                self._enter_sort_header()
+            elif self._state.sort_header_focused:
+                self._state.sort_header_focused = False
+            else:
+                self._enter_sort_header()
+            return UiActionEffect()
+
+        if action == KeyAction.INVERT_SORT:
+            if self._state.active_view == UiView.POSITIONS and snapshot.positions:
+                self._apply_sort_state(
+                    sort_mode=self._state.sort_mode,
+                    descending=not self._state.sort_descending,
+                )
+            return UiActionEffect()
+
+        if action in _DIRECT_SORT_ACTIONS:
+            if self._state.active_view == UiView.POSITIONS and snapshot.positions:
+                target_mode = _DIRECT_SORT_ACTIONS[action]
+                next_descending = (
+                    not self._state.sort_descending
+                    if self._state.sort_mode == target_mode
+                    else True
+                )
+                self._apply_sort_state(sort_mode=target_mode, descending=next_descending)
+            return UiActionEffect()
+
+        if action == KeyAction.CYCLE_GROUP:
+            group_count = len(snapshot.watchlist_groups)
+            if group_count > 0:
+                self._state.sort_header_focused = False
+                self._state.watchlist_group_index = (self._state.watchlist_group_index + 1) % group_count
+                self._state.watchlist_selected_index = 0
+                self._state.watchlist_scroll_offset = 0
+                if self._state.active_view != UiView.WATCHLIST:
+                    self._state.active_view = UiView.WATCHLIST
             return UiActionEffect()
 
         if action == KeyAction.BACK:
-            if self._state.active_view == UiView.DETAIL:
+            if self._state.active_view == UiView.POSITIONS and self._state.sort_header_focused:
+                self._state.sort_header_focused = False
+            elif self._state.active_view == UiView.DETAIL:
                 self._state.active_view = UiView.POSITIONS
+            elif self._state.active_view == UiView.WATCHLIST_DETAIL:
+                self._state.active_view = UiView.WATCHLIST
             else:
+                self._state.sort_header_focused = False
                 self._state.active_view = UiView.HOME
             return UiActionEffect()
 
         if action in (KeyAction.LEFT, KeyAction.RIGHT):
+            step = 1 if action == KeyAction.RIGHT else -1
+            if self._state.active_view == UiView.POSITIONS and self._state.sort_header_focused:
+                col_index = _SORT_COLUMNS.index(self._state.sort_header_column)
+                self._state.sort_header_column = _SORT_COLUMNS[(col_index + step) % len(_SORT_COLUMNS)]
+                return UiActionEffect()
+
             if self._state.active_view == UiView.DETAIL:
                 self._state.active_view = UiView.POSITIONS
                 return UiActionEffect()
 
+            if self._state.active_view == UiView.WATCHLIST_DETAIL:
+                self._state.active_view = UiView.WATCHLIST
+                return UiActionEffect()
+
+            self._state.sort_header_focused = False
             current_index = _TOP_LEVEL_VIEWS.index(self._state.active_view)
-            step = 1 if action == KeyAction.RIGHT else -1
             self._state.active_view = _TOP_LEVEL_VIEWS[(current_index + step) % len(_TOP_LEVEL_VIEWS)]
             return UiActionEffect()
 
-        if action == KeyAction.UP and self._state.active_view == UiView.POSITIONS:
-            if position_count > 0:
-                self._state.selected_index = max(0, self._state.selected_index - 1)
-                self._clamp_selection(position_count)
-            return UiActionEffect()
+        if action in (KeyAction.UP, KeyAction.DOWN):
+            delta = -1 if action == KeyAction.UP else 1
+            if self._state.active_view == UiView.POSITIONS and snapshot.positions:
+                if self._state.sort_header_focused:
+                    if action == KeyAction.DOWN:
+                        self._state.sort_header_focused = False
+                        self._state.selected_index = 0
+                        self._state.scroll_offset = 0
+                    return UiActionEffect()
 
-        if action == KeyAction.DOWN and self._state.active_view == UiView.POSITIONS:
-            if position_count > 0:
-                self._state.selected_index = min(position_count - 1, self._state.selected_index + 1)
-                self._clamp_selection(position_count)
+                if action == KeyAction.UP and self._state.selected_index == 0:
+                    self._enter_sort_header()
+                    return UiActionEffect()
+
+                self._state.selected_index = max(
+                    0,
+                    min(len(snapshot.positions) - 1, self._state.selected_index + delta),
+                )
+                self._clamp_all(snapshot)
+            elif self._state.active_view == UiView.WATCHLIST and snapshot.watchlist_groups:
+                active_group = snapshot.watchlist_groups[self._state.watchlist_group_index]
+                if active_group.items:
+                    self._state.watchlist_selected_index = max(
+                        0,
+                        min(len(active_group.items) - 1, self._state.watchlist_selected_index + delta),
+                    )
+                    self._clamp_all(snapshot)
+            elif self._state.active_view == UiView.STATUS:
+                max_status_offset = max(0, len(STATUS_HELP_ITEMS) - STATUS_HELP_VISIBLE_ROWS)
+                self._state.status_scroll_offset = max(
+                    0,
+                    min(max_status_offset, self._state.status_scroll_offset + delta),
+                )
             return UiActionEffect()
 
         if action == KeyAction.ENTER:
-            if self._state.active_view == UiView.POSITIONS and position_count > 0:
-                self._state.active_view = UiView.DETAIL
+            if self._state.active_view == UiView.POSITIONS and snapshot.positions:
+                if self._state.sort_header_focused:
+                    self._cycle_focused_column_sort()
+                else:
+                    self._state.active_view = UiView.DETAIL
             elif self._state.active_view == UiView.DETAIL:
                 self._state.active_view = UiView.POSITIONS
+            elif self._state.active_view == UiView.WATCHLIST and snapshot.watchlist_groups:
+                active_group = snapshot.watchlist_groups[self._state.watchlist_group_index]
+                if active_group.items:
+                    self._state.active_view = UiView.WATCHLIST_DETAIL
+            elif self._state.active_view == UiView.WATCHLIST_DETAIL:
+                self._state.active_view = UiView.WATCHLIST
             return UiActionEffect()
 
         return UiActionEffect()
 
-    def _clamp_selection(self, position_count: int) -> None:
-        """确保选中行与滚动偏移在合法范围内。"""
-        if position_count <= 0:
+    def _enter_sort_header(self) -> None:
+        """进入持仓页表头聚焦态，默认将选择框定位到当前激活的排序列。"""
+        self._state.sort_header_focused = True
+        self._state.sort_header_column = sort_column_for_mode(self._state.sort_mode)
+
+    def _apply_sort_state(self, sort_mode: SortMode, descending: bool) -> None:
+        """更新持仓排序维度与方向，并同步重置列表游标到顶部。"""
+        self._state.sort_mode = sort_mode
+        self._state.sort_descending = descending
+        self._state.sort_header_column = sort_column_for_mode(sort_mode)
+        self._state.selected_index = 0
+        self._state.scroll_offset = 0
+
+    def _cycle_focused_column_sort(self) -> None:
+        """按当前聚焦列头推进排序状态，保持焦点留在表头以便连按切换。"""
+        column_states = _COLUMN_SORT_STATES[self._state.sort_header_column]
+        current_pair = (self._state.sort_mode, self._state.sort_descending)
+        if current_pair in column_states:
+            next_idx = (column_states.index(current_pair) + 1) % len(column_states)
+            next_mode, next_descending = column_states[next_idx]
+        else:
+            next_mode, next_descending = column_states[0]
+
+        self._apply_sort_state(sort_mode=next_mode, descending=next_descending)
+
+    def _clamp_all(self, snapshot: PortfolioSnapshot) -> None:
+        """确保持仓、自选与状态教程页的选中行、分组索引与滚动偏移均在合法范围内。"""
+        max_status_offset = max(0, len(STATUS_HELP_ITEMS) - STATUS_HELP_VISIBLE_ROWS)
+        self._state.status_scroll_offset = max(0, min(max_status_offset, self._state.status_scroll_offset))
+
+        pos_count = len(snapshot.positions)
+        if pos_count <= 0:
             self._state.selected_index = 0
             self._state.scroll_offset = 0
+            self._state.sort_header_focused = False
+        else:
+            self._state.selected_index = max(0, min(pos_count - 1, self._state.selected_index))
+            if self._state.selected_index < self._state.scroll_offset:
+                self._state.scroll_offset = self._state.selected_index
+            elif self._state.selected_index >= self._state.scroll_offset + self._visible_rows:
+                self._state.scroll_offset = self._state.selected_index - self._visible_rows + 1
+
+        group_count = len(snapshot.watchlist_groups)
+        if group_count <= 0:
+            self._state.watchlist_group_index = 0
+            self._state.watchlist_selected_index = 0
+            self._state.watchlist_scroll_offset = 0
             return
 
-        self._state.selected_index = max(0, min(position_count - 1, self._state.selected_index))
-        if self._state.selected_index < self._state.scroll_offset:
-            self._state.scroll_offset = self._state.selected_index
-        elif self._state.selected_index >= self._state.scroll_offset + self._visible_rows:
-            self._state.scroll_offset = self._state.selected_index - self._visible_rows + 1
+        self._state.watchlist_group_index = max(0, min(group_count - 1, self._state.watchlist_group_index))
+        item_count = len(snapshot.watchlist_groups[self._state.watchlist_group_index].items)
+        if item_count <= 0:
+            self._state.watchlist_selected_index = 0
+            self._state.watchlist_scroll_offset = 0
+            return
+
+        self._state.watchlist_selected_index = max(0, min(item_count - 1, self._state.watchlist_selected_index))
+        if self._state.watchlist_selected_index < self._state.watchlist_scroll_offset:
+            self._state.watchlist_scroll_offset = self._state.watchlist_selected_index
+        elif self._state.watchlist_selected_index >= self._state.watchlist_scroll_offset + self._visible_rows:
+            self._state.watchlist_scroll_offset = self._state.watchlist_selected_index - self._visible_rows + 1

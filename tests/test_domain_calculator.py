@@ -15,7 +15,7 @@ from carputer_stock.domain.calculator import (
     record_trade,
     rollover_trading_day_if_needed,
 )
-from carputer_stock.domain.market_hours import CHINA_TZ
+from carputer_stock.domain.market_hours import CHINA_TZ, resolve_effective_trading_date
 from carputer_stock.domain.models import AccountState, PortfolioLedger, Quote, TradeSide
 
 
@@ -204,6 +204,110 @@ class TestDomainCalculator(unittest.TestCase):
                 price=Decimal("100.00"),
                 current_time=now_dt,
             )
+
+    def test_weekend_midnight_does_not_rollover_until_next_trading_day_0830(self) -> None:
+        """周五收盘后跨零点进入周六/周日/周一08:29前不切日，保留周五当日盈亏，周一08:30才切日。"""
+        friday_afternoon = datetime(2026, 11, 27, 14, 30, tzinfo=CHINA_TZ)
+        saturday_midnight = datetime(2026, 11, 28, 0, 6, tzinfo=CHINA_TZ)
+        monday_before_open = datetime(2026, 11, 30, 8, 29, tzinfo=CHINA_TZ)
+        monday_rollover = datetime(2026, 11, 30, 8, 30, tzinfo=CHINA_TZ)
+
+        self.assertEqual(resolve_effective_trading_date(saturday_midnight).isoformat(), "2026-11-27")
+        self.assertEqual(resolve_effective_trading_date(monday_before_open).isoformat(), "2026-11-27")
+        self.assertEqual(resolve_effective_trading_date(monday_rollover).isoformat(), "2026-11-30")
+
+        ledger = calibrate_ledger_snapshot(
+            ledger=PortfolioLedger(),
+            cash_available=Decimal("10000"),
+            cash_frozen=Decimal("0"),
+            positions_input=[
+                {
+                    "symbol": "002261",
+                    "name": "拓维信息",
+                    "quantity": 1900,
+                    "avg_cost_price": "20.4976",
+                    "prev_close_quantity": 1900,
+                },
+            ],
+            current_time=friday_afternoon,
+        )
+        ledger, _ = record_trade(
+            ledger=ledger,
+            raw_symbol="002261",
+            side=TradeSide.SELL,
+            quantity=1900,
+            price=Decimal("21.880"),
+            current_time=friday_afternoon,
+            fee_override=Decimal("30.16"),
+        )
+        quotes = {
+            "sz002261": Quote(
+                symbol="sz002261",
+                name="拓维信息",
+                last_price=Decimal("23.06"),
+                prev_close=Decimal("20.96"),
+            )
+        }
+
+        # 周六 00:06 与周一 08:29 不切日，周五清仓盈亏 1717.84 完整保留
+        self.assertFalse(rollover_trading_day_if_needed(ledger, quotes, saturday_midnight))
+        self.assertFalse(rollover_trading_day_if_needed(ledger, quotes, monday_before_open))
+        sat_snap = compute_portfolio_snapshot(ledger, quotes, saturday_midnight)
+        self.assertEqual(sat_snap.daily_pnl, Decimal("1717.84"))
+        self.assertEqual(len(ledger.intraday_trades), 1)
+
+        # 周一 08:30 正式切入新交易日，归档周五流水并清理零股，但永久保留已清仓股的累计实现盈亏
+        self.assertTrue(rollover_trading_day_if_needed(ledger, quotes, monday_rollover))
+        self.assertEqual(ledger.trading_date, "2026-11-30")
+        self.assertEqual(len(ledger.intraday_trades), 0)
+        self.assertEqual(len(ledger.positions), 0)
+
+        # 银证转出 5000 元，验证累计总盈亏 (total_cum_pnl) 与净值收益率 (unit_nav) 均不受转出影响
+        mon_before = compute_portfolio_snapshot(ledger, quotes, monday_rollover)
+        ledger_after_out = record_cash_transfer(ledger, Decimal("-5000.00"), monday_rollover, quotes=quotes)
+        mon_snap = compute_portfolio_snapshot(ledger_after_out, quotes, monday_rollover)
+        # (21.880 - 20.4976) * 1900 - 30.16 = 2626.56 - 30.16 = 2596.40
+        self.assertEqual(mon_snap.total_realized_pnl, Decimal("2596.40"))
+        self.assertEqual(mon_snap.total_cum_pnl, Decimal("2596.40"))
+        self.assertEqual(mon_snap.unit_nav, mon_before.unit_nav)
+        self.assertAlmostEqual(float(mon_snap.total_cum_pnl_rate), float(mon_before.total_cum_pnl_rate), places=5)
+
+    def test_nav_invariant_across_large_cash_in_and_out(self) -> None:
+        """投入 10 万赚到 11 万（净值 1.1000 / +10%），转出 9 万后净值仍严格为 1.1000 / +10%。"""
+        t1 = datetime(2026, 11, 26, 10, 0, tzinfo=CHINA_TZ)
+        ledger = PortfolioLedger()
+        ledger = record_cash_transfer(ledger, Decimal("100000"), t1)
+        self.assertEqual(ledger.account.nav_shares, Decimal("100000.0000"))
+
+        ledger, _ = record_trade(
+            ledger=ledger,
+            raw_symbol="600519",
+            side=TradeSide.BUY,
+            quantity=100,
+            price=Decimal("1000"),
+            current_time=t1,
+            fee_override=Decimal("0"),
+        )
+        # 涨到 1100 元卖出落袋 1 万，总资产 11 万 -> 净值 1.1000 (+10.00%)
+        ledger, _ = record_trade(
+            ledger=ledger,
+            raw_symbol="600519",
+            side=TradeSide.SELL,
+            quantity=100,
+            price=Decimal("1100"),
+            current_time=t1,
+            fee_override=Decimal("0"),
+        )
+        snap_before = compute_portfolio_snapshot(ledger, {}, t1)
+        self.assertEqual(snap_before.unit_nav, Decimal("1.1000"))
+        self.assertAlmostEqual(float(snap_before.total_cum_pnl_rate), 0.10, places=5)
+
+        # 大额转出 9 万，净资产剩 2 万，但单位净值与累计收益率严格不变
+        ledger = record_cash_transfer(ledger, Decimal("-90000"), t1)
+        snap_after = compute_portfolio_snapshot(ledger, {}, t1)
+        self.assertEqual(snap_after.total_asset, Decimal("20000.00"))
+        self.assertEqual(snap_after.unit_nav, Decimal("1.1000"))
+        self.assertAlmostEqual(float(snap_after.total_cum_pnl_rate), 0.10, places=5)
 
 
 if __name__ == "__main__":
