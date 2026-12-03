@@ -83,13 +83,13 @@ class ChartPeriod(str, Enum):
 
 CHART_PERIOD_ORDER: tuple[ChartPeriod, ...] = (
     ChartPeriod.INTRADAY,
+    ChartPeriod.D1,
+    ChartPeriod.W1,
+    ChartPeriod.MN1,
     ChartPeriod.M5,
     ChartPeriod.M15,
     ChartPeriod.M30,
     ChartPeriod.M60,
-    ChartPeriod.D1,
-    ChartPeriod.W1,
-    ChartPeriod.MN1,
 )
 
 _CHART_PERIOD_LABELS: dict[ChartPeriod, str] = {

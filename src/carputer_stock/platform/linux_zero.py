@@ -40,6 +40,8 @@ _TELEMETRY_CACHE_TTL_SECONDS = 2.0
 _EVDEV_EVENT_STRUCT = struct.Struct("@llHHi")
 _EV_KEY = 1
 _KEY_ESC = 1
+_MODIFIER_SHIFT_CODES = frozenset({42, 54})
+_MODIFIER_CTRL_CODES = frozenset({29, 97})
 
 # CardputerZero 46 键实机硬件键码（来自 /proc/device-tree tca8418@34/linux,keymap）
 # 标准功能键与 Fn 方向键（输入态和导航态始终有效）
@@ -53,12 +55,33 @@ _EVDEV_BASE_KEY_MAP: dict[int, KeyAction] = {
     14: KeyAction.BACK,
 }
 
+# 按住 Shift / Ctrl 时的图表组合键映射（与 Web 端组合键统一）
+_MODIFIED_CHART_KEY_MAP: dict[int, KeyAction] = {
+    30: KeyAction.CHART_PAN_LEFT,
+    44: KeyAction.CHART_PAN_LEFT,
+    105: KeyAction.CHART_PAN_LEFT,
+    32: KeyAction.CHART_PAN_RIGHT,
+    46: KeyAction.CHART_PAN_RIGHT,
+    106: KeyAction.CHART_PAN_RIGHT,
+    17: KeyAction.CHART_ZOOM_IN,
+    33: KeyAction.CHART_ZOOM_IN,
+    37: KeyAction.CHART_ZOOM_IN,
+    103: KeyAction.CHART_ZOOM_IN,
+    31: KeyAction.CHART_ZOOM_OUT,
+    45: KeyAction.CHART_ZOOM_OUT,
+    36: KeyAction.CHART_ZOOM_OUT,
+    108: KeyAction.CHART_ZOOM_OUT,
+    11: KeyAction.CHART_VIEW_RESET,
+    57: KeyAction.CHART_VIEW_RESET,
+}
+
 # 非文字输入态下免 Fn、免符号的单键字母/数字快捷映射：
 # 页面直达: 1(2)总览 2(3)持仓 3(4)自选 4(5)状态
 # 持仓排序直达: 5(6)市值 6(7)日盈额 7(8)涨跌% 8(9)持仓额 9(10)持仓%
 # 导航: W(17)/F(33)/K(37)上, S(31)/X(45)/J(36)下, A(30)/Z(44)左, D(32)/C(46)右, Space(57)确认
 # 功能: G(34)切自选组, O(24)表头排序聚焦, I(23)反转排序, H(35)/P(25)脱敏, R(19)刷新, B(48)背光,
-#       M(50)开关均线成本线, V(47)切持仓列表视图, T(20)切像素风格
+#       M(50)开关均线成本线, V(47)切持仓列表视图, T(20)切像素风格,
+#       Q(16)/-(12)缩小K线视野, E(18)/=(13)放大K线细节, ,(51)/.(52)平移历史K线, 0(11)复位
 _NAV_DIRECT_KEY_MAP: dict[int, KeyAction] = {
     2: KeyAction.JUMP_HOME,
     3: KeyAction.JUMP_POSITIONS,
@@ -69,7 +92,12 @@ _NAV_DIRECT_KEY_MAP: dict[int, KeyAction] = {
     8: KeyAction.SORT_CHANGE_PCT,
     9: KeyAction.SORT_HOLDING_PNL,
     10: KeyAction.SORT_HOLDING_PNL_RATE,
+    11: KeyAction.CHART_VIEW_RESET,
+    12: KeyAction.CHART_ZOOM_OUT,
+    13: KeyAction.CHART_ZOOM_IN,
+    16: KeyAction.CHART_ZOOM_OUT,
     17: KeyAction.UP,
+    18: KeyAction.CHART_ZOOM_IN,
     33: KeyAction.UP,
     37: KeyAction.UP,
     31: KeyAction.DOWN,
@@ -79,6 +107,8 @@ _NAV_DIRECT_KEY_MAP: dict[int, KeyAction] = {
     44: KeyAction.LEFT,
     32: KeyAction.RIGHT,
     46: KeyAction.RIGHT,
+    51: KeyAction.CHART_PAN_LEFT,
+    52: KeyAction.CHART_PAN_RIGHT,
     57: KeyAction.ENTER,
     34: KeyAction.CYCLE_GROUP,
     24: KeyAction.CYCLE_SORT,
@@ -93,12 +123,19 @@ _NAV_DIRECT_KEY_MAP: dict[int, KeyAction] = {
 }
 
 
-def resolve_evdev_keycode(key_code: int, text_input_mode: bool = False) -> KeyAction | None:
-    """将 CardputerZero 46 键 evdev 键码映射为应用语义动作（零符号、免 Fn）。
+def resolve_evdev_keycode(
+    key_code: int,
+    text_input_mode: bool = False,
+    modifier_held: bool = False,
+) -> KeyAction | None:
+    """将 CardputerZero 46 键 evdev 键码映射为应用语义动作（支持单键直按与 Shift/Ctrl 组合键）。
 
-    导航态（text_input_mode=False）直接响应单键字母/数字（WASD/FZXC/1-9/G/O/I/H/R/B）；
+    导航态（text_input_mode=False）支持单键字母/数字及 Shift/Ctrl+方向/WASD 缩放平移 K 线；
     文字输入态（text_input_mode=True）自动恢复全部字母与数字为普通文本输入。
     """
+    if not text_input_mode and modifier_held and key_code in _MODIFIED_CHART_KEY_MAP:
+        return _MODIFIED_CHART_KEY_MAP[key_code]
+
     if not text_input_mode and key_code in _NAV_DIRECT_KEY_MAP:
         return _NAV_DIRECT_KEY_MAP[key_code]
 
@@ -321,6 +358,7 @@ class LinuxZeroPlatformBackend(PlatformBackend):
         self._backlight_percent = self._read_current_backlight_percent()
         self._esc_tracker = EscHoldTracker()
         self._text_input_mode = False
+        self._held_modifiers: set[int] = set()
         self._telemetry_cache: DeviceTelemetry | None = None
         self._telemetry_cached_at: float = 0.0
         self._telemetry_cached_port: int = -1
@@ -385,8 +423,23 @@ class LinuxZeroPlatformBackend(PlatformBackend):
                         return esc_action
                     continue
 
+                if key_code in _MODIFIER_SHIFT_CODES or key_code in _MODIFIER_CTRL_CODES:
+                    held = getattr(self, "_held_modifiers", None)
+                    if held is None:
+                        held = set()
+                        self._held_modifiers = held
+                    if key_value in (1, 2):
+                        held.add(key_code)
+                    elif key_value == 0:
+                        held.discard(key_code)
+                    continue
+
                 if key_value in (1, 2):
-                    action = resolve_evdev_keycode(key_code, text_input_mode=self._text_input_mode)
+                    action = resolve_evdev_keycode(
+                        key_code,
+                        text_input_mode=self._text_input_mode,
+                        modifier_held=bool(getattr(self, "_held_modifiers", ())),
+                    )
                     _LOGGER.debug("evdev key_code=%d value=%d -> %s", key_code, key_value, str(action))
                     if action is not None:
                         return action

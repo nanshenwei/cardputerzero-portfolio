@@ -287,6 +287,8 @@ def _build_render_signature(
         state.chart_period,
         state.chart_show_ma,
         state.chart_show_cost_line,
+        state.chart_kline_zoom_level,
+        state.chart_kline_pan_offset,
         state.detail_page,
         state.positions_sparkline_mode,
         ui_style,
@@ -336,11 +338,20 @@ def _step_ui_loop(
     if key_action is not None:
         processed = 0
         while key_action is not None and processed < _MAX_COALESCED_KEYS_PER_FRAME:
+            bar_count: int | None = None
+            if controller.state.active_view.value == "CHART" and chart_reader is not None:
+                cur_sym = controller.active_chart_symbol(snapshot)
+                if cur_sym:
+                    cur_chart = chart_reader(cur_sym, controller.state.chart_period)
+                    if cur_chart is not None:
+                        bar_count = len(cur_chart.bars)
+
             effect = controller.handle_key(
                 key_action,
                 snapshot,
                 now_monotonic=now_mono,
                 settings=runtime_settings,
+                chart_bar_count=bar_count,
             )
             if effect.request_refresh:
                 refresh_callback()

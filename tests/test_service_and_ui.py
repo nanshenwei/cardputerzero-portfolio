@@ -406,12 +406,18 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
             detail_tui = render_tui_frame(snap, controller.state, telemetry, service.get_metrics())
             self.assertIn("沪深300ETF", detail_tui)
 
-            # 验证 CHART 周期切换(A/D)、上下切股(W/S)、均线开关(M)、列表分时视图(V)与双像素风格切换(T)
+            # 验证 CHART 周期优先级顺序(分时->日K->周K->月K->5m...)、上下切股(W/S)、均线(M)、列表分时(V)与风格(T)
             controller.handle_key(KeyAction.ENTER, snap)
             self.assertEqual(controller.state.active_view, UiView.CHART)
             p_eff = controller.handle_key(KeyAction.RIGHT, snap)
+            self.assertEqual(controller.state.chart_period.value, "1D")
+            self.assertEqual(p_eff.settings_patch, {"chart_default_period": "1D"})
+            controller.handle_key(KeyAction.RIGHT, snap)
+            self.assertEqual(controller.state.chart_period.value, "1W")
+            controller.handle_key(KeyAction.RIGHT, snap)
+            self.assertEqual(controller.state.chart_period.value, "1M")
+            controller.handle_key(KeyAction.RIGHT, snap)
             self.assertEqual(controller.state.chart_period.value, "5m")
-            self.assertEqual(p_eff.settings_patch, {"chart_default_period": "5m"})
 
             controller.handle_key(KeyAction.DOWN, snap)
             self.assertEqual(controller.active_chart_symbol(snap), "sz000001")
@@ -861,6 +867,124 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
 
             if len(frames_by_style) == 2:
                 self.assertNotEqual(frames_by_style["terminal"], frames_by_style["pixel"])
+
+    def test_kline_period_priority_and_zero_zoom_pan_rendering(self) -> None:
+        """验证周期优先级顺序、Zero 组合键/单键映射、K 线缩放平移边界及双风格渲染。"""
+        from carputer_stock.domain.models import CHART_PERIOD_ORDER, ChartPeriod, ChartSnapshot, KlineBar, UiStyle
+        from carputer_stock.platform.linux_zero import resolve_evdev_keycode
+        from carputer_stock.ui.controller import (
+            KLINE_DEFAULT_ZOOM_LEVEL,
+            KLINE_ZOOM_SLOT_WIDTHS,
+            UiController,
+            UiState,
+        )
+
+        self.assertEqual(
+            [p.value for p in CHART_PERIOD_ORDER],
+            ["intraday", "1D", "1W", "1M", "5m", "15m", "30m", "60m"],
+        )
+
+        # Shift/Ctrl 组合键 + 单键 Q/E/,/./0 映射核对
+        self.assertEqual(resolve_evdev_keycode(30, modifier_held=True), KeyAction.CHART_PAN_LEFT)
+        self.assertEqual(resolve_evdev_keycode(32, modifier_held=True), KeyAction.CHART_PAN_RIGHT)
+        self.assertEqual(resolve_evdev_keycode(17, modifier_held=True), KeyAction.CHART_ZOOM_IN)
+        self.assertEqual(resolve_evdev_keycode(31, modifier_held=True), KeyAction.CHART_ZOOM_OUT)
+        self.assertEqual(resolve_evdev_keycode(105, modifier_held=True), KeyAction.CHART_PAN_LEFT)
+        self.assertEqual(resolve_evdev_keycode(106, modifier_held=True), KeyAction.CHART_PAN_RIGHT)
+        self.assertEqual(resolve_evdev_keycode(16), KeyAction.CHART_ZOOM_OUT)
+        self.assertEqual(resolve_evdev_keycode(18), KeyAction.CHART_ZOOM_IN)
+        self.assertEqual(resolve_evdev_keycode(51), KeyAction.CHART_PAN_LEFT)
+        self.assertEqual(resolve_evdev_keycode(52), KeyAction.CHART_PAN_RIGHT)
+        self.assertEqual(resolve_evdev_keycode(11), KeyAction.CHART_VIEW_RESET)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            store = LedgerStore(Path(tmp_dir) / "ledger.json", Path(tmp_dir) / "backups")
+            service = PortfolioService(
+                store,
+                MetricsRegistry(),
+                clock=lambda: datetime(2026, 12, 2, 14, 30, tzinfo=CHINA_TZ),
+            )
+            service.calibrate_snapshot(
+                cash_available_raw="20000",
+                cash_frozen_raw="0",
+                positions_input=[
+                    {"symbol": "600519", "name": "贵州茅台", "quantity": 100, "avg_cost_price": "1400"},
+                ],
+            )
+            service.update_quotes(
+                {"sh600519": Quote("sh600519", "贵州茅台", Decimal("1480"), Decimal("1460"), source="tencent")},
+                source_name="tencent",
+                health_state=SyncHealthState.HEALTHY,
+            )
+            snap = service.get_snapshot()
+
+            controller = UiController()
+            controller.handle_key(KeyAction.JUMP_POSITIONS, snap)
+            controller.handle_key(KeyAction.ENTER, snap)
+            controller.handle_key(KeyAction.RIGHT, snap)
+            self.assertEqual(controller.state.chart_period, ChartPeriod.D1)
+
+            # 放大细节 + 向左平移 + 边界夹紧 + 复位
+            controller.handle_key(KeyAction.CHART_ZOOM_IN, snap, chart_bar_count=160)
+            self.assertEqual(controller.state.chart_kline_zoom_level, KLINE_DEFAULT_ZOOM_LEVEL + 1)
+            controller.handle_key(KeyAction.CHART_PAN_LEFT, snap, chart_bar_count=160)
+            self.assertGreater(controller.state.chart_kline_pan_offset, 0)
+
+            for _ in range(30):
+                controller.handle_key(KeyAction.CHART_PAN_LEFT, snap, chart_bar_count=160)
+            self.assertLessEqual(controller.state.chart_kline_pan_offset, 160)
+
+            controller.handle_key(KeyAction.CHART_PAN_RIGHT, snap, chart_bar_count=160)
+            panned_after_right = controller.state.chart_kline_pan_offset
+            controller.handle_key(KeyAction.CHART_VIEW_RESET, snap, chart_bar_count=160)
+            self.assertEqual(controller.state.chart_kline_zoom_level, KLINE_DEFAULT_ZOOM_LEVEL)
+            self.assertEqual(controller.state.chart_kline_pan_offset, 0)
+            self.assertGreater(panned_after_right, 0)
+
+            # 渲染最宽全览(0档)与特写(顶档)+历史平移帧，确认无越界崩溃
+            bars = tuple(
+                KlineBar(
+                    f"2026-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}",
+                    Decimal("1400") + Decimal(i % 20),
+                    Decimal("1415") + Decimal(i % 20),
+                    Decimal("1390") + Decimal(i % 20),
+                    Decimal("1408") + Decimal(i % 20),
+                    Decimal("25000"),
+                )
+                for i in range(160)
+            )
+            kline_chart = ChartSnapshot(
+                symbol="sh600519",
+                name="贵州茅台",
+                period=ChartPeriod.D1,
+                trading_date="2026-12-02",
+                prev_close=Decimal("1460"),
+                bars=bars,
+                ma5=(None,) * len(bars),
+                ma10=(None,) * len(bars),
+                ma20=(None,) * len(bars),
+                cache_hit=True,
+                fetched_at="14:30:00",
+            )
+            telemetry = DeviceTelemetry("127.0.0.1", 8080, 90, 20.0, 80)
+            for zoom_idx, pan_off in ((0, 0), (len(KLINE_ZOOM_SLOT_WIDTHS) - 1, 40)):
+                st = UiState(
+                    active_view=UiView.CHART,
+                    chart_period=ChartPeriod.D1,
+                    chart_kline_zoom_level=zoom_idx,
+                    chart_kline_pan_offset=pan_off,
+                )
+                for style in (UiStyle.TERMINAL.value, UiStyle.PIXEL.value):
+                    rgb = render_rgb_frame(
+                        snapshot=snap,
+                        ui_state=st,
+                        telemetry=telemetry,
+                        metrics=service.get_metrics(),
+                        ui_style=style,
+                        chart_snapshot=kline_chart,
+                    )
+                    if rgb is not None:
+                        self.assertEqual(len(rgb), 320 * 170 * 3)
 
 
 if __name__ == "__main__":

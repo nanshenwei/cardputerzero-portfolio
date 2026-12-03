@@ -28,7 +28,14 @@ from carputer_stock.domain.models import (
     chart_period_label,
 )
 from carputer_stock.domain.symbol import SecurityType
-from carputer_stock.ui.controller import UiState, UiView, sort_positions
+from carputer_stock.ui.controller import (
+    KLINE_DEFAULT_ZOOM_LEVEL,
+    KLINE_ZOOM_SLOT_WIDTHS,
+    UiState,
+    UiView,
+    kline_visible_count_for_zoom,
+    sort_positions,
+)
 from carputer_stock.ui.pixel_font import (
     draw_centered_text,
     draw_dotted_hline,
@@ -50,7 +57,6 @@ from carputer_stock.ui.theme import (
 )
 
 
-_CANDLE_SLOT_W = 5
 _CHART_BOX = (6, 49, 266, 123)
 _VOL_BOX = (6, 126, 266, 138)
 _ESC_BAR_HEIGHT = 20
@@ -75,7 +81,35 @@ def _format_axis_price(price: Decimal, is_etf: bool) -> str:
     return f"{price:.2f}"
 
 
-def _format_kline_span(chart: ChartSnapshot, visible_count: int) -> str:
+def _resolve_kline_slot_and_body(zoom_level: int) -> tuple[int, int]:
+    """根据缩放档位返回单根 K 线占位宽度与蜡烛实体像素宽度。"""
+    idx = max(0, min(len(KLINE_ZOOM_SLOT_WIDTHS) - 1, zoom_level))
+    slot_w = KLINE_ZOOM_SLOT_WIDTHS[idx]
+    if slot_w <= 2:
+        body_w = 1
+    elif slot_w == 3:
+        body_w = 2
+    else:
+        body_w = max(3, slot_w - 2)
+    return slot_w, body_w
+
+
+def _slice_kline_window(total_bars: int, visible_count: int, pan_offset: int) -> tuple[int, int, int]:
+    """计算水平缩放与平移后的 K 线切片区间 [start_idx, end_idx) 及合法偏移量。"""
+    if total_bars <= 0:
+        return 0, 0, 0
+    max_pan = max(0, total_bars - visible_count)
+    clamped_pan = max(0, min(max_pan, pan_offset))
+    end_idx = max(0, total_bars - clamped_pan)
+    start_idx = max(0, end_idx - visible_count)
+    return start_idx, end_idx, clamped_pan
+
+
+def _format_kline_span(
+    chart: ChartSnapshot,
+    visible_count: int,
+    pan_offset: int = 0,
+) -> str:
     """格式化周期条右侧的时间/日期区间短标签。"""
     if chart.period == ChartPeriod.INTRADAY:
         if not chart.intraday_points:
@@ -88,7 +122,10 @@ def _format_kline_span(chart: ChartSnapshot, visible_count: int) -> str:
     if not chart.bars:
         return ""
 
-    visible = chart.bars[-visible_count:]
+    start_idx, end_idx, _ = _slice_kline_window(len(chart.bars), visible_count, pan_offset)
+    visible = chart.bars[start_idx:end_idx]
+    if not visible:
+        return ""
     start_t = visible[0].bar_time
     end_t = visible[-1].bar_time
     if chart.period in (ChartPeriod.W1, ChartPeriod.MN1):
@@ -298,7 +335,10 @@ def render_chart_view(
         if (held_pos is not None and not privacy and ui_state.chart_show_cost_line and held_pos.avg_cost_price > ZERO)
         else None
     )
-    visible_candles = (_CHART_BOX[2] - _CHART_BOX[0]) // _CANDLE_SLOT_W
+    plot_w = _CHART_BOX[2] - _CHART_BOX[0]
+    visible_candles = kline_visible_count_for_zoom(ui_state.chart_kline_zoom_level, plot_width=plot_w)
+    clamped_pan = 0
+    shown_bars = 0
 
     span_text = ""
     if chart_snapshot is None:
@@ -329,11 +369,18 @@ def render_chart_view(
             draw_centered_text(draw, _CHART_BOX, msg, fill=theme.faint_rgb, font=fonts["cjk_xs"], is_pixel=is_pixel)
     else:
         if chart_snapshot.bars:
+            start_i, end_i, clamped_pan = _slice_kline_window(
+                len(chart_snapshot.bars),
+                visible_candles,
+                ui_state.chart_kline_pan_offset,
+            )
+            shown_bars = end_i - start_i
             _draw_kline_plot(
                 draw=draw,
                 width=width,
                 chart=chart_snapshot,
-                visible_count=visible_candles,
+                zoom_level=ui_state.chart_kline_zoom_level,
+                pan_offset=clamped_pan,
                 is_etf=is_etf,
                 show_ma=ui_state.chart_show_ma,
                 cost_price=cost_price,
@@ -341,7 +388,7 @@ def render_chart_view(
                 fonts=fonts,
                 is_pixel=is_pixel,
             )
-            span_text = _format_kline_span(chart_snapshot, visible_candles)
+            span_text = _format_kline_span(chart_snapshot, visible_candles, pan_offset=clamped_pan)
         else:
             msg = chart_snapshot.error_message[:22] if chart_snapshot.error_message else "暂无该周期 K 线数据"
             draw_centered_text(draw, _CHART_BOX, msg, fill=theme.faint_rgb, font=fonts["cjk_xs"], is_pixel=is_pixel)
@@ -383,12 +430,28 @@ def render_chart_view(
         status_text = f"实时 {chart_snapshot.fetched_at[:5]}"
         status_col = theme.faint_rgb
 
-    ma_hint = "M均线开" if ui_state.chart_show_ma else "M均线关"
-    footer_status = f"{status_text} {ma_hint}"
+    is_kline_mode = ui_state.chart_period != ChartPeriod.INTRADAY
+    is_custom_kline_view = is_kline_mode and (
+        clamped_pan > 0 or ui_state.chart_kline_zoom_level != KLINE_DEFAULT_ZOOM_LEVEL
+    )
+    if is_custom_kline_view and shown_bars > 0:
+        pan_tag = f" 历史-{clamped_pan}" if clamped_pan > 0 else ""
+        footer_status = f"{shown_bars}根{pan_tag}"
+        status_col = theme.warn_rgb if clamped_pan > 0 else theme.accent_rgb
+        hint_text = "Q/E缩 Sh+AD移 0复位"
+    elif is_kline_mode:
+        ma_hint = "M均开" if ui_state.chart_show_ma else "M均关"
+        footer_status = f"{status_text} {ma_hint}"
+        hint_text = "A/D周 Q/E缩 ,/.移"
+    else:
+        ma_hint = "M均线开" if ui_state.chart_show_ma else "M均线关"
+        footer_status = f"{status_text} {ma_hint}"
+        hint_text = "A/D周期 W/S切股 Ent详情"
+
     st_font = select_font_for_text(footer_status, fonts["num_tiny"], fonts["cjk_tiny"])
     draw_text(draw, (6, height - 13), footer_status, fill=status_col, font=st_font, is_pixel=is_pixel)
-    hint_text = "A/D周期 W/S切股 Ent详情"
-    draw_right_aligned(draw, width - 6, height - 13, hint_text, theme.faint_rgb, fonts["cjk_tiny"], is_pixel=is_pixel)
+    hint_font = select_font_for_text(hint_text, fonts["num_tiny"], fonts["cjk_tiny"])
+    draw_right_aligned(draw, width - 6, height - 13, hint_text, theme.faint_rgb, hint_font, is_pixel=is_pixel)
 
 
 def _draw_intraday_plot(
@@ -496,7 +559,8 @@ def _draw_kline_plot(
     draw: object,
     width: int,
     chart: ChartSnapshot,
-    visible_count: int,
+    zoom_level: int,
+    pan_offset: int,
     is_etf: bool,
     show_ma: bool,
     cost_price: Decimal | None,
@@ -504,12 +568,16 @@ def _draw_kline_plot(
     fonts: dict[str, object],
     is_pixel: bool,
 ) -> None:
-    """绘制 3px 蜡烛 K 线、MA5/10/20、半亮度成交量柱与右侧价格轴。"""
+    """绘制多档缩放与可平移窗口 K 线、MA5/10/20、半亮度成交量柱、历史滑块与右侧价格轴。"""
     x0, y0, x1, y1 = _CHART_BOX
     _, vy0, _, vy1 = _VOL_BOX
+    plot_w = max(1, x1 - x0)
+    slot_w, body_w = _resolve_kline_slot_and_body(zoom_level)
+    visible_count = kline_visible_count_for_zoom(zoom_level, plot_width=plot_w)
+
     total_bars = len(chart.bars)
-    start_idx = max(0, total_bars - visible_count)
-    visible = chart.bars[start_idx:]
+    start_idx, end_idx, clamped_pan = _slice_kline_window(total_bars, visible_count, pan_offset)
+    visible = chart.bars[start_idx:end_idx]
     if not visible:
         return
 
@@ -517,7 +585,7 @@ def _draw_kline_plot(
     lo_val = min(bar.low_price for bar in visible)
     if show_ma:
         for ma_series in (chart.ma5, chart.ma10, chart.ma20):
-            for val in ma_series[start_idx:]:
+            for val in ma_series[start_idx:end_idx]:
                 if val is not None:
                     if val > hi_val:
                         hi_val = val
@@ -554,13 +622,13 @@ def _draw_kline_plot(
             is_pixel=is_pixel,
         )
 
-    # 蜡烛与量柱（右对齐排布，最新一根紧靠右轴）
+    # 蜡烛与量柱（右对齐排布，动态匹配缩放档位宽度）
     max_vol = max((float(bar.volume) for bar in visible), default=0.0)
     vol_h = max(1, vy1 - vy0)
     bar_x_list: list[int] = []
 
     for idx, bar in enumerate(visible):
-        cx = x1 - (len(visible) - idx) * _CANDLE_SLOT_W + _CANDLE_SLOT_W // 2
+        cx = x1 - (len(visible) - idx) * slot_w + slot_w // 2
         bar_x_list.append(cx)
         is_up = bar.close_price >= bar.open_price
         col = theme.up_rgb if is_up else theme.down_rgb
@@ -569,11 +637,13 @@ def _draw_kline_plot(
         draw.line(wick_seg, fill=col, width=1)  # type: ignore[attr-defined]
         body_top = _to_y(max(bar.open_price, bar.close_price))
         body_bot = _to_y(min(bar.open_price, bar.close_price))
-        draw.rectangle((cx - 1, body_top, cx + 1, max(body_top, body_bot)), fill=col)  # type: ignore[attr-defined]
+        b_left = cx - body_w // 2
+        b_right = b_left + body_w - 1
+        draw.rectangle((b_left, body_top, b_right, max(body_top, body_bot)), fill=col)  # type: ignore[attr-defined]
 
         if max_vol > 0.0 and bar.volume > ZERO:
             vh = max(1, int(round(vol_h * float(bar.volume) / max_vol)))
-            draw.rectangle((cx - 1, vy1 - vh, cx + 1, vy1), fill=_half_rgb(col))  # type: ignore[attr-defined]
+            draw.rectangle((b_left, vy1 - vh, b_right, vy1), fill=_half_rgb(col))  # type: ignore[attr-defined]
 
     # 可选 MA5 / MA10 / MA20 均线
     if show_ma:
@@ -586,7 +656,7 @@ def _draw_kline_plot(
             if len(series) < total_bars:
                 continue
             segment: list[tuple[int, int]] = []
-            for idx, val in enumerate(series[start_idx:]):
+            for idx, val in enumerate(series[start_idx:end_idx]):
                 if val is None:
                     if len(segment) >= 2:
                         draw.line(segment, fill=ma_col, width=1)  # type: ignore[attr-defined]
@@ -595,6 +665,16 @@ def _draw_kline_plot(
                     segment.append((bar_x_list[idx], _to_y(val)))
             if len(segment) >= 2:
                 draw.line(segment, fill=ma_col, width=1)  # type: ignore[attr-defined]
+
+    # 若存在更多历史数据，在主图与副图之间绘制 2px 迷你视口滑块提示当前历史位置
+    if total_bars > len(visible):
+        track_y = y1 + 1
+        draw.line((x0, track_y, x1, track_y), fill=theme.border_rgb, width=1)  # type: ignore[attr-defined]
+        thumb_x0 = x0 + int(round(plot_w * start_idx / float(total_bars)))
+        thumb_x1 = max(thumb_x0 + 4, x0 + int(round(plot_w * end_idx / float(total_bars))))
+        thumb_x1 = min(x1, thumb_x1)
+        thumb_col = theme.warn_rgb if clamped_pan > 0 else theme.accent_rgb
+        draw.rectangle((thumb_x0, track_y, thumb_x1, track_y + 1), fill=thumb_col)  # type: ignore[attr-defined]
 
     last_bar = visible[-1]
     last_y = _to_y(last_bar.close_price)

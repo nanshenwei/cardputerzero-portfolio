@@ -59,12 +59,27 @@ _TOP_LEVEL_VIEWS = (UiView.HOME, UiView.POSITIONS, UiView.WATCHLIST, UiView.STAT
 _SORT_COLUMNS = (SortColumn.MARKET_VALUE, SortColumn.DAILY, SortColumn.HOLDING)
 _BACKLIGHT_LEVELS = (100, 70, 40, 15)
 
+# CardputerZero K 线水平缩放档位（260px 绘图区：1px=260根全览 ~ 14px=18根特写，默认索引3=5px/52根）
+KLINE_ZOOM_SLOT_WIDTHS: tuple[int, ...] = (1, 2, 3, 5, 7, 10, 14)
+KLINE_DEFAULT_ZOOM_LEVEL = 3
+_ZERO_CHART_PLOT_WIDTH = 260
+
+
+def kline_visible_count_for_zoom(zoom_level: int, plot_width: int = _ZERO_CHART_PLOT_WIDTH) -> int:
+    """根据缩放档位返回 CardputerZero 主图可容纳的 K 线根数。"""
+    clamped_idx = max(0, min(len(KLINE_ZOOM_SLOT_WIDTHS) - 1, zoom_level))
+    slot_w = KLINE_ZOOM_SLOT_WIDTHS[clamped_idx]
+    return max(8, plot_width // slot_w)
+
+
 STATUS_HELP_VISIBLE_ROWS = 4
 STATUS_HELP_ITEMS: tuple[tuple[str, str], ...] = (
     ("1-4 / A·D", "切换主页面(总览/持仓/自选/状态)"),
     ("W·S / Ent", "选股 · 回车直达走势图(再按切详情)"),
-    ("图 A·D/W·S", "图表页切周期(分时~月K) · 上下切股"),
+    ("图 A·D/W·S", "切周期(分时/日周月K/分钟K) · 切股"),
     ("M / V / T", "M均线成本线 · V分时列表 · T像素风"),
+    ("K线缩/移", "Q·E或Sh+WS缩放 · ,·.或Sh+AD平移"),
+    ("K线 0 键", "一键复位默认K线根数并回最新"),
     ("O / W到顶", "持仓页进出表头排序选择框"),
     ("表头 A·D", "切列(市值/今日/持仓) Ent排序"),
     ("I 键", "一键反转当前持仓排序 正序/倒序"),
@@ -131,6 +146,8 @@ class UiState:
     chart_period: ChartPeriod = ChartPeriod.INTRADAY
     chart_show_ma: bool = True
     chart_show_cost_line: bool = True
+    chart_kline_zoom_level: int = KLINE_DEFAULT_ZOOM_LEVEL
+    chart_kline_pan_offset: int = 0
     detail_page: int = 0
     positions_sparkline_mode: bool = False
     ui_style_override: str | None = None
@@ -425,6 +442,7 @@ class UiController:
         snapshot: PortfolioSnapshot,
         now_monotonic: float | None = None,
         settings: RuntimeSettings | None = None,
+        chart_bar_count: int | None = None,
     ) -> UiActionEffect:
         """根据按键动作更新 UI 状态，并返回需由外层触发的副作用指令。"""
         self._clamp_all(snapshot)
@@ -486,6 +504,17 @@ class UiController:
                         "chart_show_cost_line": next_flag,
                     }
                 )
+            return UiActionEffect()
+
+        if action in (
+            KeyAction.CHART_ZOOM_IN,
+            KeyAction.CHART_ZOOM_OUT,
+            KeyAction.CHART_PAN_LEFT,
+            KeyAction.CHART_PAN_RIGHT,
+            KeyAction.CHART_VIEW_RESET,
+        ):
+            if self._state.active_view == UiView.CHART and self._state.chart_period != ChartPeriod.INTRADAY:
+                self._handle_kline_viewport_action(action, chart_bar_count=chart_bar_count)
             return UiActionEffect()
 
         if action == KeyAction.CYCLE_BACKLIGHT:
@@ -592,6 +621,7 @@ class UiController:
                 cur_idx = CHART_PERIOD_ORDER.index(self._state.chart_period)
                 next_period = CHART_PERIOD_ORDER[(cur_idx + step) % len(CHART_PERIOD_ORDER)]
                 self._state.chart_period = next_period
+                self._state.chart_kline_pan_offset = 0
                 sym = self.active_chart_symbol(snapshot) or ""
                 return UiActionEffect(
                     request_chart_symbol=sym,
@@ -625,6 +655,7 @@ class UiController:
                 elif snapshot.positions:
                     self._state.selected_index = (self._state.selected_index + delta) % len(snapshot.positions)
                     self._clamp_all(snapshot)
+                self._state.chart_kline_pan_offset = 0
                 sym = self.active_chart_symbol(snapshot) or ""
                 return UiActionEffect(
                     request_chart_symbol=sym,
@@ -680,6 +711,7 @@ class UiController:
 
                 self._state.chart_source_view = UiView.POSITIONS
                 self._state.active_view = UiView.CHART
+                self._state.chart_kline_pan_offset = 0
                 sym = self.active_chart_symbol(snapshot) or ""
                 return UiActionEffect(
                     request_chart_symbol=sym,
@@ -690,6 +722,7 @@ class UiController:
                 if active_group.items:
                     self._state.chart_source_view = UiView.WATCHLIST
                     self._state.active_view = UiView.CHART
+                    self._state.chart_kline_pan_offset = 0
                     sym = self.active_chart_symbol(snapshot) or ""
                     return UiActionEffect(
                         request_chart_symbol=sym,
@@ -712,6 +745,37 @@ class UiController:
             return UiActionEffect()
 
         return UiActionEffect()
+
+    def _handle_kline_viewport_action(
+        self,
+        action: KeyAction,
+        chart_bar_count: int | None = None,
+    ) -> None:
+        """处理 K 线水平范围缩放（放大/缩小可见根数）、左右平移历史窗口与一键复位。"""
+        max_zoom_idx = len(KLINE_ZOOM_SLOT_WIDTHS) - 1
+        if action == KeyAction.CHART_VIEW_RESET:
+            self._state.chart_kline_zoom_level = KLINE_DEFAULT_ZOOM_LEVEL
+            self._state.chart_kline_pan_offset = 0
+            return
+
+        if action == KeyAction.CHART_ZOOM_IN:
+            self._state.chart_kline_zoom_level = min(max_zoom_idx, self._state.chart_kline_zoom_level + 1)
+        elif action == KeyAction.CHART_ZOOM_OUT:
+            self._state.chart_kline_zoom_level = max(0, self._state.chart_kline_zoom_level - 1)
+        elif action in (KeyAction.CHART_PAN_LEFT, KeyAction.CHART_PAN_RIGHT):
+            visible = kline_visible_count_for_zoom(self._state.chart_kline_zoom_level)
+            step = max(2, visible // 4)
+            if action == KeyAction.CHART_PAN_LEFT:
+                self._state.chart_kline_pan_offset += step
+            else:
+                self._state.chart_kline_pan_offset = max(0, self._state.chart_kline_pan_offset - step)
+
+        visible_after = kline_visible_count_for_zoom(self._state.chart_kline_zoom_level)
+        if chart_bar_count is not None:
+            max_pan = max(0, chart_bar_count - visible_after)
+            self._state.chart_kline_pan_offset = max(0, min(max_pan, self._state.chart_kline_pan_offset))
+        else:
+            self._state.chart_kline_pan_offset = max(0, self._state.chart_kline_pan_offset)
 
     def _enter_sort_header(self) -> None:
         """进入持仓页表头聚焦态，默认将选择框定位到当前激活的排序列。"""
