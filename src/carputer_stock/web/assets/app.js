@@ -481,8 +481,9 @@ function renderTopHud(data) {
   cEl.textContent = fmtMoney(data.total_cum_pnl, true);
   cEl.className = "hud-val " + dirClass(data.total_cum_pnl);
   const navStr = Number(data.unit_nav || 1).toFixed(4);
-  document.getElementById("realizedInfo").textContent =
+  document.getElementById("cumReturnInfo").textContent =
     `${fmtPct(data.total_cum_pnl_rate, true)} · 净值 ${navStr}`;
+  document.getElementById("realizedInfo").textContent = `已落袋 ${fmtMoney(data.total_realized_pnl, true)}`;
 }
 
 /* ================= 右侧常驻联动走势与估值 Inspector ================= */
