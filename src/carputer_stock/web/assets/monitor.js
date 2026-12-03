@@ -385,10 +385,6 @@ function bindMonitorTileCanvasEvents(tileId, symbol, period) {
   if (!canvas) {
     return;
   }
-  let dragging = false;
-  let dragStartX = 0;
-  let dragStartPan = 0;
-
   const onPointer = (clientX, clientY) => {
     const meta = monitorState.tileMeta.get(tileId);
     const hit = hitTestChartPointer(canvas, meta, clientX, clientY);
@@ -413,56 +409,18 @@ function bindMonitorTileCanvasEvents(tileId, symbol, period) {
       drawSingleMonitorTile(tileId, symbol, period);
     }
   };
-  canvas.addEventListener("mousedown", (ev) => {
-    if (ev.button !== 0) {
-      return;
-    }
-    const meta = monitorState.tileMeta.get(tileId);
-    if (!meta || meta.mode !== "kline" || meta.empty) {
-      return;
-    }
-    dragging = true;
-    dragStartX = ev.clientX;
-    dragStartPan = meta.panOffset || 0;
-    canvas.classList.add("kline-dragging");
-  });
-  window.addEventListener("mousemove", (ev) => {
-    if (!dragging) {
-      return;
-    }
-    const meta = monitorState.tileMeta.get(tileId);
-    if (!meta || meta.mode !== "kline" || meta.empty) {
-      return;
-    }
-    const stepPx = Math.max(meta.step || 4, 2);
-    const deltaBars = Math.round((ev.clientX - dragStartX) / stepPx);
-    const maxPan = Math.max(0, meta.maxPan || 0);
-    const nextPan = Math.max(0, Math.min(maxPan, dragStartPan + deltaBars));
-    const vp = monitorState.tileViewport.get(tileId) || { visibleBars: null, panOffset: 0 };
-    if (nextPan !== vp.panOffset) {
-      monitorState.tileViewport.set(tileId, { visibleBars: vp.visibleBars, panOffset: nextPan });
-      drawSingleMonitorTile(tileId, symbol, period);
-    }
-  });
-  window.addEventListener("mouseup", () => {
-    if (dragging) {
-      dragging = false;
-      canvas.classList.remove("kline-dragging");
-    }
-  });
-
   canvas.addEventListener("mousemove", (ev) => {
-    if (!dragging) {
+    if (!canvas.classList.contains("chart-dragging")) {
       onPointer(ev.clientX, ev.clientY);
     }
   });
   canvas.addEventListener("mouseleave", () => {
-    if (!dragging) {
+    if (!canvas.classList.contains("chart-dragging")) {
       onClear();
     }
   });
   const redrawTile = () => drawSingleMonitorTile(tileId, symbol, period);
-  bindChartWheel(canvas, () => monitorState.tileMeta.get(tileId), (visibleBars, panOffset) => {
+  bindChartNavigation(canvas, () => monitorState.tileMeta.get(tileId), (visibleBars, panOffset) => {
       monitorState.tileViewport.set(tileId, { visibleBars, panOffset });
       redrawTile();
   }, redrawTile);
@@ -597,7 +555,7 @@ function drawSingleMonitorTile(tileId, symbol, period) {
     return;
   }
   monitorState.tileMeta.set(tileId, meta);
-  canvas.classList.toggle("kline-pannable", meta.mode === "kline" && !meta.empty);
+  canvas.classList.toggle("chart-pannable", Boolean(meta.layout));
   if (meta.mode === "kline" && !meta.empty && vp.panOffset !== meta.panOffset) {
     monitorState.tileViewport.set(tileId, { visibleBars: vp.visibleBars, panOffset: meta.panOffset });
   }

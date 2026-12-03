@@ -114,6 +114,7 @@ function clearLocalYOverrides() {
         if (view) {
             delete view.yScale;
             delete view.yZoom;
+            delete view.priceOffset;
         }
     });
 }
@@ -186,7 +187,7 @@ function syncKlineRangeControls(targetName) {
   }
   const canvasEl = document.getElementById(ctx.canvasId);
   if (canvasEl) {
-    canvasEl.classList.toggle("kline-pannable", isKline);
+    canvasEl.classList.toggle("chart-pannable", Boolean(meta?.layout));
   }
   const resetBtn = document.getElementById(ctx.resetBtnId);
   if (resetBtn && isKline) {
@@ -1093,10 +1094,6 @@ function bindCanvasCrosshair(canvasId, targetName, getMeta, setHoverState, redra
   if (!canvas) {
     return;
   }
-  let dragging = false;
-  let dragStartX = 0;
-  let dragStartPan = 0;
-
   const onPointer = (clientX, clientY) => {
     const hit = hitTestChartPointer(canvas, getMeta(), clientX, clientY);
     if (setHoverState(hit)) {
@@ -1108,55 +1105,17 @@ function bindCanvasCrosshair(canvasId, targetName, getMeta, setHoverState, redra
       redrawFn();
     }
   };
-  canvas.addEventListener("mousedown", (ev) => {
-    if (ev.button !== 0) {
-      return;
-    }
-    const meta = getMeta();
-    if (!meta || meta.mode !== "kline" || meta.empty) {
-      return;
-    }
-    dragging = true;
-    dragStartX = ev.clientX;
-    dragStartPan = meta.panOffset || 0;
-    canvas.classList.add("kline-dragging");
-  });
-  window.addEventListener("mousemove", (ev) => {
-    if (!dragging) {
-      return;
-    }
-    const meta = getMeta();
-    if (!meta || meta.mode !== "kline" || meta.empty) {
-      return;
-    }
-    const stepPx = Math.max(meta.step || 4, 2);
-    const deltaBars = Math.round((ev.clientX - dragStartX) / stepPx);
-    const maxPan = Math.max(0, meta.maxPan || 0);
-    const nextPan = Math.max(0, Math.min(maxPan, dragStartPan + deltaBars));
-    const ctx = resolveKlineTarget(targetName);
-    if (nextPan !== ctx.state.klinePanOffset) {
-      ctx.state.klinePanOffset = nextPan;
-      ctx.redraw();
-    }
-  });
-  window.addEventListener("mouseup", () => {
-    if (dragging) {
-      dragging = false;
-      canvas.classList.remove("kline-dragging");
-    }
-  });
-
   canvas.addEventListener("mousemove", (ev) => {
-    if (!dragging) {
+    if (!canvas.classList.contains("chart-dragging")) {
       onPointer(ev.clientX, ev.clientY);
     }
   });
   canvas.addEventListener("mouseleave", () => {
-    if (!dragging) {
+    if (!canvas.classList.contains("chart-dragging")) {
       onClear();
     }
   });
-  bindChartWheel(canvas, getMeta, (visibleBars, panOffset) => {
+  bindChartNavigation(canvas, getMeta, (visibleBars, panOffset) => {
       const { state } = resolveKlineTarget(targetName);
       state.klineVisibleBars = visibleBars;
       state.klinePanOffset = panOffset;

@@ -1143,11 +1143,11 @@ th.sortable.active {
   font-weight: 400;
 }
 
-.chart-canvas.kline-pannable {
+.chart-canvas.chart-pannable {
   cursor: grab;
 }
 
-.chart-canvas.kline-dragging {
+.chart-canvas.chart-dragging {
   cursor: grabbing;
 }
 
