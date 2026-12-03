@@ -469,6 +469,8 @@ def _draw_intraday_plot(
     vx0, vy0, _, vy1 = _VOL_BOX
     points = chart.intraday_points
     prev_close = chart.prev_close if chart.prev_close > ZERO else points[0].price
+    last_price = points[-1].price
+    price_color = direction_rgb(last_price - prev_close, theme)
 
     price_vals = [pt.price for pt in points] + [pt.avg_price for pt in points if pt.avg_price > ZERO]
     lo_val, hi_val = compute_symmetric_price_bounds(price_vals, prev_close)
@@ -518,7 +520,7 @@ def _draw_intraday_plot(
     if len(avg_coords) >= 2:
         draw.line(avg_coords, fill=theme.vwap_rgb, width=1)  # type: ignore[attr-defined]
     if len(price_coords) >= 2:
-        draw.line(price_coords, fill=theme.text_rgb, width=1)  # type: ignore[attr-defined]
+        draw.line(price_coords, fill=price_color, width=1)  # type: ignore[attr-defined]
 
     # 分时成交量柱
     max_vol = max((float(pt.volume) for pt in points), default=0.0)
@@ -533,9 +535,7 @@ def _draw_intraday_plot(
             prev_pt_price = pt.price
 
     # 右侧价格轴：高/低标签 + 横穿虚线 + 现价实心胶囊
-    last_price = points[-1].price
     last_y = _to_y(last_price)
-    last_col = direction_rgb(last_price - prev_close, theme)
     _draw_right_price_axis(
         draw=draw,
         width=width,
@@ -547,7 +547,7 @@ def _draw_intraday_plot(
         lo_val=lo_val,
         last_val=last_price,
         last_y=last_y,
-        last_col=last_col,
+        last_col=price_color,
         is_etf=is_etf,
         theme=theme,
         fonts=fonts,
