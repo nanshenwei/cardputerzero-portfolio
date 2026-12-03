@@ -49,6 +49,7 @@ from carputer_stock.domain.models import (
     SyncHealthState,
     TradeRecord,
     TradeSide,
+    WebMonitorConfig,
     to_decimal,
 )
 from carputer_stock.domain.symbol import SecurityType, infer_security_type, normalize_symbol
@@ -174,6 +175,12 @@ class PortfolioService:
                     if item.symbol not in seen:
                         seen.add(item.symbol)
                         ordered_symbols.append(item.symbol)
+
+            for preset in self._ledger.web_monitor_config.presets:
+                for tile in preset.tiles:
+                    if tile.symbol not in seen:
+                        seen.add(tile.symbol)
+                        ordered_symbols.append(tile.symbol)
 
             return ordered_symbols
 
@@ -417,6 +424,35 @@ class PortfolioService:
             str(new_settings.backlight_takeover),
         )
         return Result.success(new_settings)
+
+    def get_web_monitor_config(self) -> WebMonitorConfig:
+        """返回服务端持久化的 Web 监控墙方案与主题配置只读契约。"""
+        with self._lock:
+            return self._ledger.web_monitor_config
+
+    def update_web_monitor_config(self, raw_config: dict[str, object]) -> Result[WebMonitorConfig]:
+        """校验并更新 Web 监控墙方案与宽屏风格（支持局部增量合并），原子落盘后多端同步。"""
+        with self._lock:
+            merged_raw: dict[str, object] = dict(self._ledger.web_monitor_config.to_dict())
+            merged_raw.update(raw_config)
+            try:
+                new_config = WebMonitorConfig.from_dict(merged_raw)
+            except ValueError as exc:
+                return Result.failure("INVALID_MONITOR_CONFIG", str(exc))
+
+            updated_ledger = deepcopy(self._ledger)
+            updated_ledger.web_monitor_config = new_config
+            updated_ledger.updated_at = self._clock().isoformat(timespec="seconds")
+            snapshot = self._commit_ledger_locked(updated_ledger)
+
+        self._notify_listeners(snapshot)
+        _LOGGER.info(
+            "已更新 Web 监控墙配置: active=%s theme=%s presets=%d",
+            new_config.active_preset_id,
+            new_config.web_theme,
+            len(new_config.presets),
+        )
+        return Result.success(new_config)
 
     def update_fee_profile(self, raw_profile: dict[str, object]) -> Result[FeeProfile]:
         """更新券商费率模板并原子落盘。"""

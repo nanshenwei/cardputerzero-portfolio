@@ -17,3 +17,6 @@ carputer-stock = "carputer_stock.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"carputer_stock.web" = ["assets/*"]

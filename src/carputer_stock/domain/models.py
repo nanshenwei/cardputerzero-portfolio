@@ -10,7 +10,7 @@ from enum import Enum
 from typing import Generic, TypeVar
 
 from carputer_stock.domain.market_hours import MarketSessionState
-from carputer_stock.domain.symbol import SecurityType
+from carputer_stock.domain.symbol import SecurityType, normalize_symbol
 
 
 LEDGER_SCHEMA_VERSION = 1
@@ -797,6 +797,219 @@ def _default_watchlist_groups() -> list[WatchlistGroup]:
     return [WatchlistGroup(group_id="default", name="默认自选", items=[])]
 
 
+_MONITOR_SOURCE_MODES = frozenset({"positions", "watchlist_group", "custom"})
+_MAX_MONITOR_PRESETS = 10
+_MAX_MONITOR_TILES = 24
+
+
+@dataclass(frozen=True)
+class MonitorTileConfig:
+    """实时监控墙单个自定义走势格配置契约。"""
+
+    symbol: str
+    period: str = ""
+    note: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        """序列化为 JSON 兼容字典。"""
+        return {
+            "symbol": self.symbol,
+            "period": self.period,
+            "note": self.note,
+        }
+
+    @classmethod
+    def from_dict(cls, raw_data: dict[str, object]) -> "MonitorTileConfig":
+        """从字典校验并构造 MonitorTileConfig（允许 period 为空表示跟随方案默认周期）。"""
+        raw_sym = str(raw_data.get("symbol", "")).strip()
+        if not raw_sym:
+            raise ValueError("监控格缺少股票代码 symbol")
+        norm_sym = normalize_symbol(raw_sym)
+
+        raw_period = str(raw_data.get("period", "")).strip()
+        clean_period = ""
+        if raw_period:
+            clean_period = normalize_chart_period(raw_period, default=ChartPeriod.INTRADAY).value
+
+        note = str(raw_data.get("note", "")).strip()[:40]
+        return cls(symbol=norm_sym, period=clean_period, note=note)
+
+
+@dataclass(frozen=True)
+class MonitorWallPreset:
+    """宽屏 Web 实时监控墙单套服务端持久化方案。"""
+
+    preset_id: str
+    name: str
+    source_mode: str = "positions"
+    watchlist_group_id: str = "default"
+    rows: int = 2
+    cols: int = 3
+    default_period: str = ChartPeriod.INTRADAY.value
+    show_ma: bool = True
+    show_cost_line: bool = True
+    tiles: tuple[MonitorTileConfig, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        """序列化为 JSON 兼容字典。"""
+        return {
+            "preset_id": self.preset_id,
+            "name": self.name,
+            "source_mode": self.source_mode,
+            "watchlist_group_id": self.watchlist_group_id,
+            "rows": self.rows,
+            "cols": self.cols,
+            "default_period": self.default_period,
+            "show_ma": self.show_ma,
+            "show_cost_line": self.show_cost_line,
+            "tiles": [tile.to_dict() for tile in self.tiles],
+        }
+
+    @classmethod
+    def from_dict(cls, raw_data: dict[str, object]) -> "MonitorWallPreset":
+        """从字典校验并构造 MonitorWallPreset，防御性限制行列与标的上限。"""
+        preset_id = str(raw_data.get("preset_id", "")).strip()[:48]
+        name = str(raw_data.get("name", "")).strip()[:32]
+        if not preset_id or not name:
+            raise ValueError("监控墙方案缺少 preset_id 或 name")
+
+        source_mode = str(raw_data.get("source_mode", "positions")).strip().lower()
+        if source_mode not in _MONITOR_SOURCE_MODES:
+            raise ValueError(f"不支持的监控墙数据来源: {source_mode}")
+
+        group_id = str(raw_data.get("watchlist_group_id", "default")).strip()[:48] or "default"
+
+        rows = int(to_decimal(raw_data.get("rows", 2), "rows"))
+        cols = int(to_decimal(raw_data.get("cols", 3), "cols"))
+        if not (1 <= rows <= 5):
+            raise ValueError("监控墙行数须在 1~5 之间")
+        if not (1 <= cols <= 6):
+            raise ValueError("监控墙列数须在 1~6 之间")
+
+        default_period = normalize_chart_period(
+            raw_data.get("default_period", ChartPeriod.INTRADAY.value),
+            default=ChartPeriod.INTRADAY,
+        ).value
+        show_ma = _parse_bool_flag(raw_data.get("show_ma"), True)
+        show_cost_line = _parse_bool_flag(raw_data.get("show_cost_line"), True)
+
+        raw_tiles = raw_data.get("tiles", [])
+        if not isinstance(raw_tiles, list):
+            raise ValueError("监控墙 tiles 必须为数组")
+
+        tiles: list[MonitorTileConfig] = []
+        seen_symbols: set[str] = set()
+        for entry in raw_tiles:
+            if len(tiles) >= _MAX_MONITOR_TILES:
+                break
+            if isinstance(entry, str):
+                tile = MonitorTileConfig.from_dict({"symbol": entry})
+            elif isinstance(entry, dict):
+                tile = MonitorTileConfig.from_dict(entry)
+            else:
+                continue
+            if tile.symbol in seen_symbols:
+                continue
+            seen_symbols.add(tile.symbol)
+            tiles.append(tile)
+
+        return cls(
+            preset_id=preset_id,
+            name=name,
+            source_mode=source_mode,
+            watchlist_group_id=group_id,
+            rows=rows,
+            cols=cols,
+            default_period=default_period,
+            show_ma=show_ma,
+            show_cost_line=show_cost_line,
+            tiles=tuple(tiles),
+        )
+
+
+def _default_monitor_presets() -> tuple[MonitorWallPreset, ...]:
+    """返回面向 16:9 与 21:9 宽屏的默认双套监控墙预设。"""
+    return (
+        MonitorWallPreset(
+            preset_id="preset_positions",
+            name="持仓盯盘墙",
+            source_mode="positions",
+            rows=2,
+            cols=3,
+            default_period=ChartPeriod.INTRADAY.value,
+            show_ma=True,
+            show_cost_line=True,
+        ),
+        MonitorWallPreset(
+            preset_id="preset_custom",
+            name="自定义观察墙",
+            source_mode="custom",
+            rows=2,
+            cols=4,
+            default_period=ChartPeriod.INTRADAY.value,
+            show_ma=True,
+            show_cost_line=True,
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class WebMonitorConfig:
+    """服务端持久化的 Web 监控墙方案集与宽屏终端风格配置（多端同步）。"""
+
+    active_preset_id: str = "preset_positions"
+    web_theme: str = UiStyle.TERMINAL.value
+    presets: tuple[MonitorWallPreset, ...] = field(default_factory=_default_monitor_presets)
+
+    def to_dict(self) -> dict[str, object]:
+        """序列化为 JSON 兼容字典。"""
+        return {
+            "active_preset_id": self.active_preset_id,
+            "web_theme": self.web_theme,
+            "presets": [preset.to_dict() for preset in self.presets],
+        }
+
+    @classmethod
+    def from_dict(cls, raw_data: dict[str, object]) -> "WebMonitorConfig":
+        """从字典校验并构造 WebMonitorConfig，兼容旧账本缺省状态。"""
+        if not isinstance(raw_data, dict):
+            return cls()
+
+        raw_theme = raw_data.get("web_theme", UiStyle.TERMINAL.value)
+        clean_theme = str(raw_theme or UiStyle.TERMINAL.value).strip().lower()
+        if clean_theme not in (UiStyle.TERMINAL.value, UiStyle.PIXEL.value):
+            raise ValueError("Web 界面风格仅支持 terminal（专业暗色终端）或 pixel（紧凑像素终端）")
+
+        raw_presets = raw_data.get("presets")
+        presets: list[MonitorWallPreset] = []
+        if isinstance(raw_presets, list):
+            seen_ids: set[str] = set()
+            for entry in raw_presets:
+                if len(presets) >= _MAX_MONITOR_PRESETS:
+                    break
+                if not isinstance(entry, dict):
+                    continue
+                preset = MonitorWallPreset.from_dict(entry)
+                if preset.preset_id in seen_ids:
+                    continue
+                seen_ids.add(preset.preset_id)
+                presets.append(preset)
+
+        if not presets:
+            presets = list(_default_monitor_presets())
+
+        active_id = str(raw_data.get("active_preset_id", "")).strip()
+        valid_ids = {p.preset_id for p in presets}
+        if active_id not in valid_ids:
+            active_id = presets[0].preset_id
+
+        return cls(
+            active_preset_id=active_id,
+            web_theme=clean_theme,
+            presets=tuple(presets),
+        )
+
+
 @dataclass
 class PortfolioLedger:
     """完整本地持仓账本（版本化持久化根对象）。"""
@@ -806,6 +1019,7 @@ class PortfolioLedger:
     trading_date: str = ""
     fee_profile: FeeProfile = field(default_factory=FeeProfile)
     runtime_settings: RuntimeSettings = field(default_factory=RuntimeSettings)
+    web_monitor_config: WebMonitorConfig = field(default_factory=WebMonitorConfig)
     account: AccountState = field(default_factory=AccountState)
     positions: list[PositionRecord] = field(default_factory=list)
     watchlist_groups: list[WatchlistGroup] = field(default_factory=_default_watchlist_groups)
@@ -821,6 +1035,7 @@ class PortfolioLedger:
             "trading_date": self.trading_date,
             "fee_profile": self.fee_profile.to_dict(),
             "runtime_settings": self.runtime_settings.to_dict(),
+            "web_monitor_config": self.web_monitor_config.to_dict(),
             "account": self.account.to_dict(),
             "positions": [position.to_dict() for position in self.positions],
             "watchlist_groups": [group.to_dict() for group in self.watchlist_groups],
@@ -855,6 +1070,13 @@ class PortfolioLedger:
             RuntimeSettings.from_dict(settings_raw)
             if isinstance(settings_raw, dict)
             else RuntimeSettings()
+        )
+
+        monitor_raw = raw_data.get("web_monitor_config")
+        web_monitor_config = (
+            WebMonitorConfig.from_dict(monitor_raw)
+            if isinstance(monitor_raw, dict)
+            else WebMonitorConfig()
         )
 
         account_raw = raw_data.get("account")
@@ -912,6 +1134,7 @@ class PortfolioLedger:
             trading_date=str(raw_data.get("trading_date", "")).strip(),
             fee_profile=fee_profile,
             runtime_settings=runtime_settings,
+            web_monitor_config=web_monitor_config,
             account=account,
             positions=positions,
             watchlist_groups=watchlist_groups,
