@@ -163,7 +163,11 @@ function buildValuationCardsHtml(data) {
     .join("");
 }
 
-function drawDashedLine(ctx, x1, y1, x2, y2, color, dash) {
+function drawDashedLine(ctx, x1, y1, x2, y2, color, dash, isPixel) {
+  if (isPixel) {
+    drawPixelDottedLine(ctx, x1, y1, x2, y2, color, 4);
+    return;
+  }
   ctx.save();
   ctx.strokeStyle = color;
   ctx.lineWidth = 1;
@@ -175,17 +179,92 @@ function drawDashedLine(ctx, x1, y1, x2, y2, color, dash) {
   ctx.restore();
 }
 
-function drawRightPricePill(ctx, x, y, width, maxH, text, bgColor, textColor) {
+/** 零抗锯齿整数像素点阵虚线（横向/纵向严格对齐像素格）。 */
+function drawPixelDottedLine(ctx, x1, y1, x2, y2, color, step) {
+  const s = Math.max(2, step || 4);
+  const rx1 = Math.round(x1);
+  const ry1 = Math.round(y1);
+  const rx2 = Math.round(x2);
+  const ry2 = Math.round(y2);
+  ctx.fillStyle = color;
+  if (Math.abs(ry2 - ry1) <= 1) {
+    const startX = Math.min(rx1, rx2);
+    const endX = Math.max(rx1, rx2);
+    for (let x = startX; x <= endX; x += s) {
+      ctx.fillRect(x, ry1, Math.min(2, endX - x + 1), 1);
+    }
+    return;
+  }
+  const startY = Math.min(ry1, ry2);
+  const endY = Math.max(ry1, ry2);
+  for (let y = startY; y <= endY; y += s) {
+    ctx.fillRect(rx1, y, 1, Math.min(2, endY - y + 1));
+  }
+}
+
+/** Bresenham 整数像素线段绘制（无抗锯齿硬像素块）。 */
+function drawPixelLine(ctx, x0, y0, x1, y1, color, pxSize) {
+  const size = Math.max(1, pxSize || 1);
+  let ix0 = Math.round(x0);
+  let iy0 = Math.round(y0);
+  const ix1 = Math.round(x1);
+  const iy1 = Math.round(y1);
+  const dx = Math.abs(ix1 - ix0);
+  const dy = Math.abs(iy1 - iy0);
+  const sx = ix0 < ix1 ? 1 : -1;
+  const sy = iy0 < iy1 ? 1 : -1;
+  let err = dx - dy;
+  ctx.fillStyle = color;
+  while (true) {
+    ctx.fillRect(ix0, iy0, size, size);
+    if (ix0 === ix1 && iy0 === iy1) {
+      break;
+    }
+    const e2 = err * 2;
+    if (e2 > -dy) {
+      err -= dy;
+      ix0 += sx;
+    }
+    if (e2 < dx) {
+      err += dx;
+      iy0 += sy;
+    }
+  }
+}
+
+function drawPixelPolyline(ctx, coords, color, pxSize) {
+  if (!coords || !coords.length) {
+    return;
+  }
+  if (coords.length === 1) {
+    const s = Math.max(1, pxSize || 1);
+    ctx.fillStyle = color;
+    ctx.fillRect(Math.round(coords[0][0]), Math.round(coords[0][1]), s + 1, s + 1);
+    return;
+  }
+  for (let i = 1; i < coords.length; i += 1) {
+    drawPixelLine(ctx, coords[i - 1][0], coords[i - 1][1], coords[i][0], coords[i][1], color, pxSize);
+  }
+}
+
+function drawRightPricePill(ctx, x, y, width, maxH, text, bgColor, textColor, isPixel) {
   const h = 15;
   const top = Math.max(2, Math.min(maxH - h - 2, Math.round(y - h / 2)));
+  const rx = Math.round(x);
   ctx.save();
+  if (isPixel) {
+    ctx.fillStyle = "#000000";
+    ctx.fillRect(rx + 2, top + 2, width, h);
+  }
   ctx.fillStyle = bgColor;
-  ctx.fillRect(x, top, width, h);
+  ctx.fillRect(rx, top, width, h);
   ctx.fillStyle = textColor || "#ffffff";
-  ctx.font = "bold 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.font = isPixel
+    ? '10px "FusionPixel10", ui-monospace, monospace'
+    : "bold 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
   ctx.textAlign = "right";
   ctx.textBaseline = "middle";
-  ctx.fillText(text, x + width - 3, top + h / 2 + 0.5);
+  ctx.fillText(text, rx + width - 3, top + h / 2 + 0.5);
   ctx.restore();
 }
 
@@ -196,18 +275,21 @@ function drawSparklineCanvas(canvas, sparkData, changePercent, isPixelTheme) {
   }
   const cssW = 96;
   const cssH = 26;
-  const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 2));
+  const dpr = isPixelTheme ? 1 : Math.max(1, Math.min(window.devicePixelRatio || 1, 2));
   if (canvas.width !== Math.floor(cssW * dpr) || canvas.height !== Math.floor(cssH * dpr)) {
     canvas.width = Math.floor(cssW * dpr);
     canvas.height = Math.floor(cssH * dpr);
   }
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (isPixelTheme) {
+    ctx.imageSmoothingEnabled = false;
+  }
   ctx.clearRect(0, 0, cssW, cssH);
 
   const rawPoints = (sparkData && sparkData.points) || [];
   if (!rawPoints.length) {
-    drawDashedLine(ctx, 2, cssH / 2, cssW - 2, cssH / 2, "#243249", [2, 3]);
+    drawDashedLine(ctx, 2, cssH / 2, cssW - 2, cssH / 2, "#243249", [2, 3], isPixelTheme);
     return;
   }
 
@@ -233,14 +315,22 @@ function drawSparklineCanvas(canvas, sparkData, changePercent, isPixelTheme) {
   const toX = (slot) => padX + (slot / 240) * plotW;
 
   const midY = toY(prevClose);
-  drawDashedLine(ctx, padX, midY, cssW - padX, midY, "#334155", [2, 2]);
+  drawDashedLine(ctx, padX, midY, cssW - padX, midY, "#334155", [2, 2], isPixelTheme);
 
   const lastPt = parsed[parsed.length - 1];
   const chgNum = Number(changePercent);
   const isUp = Number.isFinite(chgNum) ? chgNum >= 0 : lastPt.price >= prevClose;
-  const strokeCol = isUp ? (isPixelTheme ? "#ff3b3b" : "#f87171") : (isPixelTheme ? "#00d964" : "#4ade80");
+  const strokeCol = isUp ? (isPixelTheme ? "#ff2e4c" : "#f87171") : (isPixelTheme ? "#00e676" : "#4ade80");
 
-  if (!isPixelTheme && parsed.length >= 2) {
+  if (isPixelTheme) {
+    const coords = parsed.map((pt) => [toX(pt.slot), toY(pt.price)]);
+    drawPixelPolyline(ctx, coords, strokeCol, 1);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(Math.round(toX(lastPt.slot)) - 1, Math.round(toY(lastPt.price)) - 1, 3, 3);
+    return;
+  }
+
+  if (parsed.length >= 2) {
     const grad = ctx.createLinearGradient(0, padY, 0, cssH - padY);
     grad.addColorStop(0, isUp ? "rgba(239, 68, 68, 0.24)" : "rgba(34, 197, 94, 0.24)");
     grad.addColorStop(1, "rgba(7, 11, 18, 0)");
@@ -272,7 +362,7 @@ function drawSparklineCanvas(canvas, sparkData, changePercent, isPixelTheme) {
     }
   });
   ctx.strokeStyle = strokeCol;
-  ctx.lineWidth = isPixelTheme ? 1.25 : 1.4;
+  ctx.lineWidth = 1.4;
   ctx.stroke();
 
   ctx.fillStyle = strokeCol;
@@ -325,12 +415,14 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
     { p: yMin, color: "#1c283d", pctColor: "#22c55e" },
   ];
 
-  ctx.font = compact
-    ? "10px ui-monospace, SFMono-Regular, Menlo, monospace"
-    : "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.font = isPixel
+    ? '10px "FusionPixel10", ui-monospace, monospace'
+    : compact
+      ? "10px ui-monospace, SFMono-Regular, Menlo, monospace"
+      : "11px ui-monospace, SFMono-Regular, Menlo, monospace";
   gridLevels.forEach((lv) => {
     const gy = priceToY(lv.p);
-    drawDashedLine(ctx, layout.padLeft, gy, layout.padLeft + layout.plotW, gy, lv.color, [2, 3]);
+    drawDashedLine(ctx, layout.padLeft, gy, layout.padLeft + layout.plotW, gy, lv.color, [2, 3], isPixel);
     ctx.fillStyle = lv.pctColor;
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
@@ -362,7 +454,7 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
   timeMarks.forEach((tm, i) => {
     const gx = slotToX(tm.slot);
     if (i > 0 && i < timeMarks.length - 1) {
-      drawDashedLine(ctx, gx, layout.mainTop, gx, layout.volBottom, tm.slot === 120 ? "#334155" : "#1c283d", [2, 3]);
+      drawDashedLine(ctx, gx, layout.mainTop, gx, layout.volBottom, tm.slot === 120 ? "#334155" : "#1c283d", [2, 3], isPixel);
     }
     ctx.fillStyle = "#7c8fa8";
     ctx.textAlign = i === 0 ? "left" : i === timeMarks.length - 1 ? "right" : "center";
@@ -370,20 +462,26 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
     ctx.fillText(tm.label, gx, layout.volBottom + 4);
   });
 
-  drawDashedLine(ctx, layout.padLeft, layout.volTop - 3, layout.padLeft + layout.plotW, layout.volTop - 3, "#1c283d", [2, 2]);
-  const barW = Math.max(1.2, layout.plotW / 260);
+  drawDashedLine(ctx, layout.padLeft, layout.volTop - 3, layout.padLeft + layout.plotW, layout.volTop - 3, "#1c283d", [2, 2], isPixel);
+  const barW = isPixel ? Math.max(1, Math.floor(layout.plotW / 240)) : Math.max(1.2, layout.plotW / 260);
   parsed.forEach((pt, idx) => {
     const vx = slotToX(pt.slot);
-    const vh = Math.max(1, (pt.vol / maxVol) * layout.volH);
+    const vh = Math.max(1, Math.round((pt.vol / maxVol) * layout.volH));
     const prevPrice = idx > 0 ? parsed[idx - 1].price : prevClose;
     ctx.fillStyle = pt.price >= prevPrice ? "rgba(239, 68, 68, 0.55)" : "rgba(34, 197, 94, 0.55)";
-    ctx.fillRect(vx - barW / 2, layout.volBottom - vh, barW, vh);
+    ctx.fillRect(Math.round(vx - barW / 2), Math.round(layout.volBottom - vh), barW, vh);
   });
 
   const lastPt = parsed[parsed.length - 1];
   const isUp = lastPt.price >= prevClose;
-  const lineColor = isUp ? (isPixel ? "#ff3b3b" : "#f87171") : (isPixel ? "#00d964" : "#4ade80");
-  if (!isPixel) {
+  const lineColor = isUp ? (isPixel ? "#ff2e4c" : "#f87171") : (isPixel ? "#00e676" : "#4ade80");
+  if (isPixel) {
+    // 真·零抗锯齿 Bresenham 像素折线（现价 2px 硬块 + 均价 1px 黄色硬块）
+    const avgCoords = parsed.map((pt) => [slotToX(pt.slot), priceToY(pt.avg)]);
+    const priceCoords = parsed.map((pt) => [slotToX(pt.slot), priceToY(pt.price)]);
+    drawPixelPolyline(ctx, avgCoords, "#ffe135", 1);
+    drawPixelPolyline(ctx, priceCoords, lineColor, compact ? 1 : 2);
+  } else {
     const grad = ctx.createLinearGradient(0, layout.mainTop, 0, layout.mainBottom);
     grad.addColorStop(0, isUp ? "rgba(239, 68, 68, 0.22)" : "rgba(34, 197, 94, 0.22)");
     grad.addColorStop(1, "rgba(6, 9, 16, 0.0)");
@@ -402,43 +500,43 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
     ctx.closePath();
     ctx.fillStyle = grad;
     ctx.fill();
-  }
 
-  ctx.beginPath();
-  parsed.forEach((pt, idx) => {
-    const px = slotToX(pt.slot);
-    const py = priceToY(pt.price);
-    if (idx === 0) {
-      ctx.moveTo(px, py);
-    } else {
-      ctx.lineTo(px, py);
-    }
-  });
-  ctx.strokeStyle = lineColor;
-  ctx.lineWidth = isPixel ? 1.4 : 1.7;
-  ctx.stroke();
-
-  if (parsed.length === 1) {
-    ctx.fillStyle = lineColor;
     ctx.beginPath();
-    ctx.arc(slotToX(parsed[0].slot), priceToY(parsed[0].price), 2.5, 0, Math.PI * 2);
-    ctx.fill();
-  }
+    parsed.forEach((pt, idx) => {
+      const px = slotToX(pt.slot);
+      const py = priceToY(pt.price);
+      if (idx === 0) {
+        ctx.moveTo(px, py);
+      } else {
+        ctx.lineTo(px, py);
+      }
+    });
+    ctx.strokeStyle = lineColor;
+    ctx.lineWidth = 1.7;
+    ctx.stroke();
 
-  // 黄色均价线 (VWAP)
-  ctx.beginPath();
-  parsed.forEach((pt, idx) => {
-    const px = slotToX(pt.slot);
-    const py = priceToY(pt.avg);
-    if (idx === 0) {
-      ctx.moveTo(px, py);
-    } else {
-      ctx.lineTo(px, py);
+    if (parsed.length === 1) {
+      ctx.fillStyle = lineColor;
+      ctx.beginPath();
+      ctx.arc(slotToX(parsed[0].slot), priceToY(parsed[0].price), 2.5, 0, Math.PI * 2);
+      ctx.fill();
     }
-  });
-  ctx.strokeStyle = "#facc15";
-  ctx.lineWidth = 1.2;
-  ctx.stroke();
+
+    // 黄色均价线 (VWAP)
+    ctx.beginPath();
+    parsed.forEach((pt, idx) => {
+      const px = slotToX(pt.slot);
+      const py = priceToY(pt.avg);
+      if (idx === 0) {
+        ctx.moveTo(px, py);
+      } else {
+        ctx.lineTo(px, py);
+      }
+    });
+    ctx.strokeStyle = "#facc15";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+  }
 
   const avgCost = Number(data.avg_cost_price);
   const showCostLine =
@@ -448,7 +546,7 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
     avgCost > 0;
   if (showCostLine && avgCost >= yMin && avgCost <= yMax) {
     const cy = priceToY(avgCost);
-    drawDashedLine(ctx, layout.padLeft, cy, layout.padLeft + layout.plotW, cy, "#22d3ee", [4, 3]);
+    drawDashedLine(ctx, layout.padLeft, cy, layout.padLeft + layout.plotW, cy, "#22d3ee", [4, 3], isPixel);
     ctx.fillStyle = "#22d3ee";
     ctx.textAlign = "left";
     ctx.textBaseline = "bottom";
@@ -465,6 +563,7 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
     lastPt.price.toFixed(decimals),
     isUp ? "#dc2626" : "#16a34a",
     "#ffffff",
+    isPixel,
   );
 
   const hoverIdx = opts && typeof opts.hoverIdx === "number" ? opts.hoverIdx : -1;
@@ -473,12 +572,19 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
   if (hoverIdx >= 0 && hoverIdx < parsed.length) {
     const hx = slotToX(activePt.slot);
     const hy = priceToY(activePt.price);
-    drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#94a3b8", [3, 3]);
-    drawDashedLine(ctx, layout.padLeft, hy, layout.padLeft + layout.plotW, hy, "#94a3b8", [3, 3]);
-    ctx.fillStyle = "#ffffff";
-    ctx.beginPath();
-    ctx.arc(hx, hy, 2.8, 0, Math.PI * 2);
-    ctx.fill();
+    drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#94a3b8", [3, 3], isPixel);
+    drawDashedLine(ctx, layout.padLeft, hy, layout.padLeft + layout.plotW, hy, "#94a3b8", [3, 3], isPixel);
+    if (isPixel) {
+      ctx.fillStyle = "#000000";
+      ctx.fillRect(Math.round(hx) - 3, Math.round(hy) - 3, 7, 7);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(Math.round(hx) - 2, Math.round(hy) - 2, 5, 5);
+    } else {
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(hx, hy, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
     drawRightPricePill(
       ctx,
       layout.padLeft + layout.plotW + 2,
@@ -488,6 +594,7 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
       activePt.price.toFixed(decimals),
       "#38bdf8",
       "#062236",
+      isPixel,
     );
   }
 
@@ -579,20 +686,23 @@ function drawKlineCanvas(ctx, data, layout, opts) {
   const candleW = Math.max(2, Math.min(11, Math.floor(step * 0.66)));
   const barCenterX = (i) => layout.padLeft + (i + 0.5) * step;
 
-  ctx.font = compact
-    ? "10px ui-monospace, SFMono-Regular, Menlo, monospace"
-    : "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+  const isPixel = Boolean(opts && opts.isPixelTheme);
+  ctx.font = isPixel
+    ? '10px "FusionPixel10", ui-monospace, monospace'
+    : compact
+      ? "10px ui-monospace, SFMono-Regular, Menlo, monospace"
+      : "11px ui-monospace, SFMono-Regular, Menlo, monospace";
   const midPrice = (yMax + yMin) / 2;
   [yMax, midPrice, yMin].forEach((lv) => {
     const gy = priceToY(lv);
-    drawDashedLine(ctx, layout.padLeft, gy, layout.padLeft + layout.plotW, gy, "#1c283d", [2, 3]);
+    drawDashedLine(ctx, layout.padLeft, gy, layout.padLeft + layout.plotW, gy, "#1c283d", [2, 3], isPixel);
     ctx.fillStyle = "#8ea0b8";
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
     ctx.fillText(lv.toFixed(decimals), layout.w - 3, gy);
   });
 
-  drawDashedLine(ctx, layout.padLeft, layout.volTop - 3, layout.padLeft + layout.plotW, layout.volTop - 3, "#1c283d", [2, 2]);
+  drawDashedLine(ctx, layout.padLeft, layout.volTop - 3, layout.padLeft + layout.plotW, layout.volTop - 3, "#1c283d", [2, 2], isPixel);
   const tickIndices = compact
     ? [...new Set([0, count - 1])]
     : [...new Set([0, Math.floor(count / 3), Math.floor((count * 2) / 3), count - 1])];
@@ -606,9 +716,8 @@ function drawKlineCanvas(ctx, data, layout, opts) {
     ctx.fillText(shortLabel, tx, layout.volBottom + 4);
   });
 
-  const isPixel = Boolean(opts && opts.isPixelTheme);
-  const upCol = isPixel ? "#ff3b3b" : "#ef4444";
-  const dnCol = isPixel ? "#00d964" : "#22c55e";
+  const upCol = isPixel ? "#ff2e4c" : "#ef4444";
+  const dnCol = isPixel ? "#00e676" : "#22c55e";
 
   bars.forEach((b, idx) => {
     const cx = barCenterX(idx);
@@ -619,25 +728,47 @@ function drawKlineCanvas(ctx, data, layout, opts) {
     const yOpen = priceToY(b.open);
     const yClose = priceToY(b.close);
 
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(Math.round(cx) + 0.5, yHigh);
-    ctx.lineTo(Math.round(cx) + 0.5, yLow);
-    ctx.stroke();
+    if (isPixel) {
+      ctx.fillStyle = color;
+      ctx.fillRect(Math.round(cx), Math.round(yHigh), 1, Math.max(1, Math.round(yLow - yHigh)));
+    } else {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(Math.round(cx) + 0.5, yHigh);
+      ctx.lineTo(Math.round(cx) + 0.5, yLow);
+      ctx.stroke();
+    }
 
     const bodyTop = Math.min(yOpen, yClose);
     const bodyH = Math.max(1, Math.abs(yClose - yOpen));
     ctx.fillStyle = color;
     ctx.fillRect(Math.round(cx - candleW / 2), Math.round(bodyTop), candleW, Math.round(bodyH));
 
-    const vh = Math.max(1, (b.vol / maxVol) * layout.volH);
+    const vh = Math.max(1, Math.round((b.vol / maxVol) * layout.volH));
     ctx.fillStyle = isUp ? "rgba(239, 68, 68, 0.52)" : "rgba(34, 197, 94, 0.52)";
-    ctx.fillRect(Math.round(cx - candleW / 2), layout.volBottom - vh, candleW, vh);
+    ctx.fillRect(Math.round(cx - candleW / 2), Math.round(layout.volBottom - vh), candleW, vh);
   });
 
   if (showMa) {
     const drawMaSeries = (series, color) => {
+      if (isPixel) {
+        let seg = [];
+        series.forEach((mv, idx) => {
+          if (mv === null || !Number.isFinite(mv)) {
+            if (seg.length) {
+              drawPixelPolyline(ctx, seg, color, 1);
+              seg = [];
+            }
+            return;
+          }
+          seg.push([barCenterX(idx), priceToY(mv)]);
+        });
+        if (seg.length) {
+          drawPixelPolyline(ctx, seg, color, 1);
+        }
+        return;
+      }
       ctx.beginPath();
       let started = false;
       series.forEach((mv, idx) => {
@@ -671,7 +802,7 @@ function drawKlineCanvas(ctx, data, layout, opts) {
     avgCost > 0;
   if (showCostLine && avgCost >= yMin && avgCost <= yMax) {
     const cy = priceToY(avgCost);
-    drawDashedLine(ctx, layout.padLeft, cy, layout.padLeft + layout.plotW, cy, "#22d3ee", [4, 3]);
+    drawDashedLine(ctx, layout.padLeft, cy, layout.padLeft + layout.plotW, cy, "#22d3ee", [4, 3], isPixel);
     ctx.fillStyle = "#22d3ee";
     ctx.textAlign = "left";
     ctx.textBaseline = "bottom";
@@ -680,7 +811,7 @@ function drawKlineCanvas(ctx, data, layout, opts) {
 
   const lastBar = bars[bars.length - 1];
   const lastY = priceToY(lastBar.close);
-  drawDashedLine(ctx, layout.padLeft, lastY, layout.padLeft + layout.plotW, lastY, "#475569", [2, 4]);
+  drawDashedLine(ctx, layout.padLeft, lastY, layout.padLeft + layout.plotW, lastY, "#475569", [2, 4], isPixel);
   drawRightPricePill(
     ctx,
     layout.padLeft + layout.plotW + 2,
@@ -690,6 +821,7 @@ function drawKlineCanvas(ctx, data, layout, opts) {
     lastBar.close.toFixed(decimals),
     lastBar.close >= lastBar.open ? "#dc2626" : "#16a34a",
     "#ffffff",
+    isPixel,
   );
 
   const hoverIdx = opts && typeof opts.hoverIdx === "number" ? opts.hoverIdx : -1;
@@ -698,8 +830,8 @@ function drawKlineCanvas(ctx, data, layout, opts) {
   if (hoverIdx >= 0 && hoverIdx < bars.length) {
     const hx = barCenterX(activeIdx);
     const hy = priceToY(activeBar.close);
-    drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#94a3b8", [3, 3]);
-    drawDashedLine(ctx, layout.padLeft, hy, layout.padLeft + layout.plotW, hy, "#94a3b8", [3, 3]);
+    drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#94a3b8", [3, 3], isPixel);
+    drawDashedLine(ctx, layout.padLeft, hy, layout.padLeft + layout.plotW, hy, "#94a3b8", [3, 3], isPixel);
     drawRightPricePill(
       ctx,
       layout.padLeft + layout.plotW + 2,
@@ -709,6 +841,7 @@ function drawKlineCanvas(ctx, data, layout, opts) {
       activeBar.close.toFixed(decimals),
       "#38bdf8",
       "#062236",
+      isPixel,
     );
   }
 
@@ -755,7 +888,8 @@ function drawChartCanvas(canvas, data, opts) {
   if (rect.width < 40 || rect.height < 40) {
     return null;
   }
-  const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 3));
+  const isPixel = Boolean(opts && opts.isPixelTheme);
+  const dpr = isPixel ? 1 : Math.max(1, Math.min(window.devicePixelRatio || 1, 3));
   const cssW = Math.floor(rect.width);
   const cssH = Math.floor(rect.height);
   if (canvas.width !== Math.floor(cssW * dpr) || canvas.height !== Math.floor(cssH * dpr)) {
@@ -764,9 +898,22 @@ function drawChartCanvas(canvas, data, opts) {
   }
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (isPixel) {
+    ctx.imageSmoothingEnabled = false;
+  }
   ctx.clearRect(0, 0, cssW, cssH);
-  ctx.fillStyle = "#060910";
+  ctx.fillStyle = isPixel ? "#04070d" : "#060910";
   ctx.fillRect(0, 0, cssW, cssH);
+
+  // 像素模式下叠加克制的 16px 点阵锚点底纹
+  if (isPixel) {
+    ctx.fillStyle = "rgba(56, 217, 255, 0.08)";
+    for (let gy = 8; gy < cssH; gy += 16) {
+      for (let gx = 8; gx < cssW; gx += 16) {
+        ctx.fillRect(gx, gy, 1, 1);
+      }
+    }
+  }
 
   const compact = Boolean(opts && opts.compact);
   const layout = {

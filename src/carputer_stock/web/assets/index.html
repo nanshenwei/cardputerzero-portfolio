@@ -11,7 +11,7 @@
   <header class="hud-bar">
     <div class="hud-brand-group">
       <button class="hud-collapse-btn" type="button" title="折叠/展开侧栏" onclick="toggleSidebarCollapse()">☰</button>
-      <span class="brand-logo">carputerStock</span>
+      <span class="brand-logo"><span class="pixel-led" aria-hidden="true"></span>carputerStock</span>
       <span id="sessionBadge" class="badge">加载中</span>
       <span id="healthBadge" class="badge">-</span>
     </div>
@@ -71,22 +71,22 @@
     <!-- 左侧常驻工作区导航栏 -->
     <aside class="app-sidebar">
       <button class="nav-item active" data-ws="dashboard" type="button" onclick="switchWorkspace('dashboard')">
-        <span class="nav-icon">◫</span><span class="nav-text">总览看板</span>
+        <span class="nav-icon"><svg viewBox="0 0 12 12" width="14" height="14" shape-rendering="crispEdges" fill="currentColor"><rect x="1" y="1" width="4" height="4"/><rect x="7" y="1" width="4" height="6"/><rect x="1" y="7" width="4" height="4"/><rect x="7" y="9" width="4" height="2"/></svg></span><span class="nav-text">总览看板</span>
       </button>
       <button class="nav-item" data-ws="monitor" type="button" onclick="switchWorkspace('monitor')">
-        <span class="nav-icon">⊞</span><span class="nav-text">实时监控墙</span>
+        <span class="nav-icon"><svg viewBox="0 0 12 12" width="14" height="14" shape-rendering="crispEdges" fill="currentColor"><rect x="1" y="1" width="4" height="4"/><rect x="7" y="1" width="4" height="4"/><rect x="1" y="7" width="4" height="4"/><rect x="7" y="7" width="4" height="4"/></svg></span><span class="nav-text">实时监控墙</span>
       </button>
       <button class="nav-item" data-ws="watchlist" type="button" onclick="switchWorkspace('watchlist')">
-        <span class="nav-icon">★</span><span class="nav-text">自选股分组</span>
+        <span class="nav-icon"><svg viewBox="0 0 12 12" width="14" height="14" shape-rendering="crispEdges" fill="currentColor"><rect x="5" y="1" width="2" height="2"/><rect x="4" y="3" width="4" height="2"/><rect x="1" y="5" width="10" height="2"/><rect x="3" y="7" width="6" height="2"/><rect x="2" y="9" width="3" height="2"/><rect x="7" y="9" width="3" height="2"/></svg></span><span class="nav-text">自选股分组</span>
       </button>
       <button class="nav-item" data-ws="trade" type="button" onclick="switchWorkspace('trade')">
-        <span class="nav-icon">⇄</span><span class="nav-text">交易与流水</span>
+        <span class="nav-icon"><svg viewBox="0 0 12 12" width="14" height="14" shape-rendering="crispEdges" fill="currentColor"><rect x="1" y="3" width="8" height="2"/><rect x="7" y="1" width="2" height="2"/><rect x="9" y="3" width="2" height="2"/><rect x="7" y="5" width="2" height="1"/><rect x="3" y="7" width="8" height="2"/><rect x="3" y="6" width="2" height="1"/><rect x="1" y="7" width="2" height="2"/><rect x="3" y="9" width="2" height="2"/></svg></span><span class="nav-text">交易与流水</span>
       </button>
       <button class="nav-item" data-ws="import" type="button" onclick="switchWorkspace('import')">
-        <span class="nav-icon">⇪</span><span class="nav-text">AI 识图导表</span>
+        <span class="nav-icon"><svg viewBox="0 0 12 12" width="14" height="14" shape-rendering="crispEdges" fill="currentColor"><rect x="5" y="1" width="2" height="7"/><rect x="3" y="3" width="2" height="2"/><rect x="7" y="3" width="2" height="2"/><rect x="1" y="9" width="10" height="2"/></svg></span><span class="nav-text">AI 识图导表</span>
       </button>
       <button class="nav-item" data-ws="settings" type="button" onclick="switchWorkspace('settings')">
-        <span class="nav-icon">⚙</span><span class="nav-text">系统与设置</span>
+        <span class="nav-icon"><svg viewBox="0 0 12 12" width="14" height="14" shape-rendering="crispEdges" fill="currentColor"><rect x="5" y="1" width="2" height="2"/><rect x="5" y="9" width="2" height="2"/><rect x="1" y="5" width="2" height="2"/><rect x="9" y="5" width="2" height="2"/><rect x="3" y="3" width="6" height="6"/><rect x="5" y="5" width="2" height="2" fill="var(--bg-elev)"/></svg></span><span class="nav-text">系统与设置</span>
       </button>
 
       <div class="nav-footer-hint">

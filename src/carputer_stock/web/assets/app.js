@@ -98,15 +98,26 @@ function applyWebThemeDom(themeName) {
     btn.textContent = clean === "pixel" ? "像素风" : "终端风";
     btn.classList.toggle("active", clean === "pixel");
   }
-  redrawVisibleSparklines();
-  if (inspectorState.data) {
-    drawInspectorChart();
-  }
-  if (modalChartState.open && modalChartState.data) {
-    drawModalChart();
-  }
-  if (activeWorkspace === "monitor") {
-    redrawAllMonitorTiles();
+  const redrawAll = () => {
+    redrawVisibleSparklines();
+    if (inspectorState.data) {
+      drawInspectorChart();
+    }
+    if (modalChartState.open && modalChartState.data) {
+      drawModalChart();
+    }
+    if (activeWorkspace === "monitor") {
+      redrawAllMonitorTiles();
+    }
+  };
+  redrawAll();
+  if (clean === "pixel" && document.fonts && typeof document.fonts.load === "function") {
+    Promise.all([
+      document.fonts.load('12px "FusionPixel12"'),
+      document.fonts.load('10px "FusionPixel10"'),
+    ])
+      .then(redrawAll)
+      .catch(() => {});
   }
 }
 

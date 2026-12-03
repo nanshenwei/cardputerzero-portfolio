@@ -878,6 +878,17 @@ class TestSqliteWebApiAndOcrDedup(unittest.TestCase):
             traversal_resp = router.dispatch("GET", "/assets/../../etc/passwd", {})
             self.assertEqual(int(traversal_resp.status), 404)
 
+            # 验证本地开源点阵像素字体路由（带长效强缓存头与白名单防穿越）
+            font_resp = router.dispatch("GET", "/assets/fonts/fusion-pixel-12px-monospaced-zh_hans.otf", {})
+            self.assertEqual(int(font_resp.status), 200)
+            self.assertEqual(font_resp.content_type, "font/otf")
+            self.assertGreater(len(font_resp.body), 100_000)
+            font_headers = dict(font_resp.extra_headers)
+            self.assertIn("max-age=604800", font_headers.get("Cache-Control", ""))
+
+            bad_font = router.dispatch("GET", "/assets/fonts/../secret.txt", {})
+            self.assertEqual(int(bad_font.status), 404)
+
 
 if __name__ == "__main__":
     unittest.main()

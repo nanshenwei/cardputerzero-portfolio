@@ -32,12 +32,21 @@ _LOGGER = get_logger("web.server")
 _MAX_BODY_BYTES = 16 * 1024 * 1024
 _MAX_BATCH_CHART_ITEMS = 20
 _ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+_FONT_SEARCH_DIRS = (
+    Path(__file__).resolve().parents[3] / "assets" / "fonts",
+    Path.cwd() / "assets" / "fonts",
+    Path("/home/pi/carputerStock/assets/fonts"),
+)
 _STATIC_ASSET_MIME_TYPES: dict[str, str] = {
     "styles.css": "text/css; charset=utf-8",
     "charts.js": "application/javascript; charset=utf-8",
     "monitor.js": "application/javascript; charset=utf-8",
     "panels.js": "application/javascript; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
+}
+_STATIC_FONT_MIME_TYPES: dict[str, str] = {
+    "fusion-pixel-12px-monospaced-zh_hans.otf": "font/otf",
+    "fusion-pixel-10px-monospaced-zh_hans.otf": "font/otf",
 }
 
 
@@ -226,6 +235,9 @@ class WebApiRouter:
                 body=_static_page.get_index_html().encode("utf-8"),
                 extra_headers=(("Cache-Control", "no-store"),),
             )
+
+        if path.startswith("/assets/fonts/"):
+            return self._serve_static_font(path[len("/assets/fonts/"):])
 
         if path.startswith("/assets/"):
             return self._serve_static_asset(path[len("/assets/"):])
@@ -880,6 +892,31 @@ class WebApiRouter:
             content_type=mime_type,
             body=target_path.read_bytes(),
             extra_headers=(("Cache-Control", "no-store"),),
+        )
+
+    def _serve_static_font(self, filename: str) -> HttpResponseData:
+        """按白名单直出项目内置开源点阵像素字体并附带长效缓存头，局域网仅首次拉取。"""
+        clean_name = filename.strip()
+        mime_type = _STATIC_FONT_MIME_TYPES.get(clean_name)
+        if mime_type is None:
+            return _json_response(
+                HTTPStatus.NOT_FOUND,
+                {"ok": False, "error_code": "FONT_NOT_FOUND", "message": "字体资源不存在"},
+            )
+
+        for directory in _FONT_SEARCH_DIRS:
+            candidate = directory / clean_name
+            if candidate.is_file():
+                return HttpResponseData(
+                    status=HTTPStatus.OK,
+                    content_type=mime_type,
+                    body=candidate.read_bytes(),
+                    extra_headers=(("Cache-Control", "public, max-age=604800, immutable"),),
+                )
+
+        return _json_response(
+            HTTPStatus.NOT_FOUND,
+            {"ok": False, "error_code": "FONT_MISSING", "message": "点阵字体文件未安装"},
         )
 
     def _build_single_chart_payload(
