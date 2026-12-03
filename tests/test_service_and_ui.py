@@ -9,6 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Sequence
 import tempfile
+import sys
 import unittest
 
 from carputer_stock.domain.market_hours import CHINA_TZ, MarketSessionState
@@ -652,6 +653,7 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
             self.assertEqual(service.get_snapshot().total_realized_pnl, Decimal("98"))
             self.assertEqual(service.get_snapshot().daily_pnl, Decimal("98"))
 
+    @unittest.skipIf(sys.platform == "win32", "evdev 的文件描述符语义仅适用于 POSIX")
     def test_evdev_read_skips_syn_msc_and_keyup_without_spurious_none(self) -> None:
         """验证单次按键伴随的 EV_MSC/EV_SYN/松键事件会在内部跳过，不阻塞连按响应。"""
         import os

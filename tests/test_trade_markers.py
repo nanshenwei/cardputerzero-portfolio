@@ -1,5 +1,6 @@
 """离线验证成交时间来源、图表归并以及旧 SQLite/JSON 账本的兼容性。"""
 
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
@@ -72,10 +73,11 @@ class TestTradeMarkers(unittest.TestCase):
 
             service = PortfolioService(store, MetricsRegistry(), clock=clock)
             self.assertTrue(service.record_trade("600000", "BUY", 100, "10").ok)
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn:
                 conn.execute("ALTER TABLE trades DROP COLUMN execution_time")
+                conn.commit()
             backup_path = Path(tmp) / "old.db"
-            with sqlite3.connect(path) as source, sqlite3.connect(backup_path) as backup:
+            with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(backup_path)) as backup:
                 source.backup(backup)
             old_backup = backup_path.read_bytes()
             service = PortfolioService(store, MetricsRegistry(), clock=clock)

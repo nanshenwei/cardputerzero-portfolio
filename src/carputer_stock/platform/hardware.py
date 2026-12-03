@@ -9,7 +9,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
-import resource
 import socket
 import sys
 
@@ -87,13 +86,15 @@ def detect_lan_ip() -> str:
 def read_process_rss_mb() -> float:
     """读取当前进程常驻内存（MB，兼容 macOS 字节与 Linux KiB 单位差异）。"""
     try:
-        usage = resource.getrusage(resource.RUSAGE_SELF)
+        from resource import RUSAGE_SELF, getrusage
+
+        usage = getrusage(RUSAGE_SELF)
         max_rss = float(usage.ru_maxrss)
         if sys.platform == "darwin":
             return round(max_rss / (1024.0 * 1024.0), 1)
 
         return round(max_rss / 1024.0, 1)
-    except OSError:
+    except (ImportError, OSError):
         return 0.0
 
 

@@ -1,0 +1,5 @@
+{
+  "web_host": "127.0.0.1",
+  "web_port": 8080,
+  "write_pin": ""
+}

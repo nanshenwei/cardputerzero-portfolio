@@ -1,6 +1,6 @@
 {
   "package_name": "carputer-stock",
-  "app_name": "Stock Monitor",
+  "app_name": "Portfolio",
   "bin_name": "carputer-stock",
   "version": "0.1.0",
   "store": {

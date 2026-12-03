@@ -5,8 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "carputer-stock"
 version = "0.1.0"
-description = "CardputerZero A-share portfolio real-time monitor with LAN Web sync"
-requires-python = ">=3.9"
+description = "Self-hosted A-share portfolio and market dashboard with optional CardputerZero display"
+requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]

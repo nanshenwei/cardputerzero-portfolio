@@ -4,13 +4,15 @@
 边界：仅负责依赖注入与主循环生命周期编排，不包含财务或协议实现细节。
 """
 
+from __future__ import annotations
+
 from collections.abc import Mapping
 from pathlib import Path
 import argparse
 import signal
 import sys
 import time
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from carputer_stock.config import AppConfig, load_app_config
 from carputer_stock.domain.indicators import minute_hhmm_to_slot
@@ -28,24 +30,22 @@ from carputer_stock.infra.observability import MetricsRegistry, MetricsSnapshot,
 from carputer_stock.infra.ocr_provider import OpenAICompatibleVisionOcrProvider
 from carputer_stock.infra.quote_provider import SinaQuoteProvider, TencentQuoteProvider
 from carputer_stock.infra.sqlite_store import SqliteLedgerStore
-from carputer_stock.platform.hardware import DeviceTelemetry, PlatformBackend
-from carputer_stock.platform.linux_zero import LinuxZeroPlatformBackend
-from carputer_stock.platform.simulator import TerminalPlatformBackend
 from carputer_stock.service.daemon_client import DaemonSnapshotClient
 from carputer_stock.service.market_chart_service import MarketChartService
 from carputer_stock.service.market_sync_service import MarketSyncService
 from carputer_stock.service.portfolio_service import PortfolioService
-from carputer_stock.ui.controller import UiController
-from carputer_stock.ui.renderer import render_rgb_frame, render_tui_frame
 from carputer_stock.web.server import StockWebServer
 
+if TYPE_CHECKING:
+    from carputer_stock.platform.hardware import DeviceTelemetry, PlatformBackend
+    from carputer_stock.ui.controller import UiController
 
 _LOGGER = get_logger("app.main")
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """解析命令行参数。"""
-    parser = argparse.ArgumentParser(description="CardputerZero A 股实时持仓监控应用")
+    parser = argparse.ArgumentParser(description="自托管 A 股持仓与行情看板，可选 CardputerZero 屏幕")
     parser.add_argument(
         "--config",
         type=str,
@@ -56,7 +56,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--mode",
         choices=("auto", "tui", "fb", "headless"),
         default="auto",
-        help="运行模式：auto(Linux优先fb否则tui) / tui / fb / headless(仅Web+行情)",
+        help="headless 独立 Web 服务；auto 自动选择帧缓冲、交互终端或 Web；tui / fb 显式选择前台",
     )
     parser.add_argument(
         "--evdev",
@@ -76,7 +76,23 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="auto",
         help="前台模式附着的后台守护地址：auto(自动探测本机端口) / none(强制独立启动) / http://127.0.0.1:8080",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.mode == "fb" and not sys.platform.startswith("linux"):
+        parser.error("fb 模式需要 Linux 帧缓冲；独立网页请用 --mode headless")
+    if args.mode == "tui" and sys.platform == "win32":
+        parser.error("tui 模式需要 POSIX 终端；Windows 请用 --mode headless")
+    return args
+
+
+def _resolve_mode(mode: str, config: AppConfig) -> str:
+    """显式 Web 模式跳过设备探测；自动模式沿用 Linux 屏显及交互式 POSIX 终端。"""
+    if mode != "auto":
+        return mode
+    if sys.platform.startswith("linux") and Path(config.framebuffer_path).exists():
+        return "fb"
+    if sys.platform != "win32" and sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty():
+        return "tui"
+    return "headless"
 
 
 def _create_platform_backend(mode: str, config: AppConfig, evdev_path: str) -> PlatformBackend | None:
@@ -85,16 +101,14 @@ def _create_platform_backend(mode: str, config: AppConfig, evdev_path: str) -> P
         return None
 
     if mode == "fb":
+        from carputer_stock.platform.linux_zero import LinuxZeroPlatformBackend
+
         return LinuxZeroPlatformBackend(
             framebuffer_path=config.framebuffer_path,
             evdev_path=evdev_path,
         )
 
-    if mode == "auto" and sys.platform.startswith("linux") and Path(config.framebuffer_path).exists():
-        return LinuxZeroPlatformBackend(
-            framebuffer_path=config.framebuffer_path,
-            evdev_path=evdev_path,
-        )
+    from carputer_stock.platform.simulator import TerminalPlatformBackend
 
     return TerminalPlatformBackend()
 
@@ -105,8 +119,9 @@ def main(argv: list[str] | None = None) -> int:
     config_path = Path(args.config)
     config = load_app_config(config_path)
     web_port = args.port if args.port > 0 else config.web_port
+    mode = _resolve_mode(args.mode, config)
 
-    enable_console_log = args.mode == "headless"
+    enable_console_log = mode == "headless"
     configure_logging(
         log_file=config.log_file_path,
         level_name=config.log_level,
@@ -125,8 +140,12 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
 
-    backend = _create_platform_backend(args.mode, config, args.evdev)
-    controller = UiController(visible_rows=4, watchlist_visible_rows=5, sparkline_visible_rows=6)
+    backend = _create_platform_backend(mode, config, args.evdev)
+    controller = None
+    if backend is not None:
+        from carputer_stock.ui.controller import UiController
+
+        controller = UiController(visible_rows=4, watchlist_visible_rows=5, sparkline_visible_rows=6)
     frame_interval = 1.0 / max(1.0, config.ui_fps)
 
     # 前台开屏模式（fb / tui / auto）优先探测常驻后台守护进程，在线时以薄显示客户端附着
@@ -139,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
             daemon_client = candidate
             _LOGGER.info("已附着常驻后台守护进程(%s)，前台仅负责屏幕显示与按键交互", probe_url)
 
-    if daemon_client is not None:
+    if daemon_client is not None and backend is not None and controller is not None:
         try:
             daemon_client.start()
             last_render_key: object = None
@@ -220,13 +239,13 @@ def main(argv: list[str] | None = None) -> int:
         market_sync.start()
         market_chart.start()
         web_server.start()
+        if backend is None or controller is None:
+            while not stop_requested:
+                time.sleep(0.25)
+            return 0
         last_render_key: object = None
 
         while not stop_requested and not controller.state.should_quit:
-            if backend is None:
-                time.sleep(0.25)
-                continue
-
             last_render_key = _step_ui_loop(
                 backend=backend,
                 controller=controller,
@@ -450,6 +469,8 @@ def _present_frame(
     esc_hold_progress: float | None = None,
 ) -> None:
     """将当前快照按平台能力渲染到 RGB 帧缓冲或终端。"""
+    from carputer_stock.ui.renderer import render_rgb_frame, render_tui_frame
+
     stale_warn = max(config.stale_warn_seconds, runtime_settings.trading_poll_seconds * 4.0)
     idle_poll = runtime_settings.idle_poll_seconds
     if backend.supports_rgb_framebuffer:

@@ -1,0 +1,14 @@
+[Unit]
+Description=A-share portfolio web dashboard
+
+[Service]
+Type=simple
+WorkingDirectory=%h/cardputerzero-portfolio
+Environment=PYTHONPATH=src
+ExecStart=/usr/bin/python3 -m carputer_stock --config config/local.json --mode headless
+UMask=0077
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

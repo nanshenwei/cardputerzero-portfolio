@@ -10,7 +10,6 @@
 """
 
 from pathlib import Path
-import fcntl
 import mmap
 import os
 import select
@@ -25,7 +24,6 @@ from carputer_stock.platform.hardware import (
     detect_lan_ip,
     read_process_rss_mb,
 )
-from carputer_stock.platform.simulator import TerminalPlatformBackend
 
 
 _LOGGER = get_logger("platform.linux_zero")
@@ -274,6 +272,8 @@ class _MappedFramebuffer:
     """基于 ioctl + mmap 的 Linux Framebuffer 写入封装。"""
 
     def __init__(self, path: Path) -> None:
+        import fcntl
+
         self._file = open(path, "r+b", buffering=0)
         try:
             var_buf = bytearray(160)
@@ -364,7 +364,11 @@ class LinuxZeroPlatformBackend(PlatformBackend):
 
         resolved_evdev = evdev_path.strip() or DEFAULT_CARDPUTER_EVDEV
         self._evdev_fd: int | None = self._open_evdev(resolved_evdev)
-        self._terminal_fallback = TerminalPlatformBackend() if self._evdev_fd is None else None
+        self._terminal_fallback = None
+        if self._evdev_fd is None:
+            from carputer_stock.platform.simulator import TerminalPlatformBackend
+
+            self._terminal_fallback = TerminalPlatformBackend()
 
     def set_text_input_mode(self, enabled: bool) -> None:
         """切换是否处于文字输入态（输入态恢复 ', . ; /' 为普通字符，不拦截为方向键）。"""

@@ -107,7 +107,7 @@ class TestWebApiIntegration(unittest.TestCase):
         home_resp = self._router.dispatch("GET", "/", {})
         self.assertEqual(int(home_resp.status), 200)
         home_html = home_resp.body.decode("utf-8")
-        self.assertIn("carputerStock", home_html)
+        self.assertIn("<title>CardputerZero Portfolio</title>", home_html)
         append_opt_pos = home_html.find('<option value="false" selected>追加记入当前账本')
         reset_opt_pos = home_html.find('<option value="true">清空原持仓与历史')
         self.assertGreater(append_opt_pos, 0)
