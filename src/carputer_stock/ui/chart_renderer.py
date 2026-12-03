@@ -358,6 +358,7 @@ def render_chart_view(
                 width=width,
                 chart=chart_snapshot,
                 is_etf=is_etf,
+                show_ma=ui_state.chart_show_ma,
                 cost_price=cost_price,
                 theme=theme,
                 fonts=fonts,
@@ -434,22 +435,26 @@ def render_chart_view(
     is_custom_kline_view = is_kline_mode and (
         clamped_pan > 0 or ui_state.chart_kline_zoom_level != KLINE_DEFAULT_ZOOM_LEVEL
     )
+    ma_hint = "M均线" if ui_state.chart_show_ma else "M均线关"
+    footer_status = f"{status_text} {ma_hint}"
     if is_custom_kline_view and shown_bars > 0:
         pan_tag = f" 历史-{clamped_pan}" if clamped_pan > 0 else ""
-        footer_status = f"{shown_bars}根{pan_tag}"
+        footer_status = f"{shown_bars}根{pan_tag} {ma_hint}"
         status_col = theme.warn_rgb if clamped_pan > 0 else theme.accent_rgb
-        hint_text = "Q/E缩 Sh+AD移 0复位"
+        hint_text = "Q/E缩放 Shift+A/D平移 0复位"
     elif is_kline_mode:
-        ma_hint = "M均开" if ui_state.chart_show_ma else "M均关"
-        footer_status = f"{status_text} {ma_hint}"
-        hint_text = "A/D周 Q/E缩 ,/.移"
+        hint_text = "A/D切周期 Q/E缩放 Shift+A/D平移"
     else:
-        ma_hint = "M均线开" if ui_state.chart_show_ma else "M均线关"
-        footer_status = f"{status_text} {ma_hint}"
-        hint_text = "A/D周期 W/S切股 Ent详情"
+        hint_text = "A/D切周期 W/S切股 Enter详情"
 
     st_font = select_font_for_text(footer_status, fonts["num_tiny"], fonts["cjk_tiny"])
     draw_text(draw, (6, height - 13), footer_status, fill=status_col, font=st_font, is_pixel=is_pixel)
+    if ui_state.chart_show_ma:
+        legend_x = 9 + measure_width(draw, footer_status, st_font)
+        ma5_color = theme.ma5_rgb if is_kline_mode else theme.text_rgb
+        for label, color in (("5", ma5_color), ("10", theme.ma10_rgb), ("20", theme.ma20_rgb)):
+            draw_text(draw, (legend_x, height - 13), label, color, fonts["num_tiny"], is_pixel=is_pixel)
+            legend_x += measure_width(draw, label, fonts["num_tiny"]) + 3
     hint_font = select_font_for_text(hint_text, fonts["num_tiny"], fonts["cjk_tiny"])
     draw_right_aligned(draw, width - 6, height - 13, hint_text, theme.faint_rgb, hint_font, is_pixel=is_pixel)
 
@@ -459,6 +464,7 @@ def _draw_intraday_plot(
     width: int,
     chart: ChartSnapshot,
     is_etf: bool,
+    show_ma: bool,
     cost_price: Decimal | None,
     theme: ThemePalette,
     fonts: dict[str, object],
@@ -519,6 +525,14 @@ def _draw_intraday_plot(
 
     if len(avg_coords) >= 2:
         draw.line(avg_coords, fill=theme.vwap_rgb, width=1)  # type: ignore[attr-defined]
+
+    # 分时 MA5 用浅白色，与每日成交均价的黄线区分。现价线最后绘制。
+    if show_ma:
+        for series, color in ((chart.ma5, theme.text_rgb), (chart.ma10, theme.ma10_rgb), (chart.ma20, theme.ma20_rgb)):
+            coords = [(point_x, _to_y(avg)) for (point_x, _), avg in zip(price_coords, series) if avg is not None]
+            if len(coords) >= 2:
+                draw.line(coords, fill=color, width=1)  # type: ignore[attr-defined]
+
     if len(price_coords) >= 2:
         draw.line(price_coords, fill=price_color, width=1)  # type: ignore[attr-defined]
 

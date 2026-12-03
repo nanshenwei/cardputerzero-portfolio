@@ -80,8 +80,8 @@ _MODIFIED_CHART_KEY_MAP: dict[int, KeyAction] = {
 # 持仓排序直达: 5(6)市值 6(7)日盈额 7(8)涨跌% 8(9)持仓额 9(10)持仓%
 # 导航: W(17)/F(33)/K(37)上, S(31)/X(45)/J(36)下, A(30)/Z(44)左, D(32)/C(46)右, Space(57)确认
 # 功能: G(34)切自选组, O(24)表头排序聚焦, I(23)反转排序, H(35)/P(25)脱敏, R(19)刷新, B(48)背光,
-#       M(50)开关均线成本线, V(47)切持仓列表视图, T(20)切像素风格,
-#       Q(16)/-(12)缩小K线视野, E(18)/=(13)放大K线细节, ,(51)/.(52)平移历史K线, 0(11)复位
+#       M(50)开关均线, V(47)切持仓列表视图, T(20)切像素风格,
+#       Q(16)/-(12)缩小K线视野, E(18)/=(13)放大K线细节, Shift+A/D 平移历史K线, 0(11)复位
 _NAV_DIRECT_KEY_MAP: dict[int, KeyAction] = {
     2: KeyAction.JUMP_HOME,
     3: KeyAction.JUMP_POSITIONS,
@@ -107,8 +107,6 @@ _NAV_DIRECT_KEY_MAP: dict[int, KeyAction] = {
     44: KeyAction.LEFT,
     32: KeyAction.RIGHT,
     46: KeyAction.RIGHT,
-    51: KeyAction.CHART_PAN_LEFT,
-    52: KeyAction.CHART_PAN_RIGHT,
     57: KeyAction.ENTER,
     34: KeyAction.CYCLE_GROUP,
     24: KeyAction.CYCLE_SORT,

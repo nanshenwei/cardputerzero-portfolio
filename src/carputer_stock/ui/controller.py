@@ -77,8 +77,8 @@ STATUS_HELP_ITEMS: tuple[tuple[str, str], ...] = (
     ("1-4 / A·D", "切换主页面(总览/持仓/自选/状态)"),
     ("W·S / Ent", "选股 · 回车直达走势图(再按切详情)"),
     ("图 A·D/W·S", "切周期(分时/日周月K/分钟K) · 切股"),
-    ("M / V / T", "M均线成本线 · V分时列表 · T像素风"),
-    ("K线缩/移", "Q·E或Sh+WS缩放 · ,·.或Sh+AD平移"),
+    ("M / V / T", "M切换均线 · V分时列表 · T像素风"),
+    ("K线缩放/平移", "Q/E 缩放 · Shift+A/D 平移"),
     ("K线 0 键", "一键复位默认K线根数并回最新"),
     ("O / W到顶", "持仓页进出表头排序选择框"),
     ("表头 A·D", "切列(市值/今日/持仓) Ent排序"),
@@ -497,13 +497,7 @@ class UiController:
             if self._state.active_view == UiView.CHART:
                 next_flag = not self._state.chart_show_ma
                 self._state.chart_show_ma = next_flag
-                self._state.chart_show_cost_line = next_flag
-                return UiActionEffect(
-                    settings_patch={
-                        "chart_show_ma": next_flag,
-                        "chart_show_cost_line": next_flag,
-                    }
-                )
+                return UiActionEffect(settings_patch={"chart_show_ma": next_flag})
             return UiActionEffect()
 
         if action in (

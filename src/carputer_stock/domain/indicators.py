@@ -122,10 +122,17 @@ def compute_kline_moving_averages(
 ) -> tuple[tuple[Decimal | None, ...], tuple[Decimal | None, ...], tuple[Decimal | None, ...]]:
     """计算 K 线收盘价的 MA5、MA10、MA20 三条均线序列。"""
     closes = [bar.close_price for bar in bars]
+    return compute_price_moving_averages(closes)
+
+
+def compute_price_moving_averages(
+    prices: Sequence[Decimal],
+) -> tuple[tuple[Decimal | None, ...], tuple[Decimal | None, ...], tuple[Decimal | None, ...]]:
+    """按输入的交易分钟或 K 线根数计算 MA5/10/20，保留与价格序列相同的索引。"""
     return (
-        compute_sma(closes, 5),
-        compute_sma(closes, 10),
-        compute_sma(closes, 20),
+        compute_sma(prices, 5),
+        compute_sma(prices, 10),
+        compute_sma(prices, 20),
     )
 
 

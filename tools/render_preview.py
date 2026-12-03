@@ -14,7 +14,7 @@ from pathlib import Path
 import sys
 
 from carputer_stock.domain.calculator import compute_portfolio_snapshot
-from carputer_stock.domain.indicators import compute_kline_moving_averages
+from carputer_stock.domain.indicators import compute_kline_moving_averages, compute_price_moving_averages
 from carputer_stock.domain.market_hours import CHINA_TZ
 from carputer_stock.domain.models import (
     AccountState,
@@ -189,6 +189,7 @@ def _build_sample_data() -> tuple[
     }
 
     intraday_pts = _build_sample_intraday(Decimal("1458.00"), trend=0.016)
+    minute_ma5, minute_ma10, minute_ma20 = compute_price_moving_averages([point.price for point in intraday_pts])
     intraday_chart = ChartSnapshot(
         symbol="sh600519",
         name="贵州茅台",
@@ -196,6 +197,9 @@ def _build_sample_data() -> tuple[
         trading_date="2026-12-02",
         prev_close=Decimal("1458.00"),
         intraday_points=intraday_pts,
+        ma5=minute_ma5,
+        ma10=minute_ma10,
+        ma20=minute_ma20,
         source="tencent",
         cache_hit=True,
         fetched_at="14:35:00",

@@ -424,7 +424,8 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
 
             ma_eff = controller.handle_key(KeyAction.TOGGLE_MA, snap)
             self.assertFalse(controller.state.chart_show_ma)
-            self.assertEqual(ma_eff.settings_patch, {"chart_show_ma": False, "chart_show_cost_line": False})
+            self.assertTrue(controller.state.chart_show_cost_line)
+            self.assertEqual(ma_eff.settings_patch, {"chart_show_ma": False})
 
             style_eff = controller.handle_key(KeyAction.TOGGLE_UI_STYLE, snap)
             self.assertEqual(controller.resolve_ui_style(None), "pixel")
@@ -884,7 +885,7 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
             ["intraday", "1D", "1W", "1M", "5m", "15m", "30m", "60m"],
         )
 
-        # Shift/Ctrl 组合键 + 单键 Q/E/,/./0 映射核对
+        # 实机用 Shift+A/D 平移，Q/E 缩放；Sym 标点不绑定图表动作。
         self.assertEqual(resolve_evdev_keycode(30, modifier_held=True), KeyAction.CHART_PAN_LEFT)
         self.assertEqual(resolve_evdev_keycode(32, modifier_held=True), KeyAction.CHART_PAN_RIGHT)
         self.assertEqual(resolve_evdev_keycode(17, modifier_held=True), KeyAction.CHART_ZOOM_IN)
@@ -893,8 +894,8 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
         self.assertEqual(resolve_evdev_keycode(106, modifier_held=True), KeyAction.CHART_PAN_RIGHT)
         self.assertEqual(resolve_evdev_keycode(16), KeyAction.CHART_ZOOM_OUT)
         self.assertEqual(resolve_evdev_keycode(18), KeyAction.CHART_ZOOM_IN)
-        self.assertEqual(resolve_evdev_keycode(51), KeyAction.CHART_PAN_LEFT)
-        self.assertEqual(resolve_evdev_keycode(52), KeyAction.CHART_PAN_RIGHT)
+        self.assertIsNone(resolve_evdev_keycode(51))
+        self.assertIsNone(resolve_evdev_keycode(52))
         self.assertEqual(resolve_evdev_keycode(11), KeyAction.CHART_VIEW_RESET)
 
         with tempfile.TemporaryDirectory() as tmp_dir:

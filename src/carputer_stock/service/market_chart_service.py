@@ -10,6 +10,7 @@
 
 from collections import OrderedDict
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
 import threading
@@ -18,6 +19,7 @@ from typing import Callable
 
 from carputer_stock.domain.indicators import (
     compute_kline_moving_averages,
+    compute_price_moving_averages,
     merge_live_quote_into_intraday,
     merge_live_quote_into_kline_bars,
 )
@@ -232,6 +234,9 @@ class MarketChartService:
                 effective_date=effective_date,
                 force_refresh=force_refresh,
             )
+            prices = [point.price for point in snapshot.intraday_points]
+            ma5, ma10, ma20 = compute_price_moving_averages(prices)
+            snapshot = replace(snapshot, ma5=ma5, ma10=ma10, ma20=ma20)
         else:
             snapshot = self._resolve_kline_chart(
                 symbol=symbol,
