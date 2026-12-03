@@ -1,11 +1,11 @@
-# carputerStock 开发入口（AGENTS.md）
+# CardputerZero Portfolio 开发入口（AGENTS.md）
 
 ## 1. 项目简介
 
-**carputerStock** 是面向 **CardputerZero**（树莓派 CM0 / ARM64 Linux / 512MB RAM / 1.9" 170×320 LCD / 46 键键盘）的个人 A 股持仓实时监控应用（初始面向长江证券持仓场景）。
+**CardputerZero Portfolio** 是可在 Windows、macOS 或普通 Linux 服务器独立部署的个人 A 股持仓 Web 应用，也提供可选的 CardputerZero 屏幕前台（初始面向长江证券持仓场景）。
 
-- **核心模式**：CardputerZero 独立拉取公开免费 A 股实时行情 + 本地维护持仓账本，实时计算并展示**总资产、当日盈亏、总盈亏、实时仓位与个股明细**。
-- **多端协作**：同局域网下的 **Mac / 手机浏览器** 通过 CardputerZero 内置轻量 Web 后台同步持仓变动（快照校准、记买卖成交、导出表导入及后续截图 OCR 识别）。
+- **核心模式**：后台主机独立拉取公开免费 A 股实时行情 + 本地维护持仓账本，实时计算并展示**总资产、当日盈亏、总盈亏、实时仓位与个股明细**。
+- **多端协作**：电脑和手机浏览器通过同一个 Web 服务同步持仓变动（快照校准、记买卖成交、导出表导入及可选的截图 OCR 识别）。
 - **安全边界**：不接入、不存储任何券商资金账号或交易密码；不执行自动下单；个人实盘持仓数据文件（如 `data/` 下账本与备份）严禁提交到版本库。
 
 ---
@@ -16,7 +16,7 @@
 .
 ├── AGENTS.md                           # 本文件：项目入口、约定与规范索引
 └── docs/
-    ├── engineering-standard/           # 通用工程开发规范（模板基准）
+    ├── engineering-standard/           # 开发者本机的可选工程规范，Git 忽略
     │   ├── engineering-guidelines.md   # 规范正文（按需分点读取）
     │   ├── README.md                   # 模板移植说明
     │   └── .clang-format               # C/C++ 格式化基准（若涉及 C/C++ 时启用）
@@ -24,13 +24,13 @@
     └── todo/                           # 活跃任务清单
 ```
 
-> 后续源码落地建议按分层组织（如 `src/carputer_stock/{domain,service,infra,ui,web,platform}` 与 `tests/`），第一方代码、第三方依赖、运行态数据严格分离。
+> 源码位于 `src/carputer_stock/{domain,service,infra,ui,web,platform}`，测试在 `tests/`，实机部署入口在 `deploy/`。公开克隆包含 `docs/plan/` 和 `docs/todo/`；本机的 `docs/engineering-standard/` 独立维护。
 
 ---
 
 ## 3. 技术栈与项目专属约定
 
-- **目标平台**：CardputerZero（Debian 13 `trixie` ARM64，SSH 连接使用本机配置的别名 `cardputerzero`）；日常开发与逻辑单测在 macOS 上完成。
+- **可选硬件平台**：CardputerZero（Debian 13 `trixie` ARM64，SSH 连接使用本机配置的别名 `cardputerzero`）；日常开发与逻辑单测在 macOS 上完成。
 - **实机硬件与 APPLaunch 规范（已实机核实）**：
   - 屏显：`/dev/fb0` 原生 `320×170 @ 16bpp`（`ioctl + mmap`），预装 `Pillow 11.1.0`、`numpy` 及字体 `/usr/share/APPLaunch/share/font/AlibabaPuHuiTi-3-55-Regular.ttf`。
   - 输入与外设：键盘 `/dev/input/by-path/platform-3f804000.i2c-event`（长按 `ESC` 1.5s 退出回启动器），背光 `/sys/class/backlight/backlight`，电量 `/sys/class/power_supply/bq27220-0`。
@@ -47,11 +47,20 @@
 
 ---
 
-## 4. 开发规范分点读取指引
+## 4. 部署与发布验证
+
+- **独立 Web 部署**使用 `--mode headless` 和 `config/web.example.json`，默认仅监听回环。Windows、macOS 与普通 Linux 的 Web 启动路径应只依赖 Python 标准库，不探测设备节点。Linux 常驻运行可使用 `deploy/linux/carputer-portfolio-web.service` 用户单元，配置和账本归部署账户所有。
+- **Zero 部署的 SSH 目标**由操作者指定。默认别名为 `cardputerzero`，也可向 `deploy/deploy_to_zero.sh` 或 `deploy/probe_zero.sh` 传入 `pi@主机名` 或 `pi@设备IP`。同步使用非交互 SSH。设备账户和安装目录须与启动器、systemd 单元一致。
+- **Zero 屏幕显示的网页地址**使用设备按系统路由取得的 IPv4 和配置中的 `web_port`。无需配置网段。设备状态页显示访问地址；路由探测失败会显示回环地址。核对实际地址可在 Zero 上执行 `hostname -I`。
+- **Zero 首次安装**按中英文 README 先同步代码，在设备端从示例创建本地配置，再运行注册脚本；更新已有安装时只重载变更涉及的部分。同步从源码工作区按清单读取文件，新增代码须纳入 Git。完整步骤见 [中文 README](README.md) 和 [English README](README.en.md)。
+- **私有设置**留在运行后台那台机器的 `config/local.json`。区分本地模型按钮预设 `ocr.local_preset_endpoint` 与实际接口 `ocr.endpoint_url`。同源接口可沿用已保存的密钥，切换服务清除旧密钥并禁止跨源转发认证和截图。真实密钥、PIN、账本、日志、配置临时文件及本地工程规范均不得进入提交或发布包。
+- **发布前核对**实际待发布文件清单和 Git 历史；在使用示例配置、临时账本的副本执行 Python 与 Web 图表测试，并核对网页入口和部署包。引用日志和扫描结果时只记录类型、位置与验证结果。实机验证另行记录。
+
+## 5. 开发规范分点读取指引
 
 本地开发可在 `docs/engineering-standard/` 放置工程规范；如已配置，按下表查阅 `engineering-guidelines.md`。该目录由开发者自行维护。
 
-> **按需读取原则**：开发、设计与正式审查按当前任务主题查阅对应小节，无需每次任务全量通读；手写生产代码、测试及脚本必须执行 §2.1 / §2.7 / §2.8；格式工具检查、人工命名/分段/契约核对与功能验证须分别记录，未检维度不得写通过。
+> **已配置本地规范时**：开发、设计与正式审查按当前任务主题查阅对应小节，无需每次任务全量通读；手写生产代码、测试及脚本必须执行 §2.1 / §2.7 / §2.8；格式工具检查、人工命名/分段/契约核对与功能验证须分别记录，未检维度不得写通过。
 
 | 任务场景 | 必读章节（`engineering-guidelines.md`） | 关注重点 |
 | :--- | :--- | :--- |

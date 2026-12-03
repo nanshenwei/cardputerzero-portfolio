@@ -7,6 +7,7 @@ name = "carputer-stock"
 version = "0.1.0"
 description = "Self-hosted A-share portfolio and market dashboard with optional CardputerZero display"
 requires-python = ">=3.10"
+license = {text = "GPL-3.0-or-later"}
 dependencies = []
 
 [project.optional-dependencies]
