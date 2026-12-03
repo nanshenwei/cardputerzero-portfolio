@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from carputer_stock.domain.calculator import compute_portfolio_snapshot
 from carputer_stock.domain.indicators import (
@@ -486,6 +486,20 @@ class _StubChartProvider(ChartProvider):
 
 class TestMarketChartServiceAndWebApi(unittest.TestCase):
     """验证 Phase 5.2 图表服务缓存命中、主备切换、估值保活及 Web/Daemon 序列化往返。"""
+
+    def test_sparkline_warmer_continues_past_first_batch_and_failed_symbols(self) -> None:
+        symbols = [f"sh{600000 + index}" for index in range(46)]
+        portfolio = Mock()
+        portfolio.get_tracked_symbols.return_value = symbols
+        service = MarketChartService(Mock(), [Mock()], portfolio, MetricsRegistry())
+        success = Mock(intraday_points=(object(),), error_message="", cache_hit=True)
+        failure = Mock(intraday_points=(), error_message="无行情", cache_hit=True)
+        with patch.object(service, "get_chart", side_effect=[success] * 30 + [failure] * 2 + [success] * 30) as fetch:
+            self.assertEqual(service.warm_sparklines_once(), 30)
+            self.assertEqual(service.warm_sparklines_once(), 0)
+            self.assertEqual(service.warm_sparklines_once(), 30)
+        attempted = [call.args[0] for call in fetch.call_args_list]
+        self.assertEqual(attempted, symbols + symbols[:16])
 
     def test_post_close_cache_hit_failover_and_web_api_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
