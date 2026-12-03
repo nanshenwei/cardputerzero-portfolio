@@ -203,7 +203,14 @@ class TestDomainIndicators(unittest.TestCase):
         self.assertEqual(ma3, (None, None, Decimal("12.0000"), Decimal("14.0000"), Decimal("16.0000")))
 
         bars = [
-            KlineBar(f"2026-11-{day:02d}", Decimal("10"), Decimal("11"), Decimal("9"), Decimal(str(day)), Decimal("100"))
+            KlineBar(
+                f"2026-11-{day:02d}",
+                Decimal("10"),
+                Decimal("11"),
+                Decimal("9"),
+                Decimal(str(day)),
+                Decimal("100"),
+            )
             for day in range(1, 22)
         ]
         ma5, ma10, ma20 = compute_kline_moving_averages(bars)
@@ -367,7 +374,16 @@ class TestChartProvidersAndMarketCache(unittest.TestCase):
             self.assertEqual(meta.last_bar_time, "2026-10-25")
 
             # 检测前复权除权价格跳变（偏差 > 1%）
-            adjusted = [KlineBar("2026-10-20", Decimal("90"), Decimal("94"), Decimal("88"), Decimal("91"), Decimal("1000"))]
+            adjusted = [
+                KlineBar(
+                    "2026-10-20",
+                    Decimal("90"),
+                    Decimal("94"),
+                    Decimal("88"),
+                    Decimal("91"),
+                    Decimal("1000"),
+                )
+            ]
             self.assertTrue(store.has_ex_rights_price_jump("sh600519", ChartPeriod.D1, adjusted))
 
             # 分时按最近 max_days 裁剪
@@ -447,8 +463,22 @@ class _StubChartProvider(ChartProvider):
         else:
             bar_time = "2026-12-02"
         bars = (
-            KlineBar("2026-12-01", Decimal("1464.33"), Decimal("1486.43"), Decimal("1450.10"), Decimal("1481.06"), Decimal("38560")),
-            KlineBar(bar_time, Decimal("1470.58"), Decimal("1494.74"), Decimal("1462.00"), Decimal("1481.78"), Decimal("39828")),
+            KlineBar(
+                "2026-12-01",
+                Decimal("1464.33"),
+                Decimal("1486.43"),
+                Decimal("1450.10"),
+                Decimal("1481.06"),
+                Decimal("38560"),
+            ),
+            KlineBar(
+                bar_time,
+                Decimal("1470.58"),
+                Decimal("1494.74"),
+                Decimal("1462.00"),
+                Decimal("1481.78"),
+                Decimal("39828"),
+            ),
         )
         return KlineSeriesResult(symbol=symbol, period=period, bars=bars, source=self._name)
 

@@ -4,7 +4,7 @@
 1. 集中加载并缓存两套视觉风格字体：
    - terminal（像素终端风）：系统预装 JetBrainsMono + Montserrat-Bold + AlibabaPuHuiTi；
    - pixel（纯正点阵像素风）：开源 Fusion Pixel 12px/10px（SIL OFL 1.1）配合 1-bit 无抗锯齿光栅化；
-2. 提供有界文本光栅掩码缓存（512 项）、字符级生僻字安全回退、1px 点阵虚线与直角/圆角胶囊原语。
+2. 提供有界文本光栅掩码缓存（512 项）、ASCII/中文字体选择、字体缺失安全回退与 1px 点阵虚线/胶囊原语。
 边界：纯视觉资源与绘制原语模块，不持有业务状态，不执行网络请求。
 """
 
@@ -150,7 +150,6 @@ def load_font_set(
             "num_sm": _make_font(fallback_12, 12),
             "num_xs": _make_font(fallback_10, 10),
             "num_tiny": _make_font(fallback_10, 10),
-            "fallback_cjk": _make_font(cjk_file, 12),
             "has_pixel_font": px12 is not None,
         }
 
@@ -167,7 +166,6 @@ def load_font_set(
         "num_sm": _make_font(mono_bold, 12),
         "num_xs": _make_font(mono_reg, 11),
         "num_tiny": _make_font(mono_reg, 10),
-        "fallback_cjk": _make_font(cjk_file, 12),
         "has_pixel_font": False,
     }
 

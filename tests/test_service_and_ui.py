@@ -798,8 +798,22 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
                 trading_date="2026-12-02",
                 prev_close=Decimal("1458.00"),
                 bars=(
-                    KlineBar("2026-12-01", Decimal("1450"), Decimal("1465"), Decimal("1442"), Decimal("1458"), Decimal("30000")),
-                    KlineBar("2026-12-02", Decimal("1464"), Decimal("1494"), Decimal("1462"), Decimal("1481.78"), Decimal("39828")),
+                    KlineBar(
+                        "2026-12-01",
+                        Decimal("1450"),
+                        Decimal("1465"),
+                        Decimal("1442"),
+                        Decimal("1458"),
+                        Decimal("30000"),
+                    ),
+                    KlineBar(
+                        "2026-12-02",
+                        Decimal("1464"),
+                        Decimal("1494"),
+                        Decimal("1462"),
+                        Decimal("1481.78"),
+                        Decimal("39828"),
+                    ),
                 ),
                 ma5=(None, None),
                 ma10=(None, None),
@@ -808,7 +822,12 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
                 fetched_at="14:30:00",
             )
             sparks = {
-                "sh600519": SparklineSnapshot("sh600519", "2026-12-02", Decimal("1458.00"), (("09:30", Decimal("1464.50")), ("14:30", Decimal("1481.78")))),
+                "sh600519": SparklineSnapshot(
+                    "sh600519",
+                    "2026-12-02",
+                    Decimal("1458.00"),
+                    (("09:30", Decimal("1464.50")), ("14:30", Decimal("1481.78"))),
+                ),
             }
             stats = MarketCacheStats("data/market_cache.db", 102400, 2, 120, 480, 10, 2)
 

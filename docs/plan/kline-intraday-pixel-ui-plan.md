@@ -373,10 +373,13 @@ CREATE TABLE IF NOT EXISTS kline_meta (
 - [x] **阶段验证（自动化与语法运行时验证）**：52/52 单测与无套接字 Web API 集成测试通过，确认零外网 CDN 引用、`node --check` 语法与 Node VM Canvas 分时/K 线/十字光标/ETF 估值运行时冒烟通过、PIN 保护与缓存清理生效（真机浏览器交互目视联调待启动实机服务后核对）
 
 ### Phase 5.5：代码规范自检与 CardputerZero ARM64 实机验收
-- [ ] 按 `engineering-guidelines.md` §2.8 执行 R1–R8 可读性与契约自检（分别记录工具/语法检查与人工命名/分段/契约复核）
-- [ ] 同步代码与像素字体至 CardputerZero 实机（需用户授权），验证：
+- [x] 按 `engineering-guidelines.md` §2.8 执行 R1–R8 可读性与契约自检（机械与人工分开记录）：
+  - **机械检查**（25 个 Phase 5 涉及文件）：Python `py_compile`/AST 检核、UTF-8/LF/末尾换行/零 Tab/零行尾空白/零分号多语句/全文件 ≤120 列（已修复 66 处超宽行，最终 0 违例）、零 `print()`、零分层越界导入、`node --check` 与 Node VM Canvas 运行时冒烟通过、52/52 单测（含 Pillow 与无 Pillow 双环境）全部通过；
+  - **人工核对**（`domain/indicators.py`、`infra/market_cache_store.py`、`service/market_chart_service.py`、`ui/pixel_font.py`、`ui/chart_renderer.py`、`ui/renderer.py`、`web/static_page.py`）：复核模块职责边界、锁外网络请求线程安全、本地变量命名（已同步收紧 `ui/renderer.py` 局部字体变量命名）与注释契约一致性（已修正 `ui/pixel_font.py` 文件头回退描述并移除未用 `fallback_cjk` 键）；重新生成并目视确认 `terminal` / `pixel` 双风格 2× 预览图无回归。
+- [ ] 同步代码与像素字体至 CardputerZero 实机（需用户明确授权远程写入后执行），实机验收以下项目（当前均标为未验证）：
   - [ ] 实机直连腾讯/东财拉取分时与 K 线并落库 `data/market_cache.db`，二次打开命中本地缓存；
   - [ ] 320×170 物理屏目视验收 `terminal` 与 `pixel` 双风格清晰度、长按 ESC 退出条、按键响应延迟；
+  - [ ] Mac / 手机真机浏览器访问局域网 Web 后台目视核对分时/K 线弹窗、十字光标与缓存清理；
   - [ ] 常驻守护进程 + 前台开屏连续运行内存监控（目标总常驻内存 < 90MB）。
 
 ---
@@ -387,6 +390,6 @@ CREATE TABLE IF NOT EXISTS kline_meta (
 | :--- | :--- | :--- |
 | 盘中 Sparkline 预热对几十只自选股高频请求触发腾讯限流 | 接口 403/超时影响实时报价 | 仅预热持仓 + 当前激活自选组，单线程串行节流（每票间隔 ≥ 250ms，90s 周期），与实时报价线程完全解耦，失败指数退避 |
 | 历史前复权 K 线因股票分红送转产生价格台阶偏差 | 旧缓存价格与新拉取价格不一致 | 在 `kline_meta` 记录 `last_full_sync_date`，每 7 天或按 `R` 强制全量覆盖同步 160 根；检测到最新前复权与库中前一日收盘价偏差 > 1% 自动触发单票全量重刷 |
-| `Fusion Pixel` 点阵字体在 CardputerZero 缺失或部分生僻股票简称缺字 | 汉字变方框或渲染异常 | 缺失文件自动降级系统字体；对个别生僻汉字检测字形缺失时按字符级回退 `AlibabaPuHuiTi`，绝不显示豆腐块 |
+| `Fusion Pixel` 点阵字体在 CardputerZero 缺失或未同步 | 点阵风格无法加载或报错 | 缺失字体文件时按目录优先级自动降级为系统 `AlibabaPuHuiTi` 等字体，保证跨平台单测与未同步字体环境均不报错；内置开源 Fusion Pixel 12px/10px 简中全字库覆盖常用 A 股简称 |
 | 320×170 屏幕塞入过多估值与均线信息导致画面发糊 | 丧失 `zero-stocks` 的清爽通透感 | 图表页顶部仅留核心 2 项（`PE动 / PB`），完整 10+ 项估值放详情卡与 Web 端；MA 均线默认可一键 `M` 开关，保主图纯净 |
 | 512MB RAM 在频繁切股渲染和 Web 查看时内存飙升 | 触发 systemd `MemoryMax=160M` 限制 | 内存图表缓存严格有界 LRU（≤32 图 + ≤60 Sparkline）；文本光栅缓存有界 512 项；SQLite 定期自动 prune 过期分钟与历史分时 |

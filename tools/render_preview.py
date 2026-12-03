@@ -110,10 +110,22 @@ def _build_sample_data() -> tuple[
             prev_close_total_asset=Decimal("162450.00"),
         ),
         positions=[
-            PositionRecord("sh600519", "贵州茅台", SecurityType.STOCK, 50, Decimal("1420.0000"), Decimal("1850.00"), Decimal("69150.00"), 50),
-            PositionRecord("sz300750", "宁德时代", SecurityType.STOCK, 100, Decimal("248.5000"), Decimal("620.00"), Decimal("24230.00"), 100),
-            PositionRecord("sh510300", "沪深300ETF", SecurityType.ETF, 6000, Decimal("3.9800"), Decimal("0.00"), Decimal("23880.00"), 6000),
-            PositionRecord("sh603296", "华勤技术", SecurityType.STOCK, 200, Decimal("61.2000"), Decimal("310.00"), Decimal("11930.00"), 200),
+            PositionRecord(
+                "sh600519", "贵州茅台", SecurityType.STOCK, 50,
+                Decimal("1420.0000"), Decimal("1850.00"), Decimal("69150.00"), 50,
+            ),
+            PositionRecord(
+                "sz300750", "宁德时代", SecurityType.STOCK, 100,
+                Decimal("248.5000"), Decimal("620.00"), Decimal("24230.00"), 100,
+            ),
+            PositionRecord(
+                "sh510300", "沪深300ETF", SecurityType.ETF, 6000,
+                Decimal("3.9800"), Decimal("0.00"), Decimal("23880.00"), 6000,
+            ),
+            PositionRecord(
+                "sh603296", "华勤技术", SecurityType.STOCK, 200,
+                Decimal("61.2000"), Decimal("310.00"), Decimal("11930.00"), 200,
+            ),
         ],
         watchlist_groups=[
             WatchlistGroup(
@@ -135,38 +147,44 @@ def _build_sample_data() -> tuple[
             Decimal("1494.74"), Decimal("1462.00"), source="tencent",
             pe_dynamic=Decimal("21.55"), pe_static=Decimal("22.50"), pe_ttm=Decimal("22.55"),
             pb=Decimal("6.83"), total_market_cap=Decimal("18523.46"), float_market_cap=Decimal("18523.46"),
-            turnover_rate=Decimal("0.32"), amplitude=Decimal("2.21"), volume_lots=39828, amount_wan=Decimal("589755.64"),
+            turnover_rate=Decimal("0.32"), amplitude=Decimal("2.21"),
+            volume_lots=39828, amount_wan=Decimal("589755.64"),
         ),
         "sz300750": Quote(
             "sz300750", "宁德时代", Decimal("258.80"), Decimal("252.10"), Decimal("253.00"),
             Decimal("261.50"), Decimal("251.20"), source="tencent",
             pe_dynamic=Decimal("14.20"), pe_static=Decimal("16.10"), pe_ttm=Decimal("13.85"),
             pb=Decimal("3.12"), total_market_cap=Decimal("11420.50"), float_market_cap=Decimal("9850.20"),
-            turnover_rate=Decimal("1.74"), amplitude=Decimal("4.08"), volume_lots=740387, amount_wan=Decimal("1569404.97"),
+            turnover_rate=Decimal("1.74"), amplitude=Decimal("4.08"),
+            volume_lots=740387, amount_wan=Decimal("1569404.97"),
         ),
         "sh510300": Quote(
             "sh510300", "沪深300ETF", Decimal("4.151"), Decimal("4.179"), Decimal("4.165"),
             Decimal("4.182"), Decimal("4.128"), source="tencent",
-            turnover_rate=Decimal("1.86"), amplitude=Decimal("1.29"), volume_lots=10362572, amount_wan=Decimal("430200.00"),
+            turnover_rate=Decimal("1.86"), amplitude=Decimal("1.29"),
+            volume_lots=10362572, amount_wan=Decimal("430200.00"),
         ),
         "sh603296": Quote(
             "sh603296", "华勤技术", Decimal("64.46"), Decimal("62.10"), Decimal("62.40"),
             Decimal("65.20"), Decimal("61.80"), source="tencent",
             pe_dynamic=Decimal("18.40"), pe_static=Decimal("21.05"), pe_ttm=Decimal("19.12"),
             pb=Decimal("2.95"), total_market_cap=Decimal("654.80"), float_market_cap=Decimal("420.10"),
-            turnover_rate=Decimal("2.45"), amplitude=Decimal("5.48"), volume_lots=125400, amount_wan=Decimal("79840.00"),
+            turnover_rate=Decimal("2.45"), amplitude=Decimal("5.48"),
+            volume_lots=125400, amount_wan=Decimal("79840.00"),
         ),
         "sz000977": Quote(
             "sz000977", "浪潮信息", Decimal("43.80"), Decimal("44.95"), Decimal("44.60"),
             Decimal("45.10"), Decimal("43.40"), source="tencent",
             pe_dynamic=Decimal("26.80"), pe_static=Decimal("30.10"), pe_ttm=Decimal("28.40"),
             pb=Decimal("3.45"), total_market_cap=Decimal("644.10"), float_market_cap=Decimal("640.00"),
-            turnover_rate=Decimal("3.12"), amplitude=Decimal("3.78"), volume_lots=320100, amount_wan=Decimal("141200.00"),
+            turnover_rate=Decimal("3.12"), amplitude=Decimal("3.78"),
+            volume_lots=320100, amount_wan=Decimal("141200.00"),
         ),
         "sh589560": Quote(
             "sh589560", "科创AIETF", Decimal("0.798"), Decimal("0.773"), Decimal("0.778"),
             Decimal("0.805"), Decimal("0.771"), source="tencent",
-            turnover_rate=Decimal("4.20"), amplitude=Decimal("4.40"), volume_lots=885000, amount_wan=Decimal("69800.00"),
+            turnover_rate=Decimal("4.20"), amplitude=Decimal("4.40"),
+            volume_lots=885000, amount_wan=Decimal("69800.00"),
         ),
     }
 
@@ -264,8 +282,24 @@ def generate_previews(output_dir: Path, font_path: str = "", pixel_font_dir: str
         ("home", UiState(active_view=UiView.HOME), None),
         ("positions", UiState(active_view=UiView.POSITIONS, selected_index=0), None),
         ("watchlist", UiState(active_view=UiView.WATCHLIST, watchlist_group_index=0, watchlist_selected_index=0), None),
-        ("chart_intraday", UiState(active_view=UiView.CHART, chart_source_view=UiView.POSITIONS, chart_period=ChartPeriod.INTRADAY), intraday_chart),
-        ("chart_daily", UiState(active_view=UiView.CHART, chart_source_view=UiView.POSITIONS, chart_period=ChartPeriod.D1), daily_chart),
+        (
+            "chart_intraday",
+            UiState(
+                active_view=UiView.CHART,
+                chart_source_view=UiView.POSITIONS,
+                chart_period=ChartPeriod.INTRADAY,
+            ),
+            intraday_chart,
+        ),
+        (
+            "chart_daily",
+            UiState(
+                active_view=UiView.CHART,
+                chart_source_view=UiView.POSITIONS,
+                chart_period=ChartPeriod.D1,
+            ),
+            daily_chart,
+        ),
         ("detail_valuation", UiState(active_view=UiView.DETAIL, selected_index=0, detail_page=1), None),
     )
 

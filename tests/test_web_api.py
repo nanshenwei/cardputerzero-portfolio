@@ -637,8 +637,20 @@ class TestSqliteWebApiAndOcrDedup(unittest.TestCase):
                         trading_date="2026-12-02",
                         prev_close=Decimal("1480.00"),
                         points=(
-                            IntradayPoint("09:30", Decimal("1485.00"), Decimal("1485.00"), Decimal("100"), Decimal("100")),
-                            IntradayPoint("15:00", Decimal("1492.00"), Decimal("1488.50"), Decimal("150"), Decimal("250")),
+                            IntradayPoint(
+                                "09:30",
+                                Decimal("1485.00"),
+                                Decimal("1485.00"),
+                                Decimal("100"),
+                                Decimal("100"),
+                            ),
+                            IntradayPoint(
+                                "15:00",
+                                Decimal("1492.00"),
+                                Decimal("1488.50"),
+                                Decimal("150"),
+                                Decimal("250"),
+                            ),
                         ),
                         source="stub_chart",
                     )

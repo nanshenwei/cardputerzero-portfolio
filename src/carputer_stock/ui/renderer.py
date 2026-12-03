@@ -272,9 +272,10 @@ def render_tui_frame(
                 cursor = ">" if is_selected else " "
                 chg_color = direction_ansi(pos.change_percent, theme)
                 day_color = direction_ansi(pos.daily_pnl, theme)
+                price_str = _format_stock_price(pos.last_price, pos.security_type == SecurityType.ETF)
                 lines.append(
                     f"{cursor} {pad_display(pos.name, 12)} "
-                    f"{chg_color}{pad_display(_format_stock_price(pos.last_price, pos.security_type == SecurityType.ETF), 8, True)} "
+                    f"{chg_color}{pad_display(price_str, 8, True)} "
                     f"{pad_display(format_percent(pos.change_percent, True), 8, True)}{ANSI_RESET} "
                     f"{day_color}{pad_display(format_money(pos.daily_pnl, True, True, privacy), 11, True)}{ANSI_RESET} "
                     f"{pad_display(format_percent(pos.holding_pnl_rate, True), 8, True)}"
@@ -297,7 +298,10 @@ def render_tui_frame(
                 f"分时点数:{len(pts)}  {'缓存命中' if chart_snapshot.cache_hit else '实时拉取'}"
             )
             if pts:
-                lines.append(f"  首点:{pts[0].minute_hhmm} {pts[0].price}  末点:{pts[-1].minute_hhmm} {pts[-1].price} (均:{pts[-1].avg_price})")
+                lines.append(
+                    f"  首点:{pts[0].minute_hhmm} {pts[0].price}  "
+                    f"末点:{pts[-1].minute_hhmm} {pts[-1].price} (均:{pts[-1].avg_price})"
+                )
         else:
             bars = chart_snapshot.bars
             lines.append(
@@ -438,11 +442,14 @@ def _draw_battery_icon(
     """在顶栏左侧绘制清晰的像素电池图标。"""
     body_w = 16
     body_h = 9
-    draw.rectangle((left_x, top_y, left_x + body_w, top_y + body_h), outline=theme.muted_rgb, width=1)  # type: ignore[attr-defined]
-    draw.rectangle((left_x + body_w + 1, top_y + 2, left_x + body_w + 2, top_y + body_h - 2), fill=theme.muted_rgb)  # type: ignore[attr-defined]
+    body_box = (left_x, top_y, left_x + body_w, top_y + body_h)
+    cap_box = (left_x + body_w + 1, top_y + 2, left_x + body_w + 2, top_y + body_h - 2)
+    draw.rectangle(body_box, outline=theme.muted_rgb, width=1)  # type: ignore[attr-defined]
+    draw.rectangle(cap_box, fill=theme.muted_rgb)  # type: ignore[attr-defined]
     fill_w = max(1, int(round((body_w - 4) * max(0, min(100, percent)) / 100.0)))
     fill_color = theme.warn_rgb if percent <= 20 else theme.down_rgb
-    draw.rectangle((left_x + 2, top_y + 2, left_x + 2 + fill_w, top_y + body_h - 2), fill=fill_color)  # type: ignore[attr-defined]
+    fill_box = (left_x + 2, top_y + 2, left_x + 2 + fill_w, top_y + body_h - 2)
+    draw.rectangle(fill_box, fill=fill_color)  # type: ignore[attr-defined]
 
 
 def _draw_sort_arrow(
@@ -619,7 +626,8 @@ def _draw_scrollbar(
     thumb_h = max(8, int(round(track_h * visible_items / float(total_items))))
     max_off = max(1, total_items - visible_items)
     thumb_y = top_y + int(round((track_h - thumb_h) * min(max_off, scroll_offset) / float(max_off)))
-    draw.rectangle((width - 3, thumb_y, width - 2, min(bottom_y, thumb_y + thumb_h)), fill=theme.faint_rgb)  # type: ignore[attr-defined]
+    thumb_box = (width - 3, thumb_y, width - 2, min(bottom_y, thumb_y + thumb_h))
+    draw.rectangle(thumb_box, fill=theme.faint_rgb)  # type: ignore[attr-defined]
 
 
 def _draw_pixel_progress_bar(
@@ -699,8 +707,15 @@ def _render_valuation_2x2_cards(
             radius=3,
         )
         draw_text(draw, (left_x + 6, top_y + 3), label, fill=theme.muted_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
-        m_font = select_font_for_text(main_val, fonts["num_sm"], fonts["cjk_sm"])
-        draw_text(draw, (left_x + 6, top_y + 17), truncate_display(main_val, 19), fill=val_col, font=m_font, is_pixel=is_pixel)
+        main_font = select_font_for_text(main_val, fonts["num_sm"], fonts["cjk_sm"])
+        draw_text(
+            draw,
+            (left_x + 6, top_y + 17),
+            truncate_display(main_val, 19),
+            fill=val_col,
+            font=main_font,
+            is_pixel=is_pixel,
+        )
         s_font = select_font_for_text(sub_val, fonts["num_tiny"], fonts["cjk_tiny"])
         draw_text(
             draw,
@@ -834,19 +849,20 @@ def render_rgb_frame(
         for idx, (label, val_main, val_sub, val_col) in enumerate(metrics_3):
             left_x = 6 + idx * col_w
             if idx > 0:
-                draw.line((left_x - 3, 104, left_x - 3, 148), fill=theme.border_rgb, width=1)  # type: ignore[attr-defined]
+                sep_seg = (left_x - 3, 104, left_x - 3, 148)
+                draw.line(sep_seg, fill=theme.border_rgb, width=1)  # type: ignore[attr-defined]
             draw_text(draw, (left_x + 2, 102), label, fill=theme.muted_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
-            m_font = select_font_for_text(val_main, fonts["num_md"], fonts["cjk_sm"])
-            if measure_width(draw, val_main, m_font) > col_w - 6:
-                m_font = select_font_for_text(val_main, fonts["num_xs"], fonts["cjk_xs"])
-            draw_text(draw, (left_x + 2, 117), val_main, fill=val_col, font=m_font, is_pixel=is_pixel)
-            s_font = select_font_for_text(val_sub, fonts["num_tiny"], fonts["cjk_tiny"])
+            main_font = select_font_for_text(val_main, fonts["num_md"], fonts["cjk_sm"])
+            if measure_width(draw, val_main, main_font) > col_w - 6:
+                main_font = select_font_for_text(val_main, fonts["num_xs"], fonts["cjk_xs"])
+            draw_text(draw, (left_x + 2, 117), val_main, fill=val_col, font=main_font, is_pixel=is_pixel)
+            sub_font = select_font_for_text(val_sub, fonts["num_tiny"], fonts["cjk_tiny"])
             draw_text(
                 draw,
                 (left_x + 2, 136),
                 truncate_display(val_sub, 14),
                 fill=theme.muted_rgb,
-                font=s_font,
+                font=sub_font,
                 is_pixel=is_pixel,
             )
 
@@ -865,8 +881,22 @@ def render_rgb_frame(
     elif ui_state.active_view == UiView.POSITIONS:
         ordered = sort_positions(snapshot.positions, ui_state.sort_mode, ui_state.sort_descending)
         if not ordered:
-            draw_text(draw, (24, 68), "暂无持仓，请通过浏览器后台录入", fill=theme.muted_rgb, font=fonts["cjk_md"], is_pixel=is_pixel)
-            draw_text(draw, (24, 94), f"http://{telemetry.lan_ip}:{telemetry.web_port}", fill=theme.accent_rgb, font=fonts["num_sm"], is_pixel=is_pixel)
+            draw_text(
+                draw,
+                (24, 68),
+                "暂无持仓，请通过浏览器后台录入",
+                fill=theme.muted_rgb,
+                font=fonts["cjk_md"],
+                is_pixel=is_pixel,
+            )
+            draw_text(
+                draw,
+                (24, 94),
+                f"http://{telemetry.lan_ip}:{telemetry.web_port}",
+                fill=theme.accent_rgb,
+                font=fonts["num_sm"],
+                is_pixel=is_pixel,
+            )
             _draw_footer(draw, width, height, "持仓(0)", "1-4切页  R刷新", theme, fonts, is_pixel)
         elif ui_state.positions_sparkline_mode:
             # 模式 2：迷你分时 Sparkline 高密度视图（一屏 6 只，借鉴 zero-stocks 主屏）
@@ -880,17 +910,46 @@ def render_rgb_frame(
                 ry = start_y + row_idx * row_h
                 is_sel = idx == ui_state.selected_index
                 if is_sel:
-                    draw_pill(draw, (3, ry, width - 5, ry + row_h - 2), fill=theme.sel_rgb, is_pixel=is_pixel, radius=3)
+                    draw_pill(
+                        draw,
+                        (3, ry, width - 5, ry + row_h - 2),
+                        fill=theme.sel_rgb,
+                        is_pixel=is_pixel,
+                        radius=3,
+                    )
 
                 chg_col = direction_rgb(pos.change_percent, theme)
-                draw_text(draw, (7, ry + 3), truncate_display(pos.name, 10), fill=theme.text_rgb, font=fonts["cjk_sm"], is_pixel=is_pixel)
+                draw_text(
+                    draw,
+                    (7, ry + 3),
+                    truncate_display(pos.name, 10),
+                    fill=theme.text_rgb,
+                    font=fonts["cjk_sm"],
+                    is_pixel=is_pixel,
+                )
                 draw_sparkline(draw, (96, ry + 3, 156, ry + row_h - 6), spark_map.get(pos.symbol), chg_col, theme)
                 price_str = _format_stock_price(pos.last_price, pos.security_type == SecurityType.ETF)
                 draw_right_aligned(draw, 240, ry + 4, price_str, theme.text_rgb, fonts["num_sm"], is_pixel=is_pixel)
-                draw_change_chip(draw, (246, ry + 2, width - 7, ry + row_h - 4), pos.change_percent, theme, fonts["num_tiny"], is_pixel=is_pixel)
+                draw_change_chip(
+                    draw,
+                    (246, ry + 2, width - 7, ry + row_h - 4),
+                    pos.change_percent,
+                    theme,
+                    fonts["num_tiny"],
+                    is_pixel=is_pixel,
+                )
 
             _draw_scrollbar(draw, width, start_y, start_y + spark_rows * row_h, len(ordered), spark_rows, start, theme)
-            _draw_footer(draw, width, height, f"持仓分时 ({len(ordered)})", "Ent走势  V账本  W/S选股", theme, fonts, is_pixel)
+            _draw_footer(
+                draw,
+                width,
+                height,
+                f"持仓分时 ({len(ordered)})",
+                "Ent走势  V账本  W/S选股",
+                theme,
+                fonts,
+                is_pixel,
+            )
         else:
             # 模式 1：无厚框 4 行紧凑盈亏账本视图（保留完整 3 列与 O/I/5-9 排序表头）
             active_col = sort_column_for_mode(ui_state.sort_mode)
@@ -926,7 +985,13 @@ def render_rgb_frame(
                 ry = start_y + row_idx * row_h
                 is_sel = (not ui_state.sort_header_focused) and (idx == ui_state.selected_index)
                 if is_sel:
-                    draw_pill(draw, (3, ry, width - 5, ry + row_h - 2), fill=theme.sel_rgb, is_pixel=is_pixel, radius=3)
+                    draw_pill(
+                        draw,
+                        (3, ry, width - 5, ry + row_h - 2),
+                        fill=theme.sel_rgb,
+                        is_pixel=is_pixel,
+                        radius=3,
+                    )
                 elif row_idx > 0:
                     draw_dotted_hline(draw, 6, width - 8, ry - 1, theme.border_rgb, step=4)
 
@@ -934,46 +999,115 @@ def render_rgb_frame(
                 name_text = truncate_display(pos.name, 10)
                 weight_col = theme.accent_rgb if ui_state.sort_mode == SortMode.MARKET_VALUE else theme.faint_rgb
                 draw_text(draw, (7, ry + 1), name_text, fill=theme.text_rgb, font=fonts["cjk_sm"], is_pixel=is_pixel)
-                wx = 7 + measure_width(draw, name_text, fonts["cjk_sm"]) + 4
-                draw_text(draw, (wx, ry + 2), format_percent(pos.weight_ratio, False), fill=weight_col, font=fonts["num_tiny"], is_pixel=is_pixel)
+                weight_x = 7 + measure_width(draw, name_text, fonts["cjk_sm"]) + 4
+                draw_text(
+                    draw,
+                    (weight_x, ry + 2),
+                    format_percent(pos.weight_ratio, False),
+                    fill=weight_col,
+                    font=fonts["num_tiny"],
+                    is_pixel=is_pixel,
+                )
 
                 chg_col = direction_rgb(pos.change_percent, theme)
-                p_str = _format_stock_price(pos.last_price, pos.security_type == SecurityType.ETF)
-                draw_text(draw, (7, ry + 14), p_str, fill=chg_col, font=fonts["num_tiny"], is_pixel=is_pixel)
-                cx = 7 + measure_width(draw, p_str, fonts["num_tiny"]) + 4
-                draw_text(draw, (cx, ry + 14), format_percent(pos.change_percent, True), fill=chg_col, font=fonts["num_tiny"], is_pixel=is_pixel)
+                price_str = _format_stock_price(pos.last_price, pos.security_type == SecurityType.ETF)
+                draw_text(draw, (7, ry + 14), price_str, fill=chg_col, font=fonts["num_tiny"], is_pixel=is_pixel)
+                chg_x = 7 + measure_width(draw, price_str, fonts["num_tiny"]) + 4
+                draw_text(
+                    draw,
+                    (chg_x, ry + 14),
+                    format_percent(pos.change_percent, True),
+                    fill=chg_col,
+                    font=fonts["num_tiny"],
+                    is_pixel=is_pixel,
+                )
 
                 # 中列：今日盈亏额/率
                 day_col = direction_rgb(pos.daily_pnl, theme)
                 day_amt = _format_card_money(pos.daily_pnl, signed=True, privacy=privacy)
-                d_font = select_font_for_text(day_amt, fonts["num_xs"], fonts["cjk_xs"])
-                draw_right_aligned(draw, 212, ry + 1, day_amt, day_col, d_font, is_pixel=is_pixel)
-                draw_right_aligned(draw, 212, ry + 14, format_percent(pos.daily_pnl_rate, True), day_col, fonts["num_tiny"], is_pixel=is_pixel)
+                day_font = select_font_for_text(day_amt, fonts["num_xs"], fonts["cjk_xs"])
+                draw_right_aligned(draw, 212, ry + 1, day_amt, day_col, day_font, is_pixel=is_pixel)
+                draw_right_aligned(
+                    draw,
+                    212,
+                    ry + 14,
+                    format_percent(pos.daily_pnl_rate, True),
+                    day_col,
+                    fonts["num_tiny"],
+                    is_pixel=is_pixel,
+                )
 
                 # 右列：持仓盈亏额/率
                 hold_col = direction_rgb(pos.holding_pnl, theme)
                 hold_amt = _format_card_money(pos.holding_pnl, signed=True, privacy=privacy)
-                h_font = select_font_for_text(hold_amt, fonts["num_xs"], fonts["cjk_xs"])
-                draw_right_aligned(draw, width - 8, ry + 1, hold_amt, hold_col, h_font, is_pixel=is_pixel)
-                draw_right_aligned(draw, width - 8, ry + 14, format_percent(pos.holding_pnl_rate, True), hold_col, fonts["num_tiny"], is_pixel=is_pixel)
+                hold_font = select_font_for_text(hold_amt, fonts["num_xs"], fonts["cjk_xs"])
+                draw_right_aligned(draw, width - 8, ry + 1, hold_amt, hold_col, hold_font, is_pixel=is_pixel)
+                draw_right_aligned(
+                    draw,
+                    width - 8,
+                    ry + 14,
+                    format_percent(pos.holding_pnl_rate, True),
+                    hold_col,
+                    fonts["num_tiny"],
+                    is_pixel=is_pixel,
+                )
 
-            _draw_scrollbar(draw, width, start_y, start_y + ledger_rows * row_h, len(ordered), ledger_rows, start, theme)
-            _draw_footer(draw, width, height, f"排序:{sort_mode_label(ui_state.sort_mode, ui_state.sort_descending)}", "Ent走势  V分时  O排序", theme, fonts, is_pixel)
+            _draw_scrollbar(
+                draw,
+                width,
+                start_y,
+                start_y + ledger_rows * row_h,
+                len(ordered),
+                ledger_rows,
+                start,
+                theme,
+            )
+            sort_text = f"排序:{sort_mode_label(ui_state.sort_mode, ui_state.sort_descending)}"
+            _draw_footer(draw, width, height, sort_text, "Ent走势  V分时  O排序", theme, fonts, is_pixel)
 
     elif ui_state.active_view == UiView.WATCHLIST:
         groups = snapshot.watchlist_groups
         if not groups:
-            draw_text(draw, (24, 72), "暂无自选分组，请在 Web 后台添加", fill=theme.muted_rgb, font=fonts["cjk_md"], is_pixel=is_pixel)
+            draw_text(
+                draw,
+                (24, 72),
+                "暂无自选分组，请在 Web 后台添加",
+                fill=theme.muted_rgb,
+                font=fonts["cjk_md"],
+                is_pixel=is_pixel,
+            )
         else:
             group_idx = min(ui_state.watchlist_group_index, len(groups) - 1)
             active_group = groups[group_idx]
             header_title = f"自选·{truncate_display(active_group.name, 12)} ({group_idx + 1}/{len(groups)})"
             draw_text(draw, (6, 25), header_title, fill=theme.accent_rgb, font=fonts["cjk_xs"], is_pixel=is_pixel)
-            draw_right_aligned(draw, width - 6, 25, f"{len(active_group.items)}只 · G切组", theme.muted_rgb, fonts["cjk_tiny"], is_pixel=is_pixel)
+            draw_right_aligned(
+                draw,
+                width - 6,
+                25,
+                f"{len(active_group.items)}只 · G切组",
+                theme.muted_rgb,
+                fonts["cjk_tiny"],
+                is_pixel=is_pixel,
+            )
 
             if not active_group.items:
-                draw_text(draw, (20, 74), "本组暂无自选股，请在后台录入/识图", fill=theme.muted_rgb, font=fonts["cjk_sm"], is_pixel=is_pixel)
-                draw_text(draw, (20, 98), f"http://{telemetry.lan_ip}:{telemetry.web_port}", fill=theme.accent_rgb, font=fonts["num_sm"], is_pixel=is_pixel)
+                draw_text(
+                    draw,
+                    (20, 74),
+                    "本组暂无自选股，请在后台录入/识图",
+                    fill=theme.muted_rgb,
+                    font=fonts["cjk_sm"],
+                    is_pixel=is_pixel,
+                )
+                draw_text(
+                    draw,
+                    (20, 98),
+                    f"http://{telemetry.lan_ip}:{telemetry.web_port}",
+                    fill=theme.accent_rgb,
+                    font=fonts["num_sm"],
+                    is_pixel=is_pixel,
+                )
             else:
                 wl_rows = 5
                 row_h = 22
@@ -985,20 +1119,49 @@ def render_rgb_frame(
                     ry = start_y + row_idx * row_h
                     is_sel = idx == ui_state.watchlist_selected_index
                     if is_sel:
-                        draw_pill(draw, (3, ry, width - 5, ry + row_h - 2), fill=theme.sel_rgb, is_pixel=is_pixel, radius=3)
+                        draw_pill(
+                            draw,
+                            (3, ry, width - 5, ry + row_h - 2),
+                            fill=theme.sel_rgb,
+                            is_pixel=is_pixel,
+                            radius=3,
+                        )
 
                     chg_col = direction_rgb(item.change_percent, theme)
                     name_x = 7
                     if item.is_held:
                         draw.rectangle((6, ry + 7, 8, ry + 11), fill=theme.accent_rgb)  # type: ignore[attr-defined]
                         name_x = 11
-                    draw_text(draw, (name_x, ry + 3), truncate_display(item.name, 10), fill=theme.text_rgb, font=fonts["cjk_sm"], is_pixel=is_pixel)
+                    draw_text(
+                        draw,
+                        (name_x, ry + 3),
+                        truncate_display(item.name, 10),
+                        fill=theme.text_rgb,
+                        font=fonts["cjk_sm"],
+                        is_pixel=is_pixel,
+                    )
                     draw_sparkline(draw, (96, ry + 4, 156, ry + row_h - 6), spark_map.get(item.symbol), chg_col, theme)
                     price_str = _format_stock_price(item.last_price, item.security_type == SecurityType.ETF)
                     draw_right_aligned(draw, 240, ry + 4, price_str, theme.text_rgb, fonts["num_sm"], is_pixel=is_pixel)
-                    draw_change_chip(draw, (246, ry + 2, width - 7, ry + row_h - 4), item.change_percent, theme, fonts["num_tiny"], is_pixel=is_pixel)
+                    draw_change_chip(
+                        draw,
+                        (246, ry + 2, width - 7, ry + row_h - 4),
+                        item.change_percent,
+                        theme,
+                        fonts["num_tiny"],
+                        is_pixel=is_pixel,
+                    )
 
-                _draw_scrollbar(draw, width, start_y, start_y + wl_rows * row_h, len(active_group.items), wl_rows, start, theme)
+                _draw_scrollbar(
+                    draw,
+                    width,
+                    start_y,
+                    start_y + wl_rows * row_h,
+                    len(active_group.items),
+                    wl_rows,
+                    start,
+                    theme,
+                )
 
         _draw_footer(draw, width, height, "迷你分时缩略", "Ent走势  G切组  W/S选股", theme, fonts, is_pixel)
 
@@ -1013,26 +1176,78 @@ def render_rgb_frame(
             day_color = direction_rgb(pos.daily_pnl, theme)
             price_text = _format_stock_price(pos.last_price, is_etf)
 
-            draw_text(draw, (6, 25), truncate_display(pos.name, 10), fill=theme.text_rgb, font=fonts["cjk_md"], is_pixel=is_pixel)
+            short_name = truncate_display(pos.name, 10)
+            draw_text(draw, (6, 25), short_name, fill=theme.text_rgb, font=fonts["cjk_md"], is_pixel=is_pixel)
             page_tag = "账本 1/2" if ui_state.detail_page == 0 else "估值 2/2"
-            px = 6 + measure_width(draw, truncate_display(pos.name, 10), fonts["cjk_md"]) + 6
-            draw_text(draw, (px, 27), page_tag, fill=theme.accent_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
-            draw_right_aligned(draw, width - 6, 26, f"{price_text} {format_percent(pos.change_percent)}", day_color, fonts["num_sm"], is_pixel=is_pixel)
+            tag_x = 6 + measure_width(draw, short_name, fonts["cjk_md"]) + 6
+            draw_text(draw, (tag_x, 27), page_tag, fill=theme.accent_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
+            detail_price = f"{price_text} {format_percent(pos.change_percent)}"
+            draw_right_aligned(draw, width - 6, 26, detail_price, day_color, fonts["num_sm"], is_pixel=is_pixel)
 
             if ui_state.detail_page == 0:
+                qty_sub = f"{'****' if privacy else pos.quantity}股 · {format_percent(pos.weight_ratio, False)}"
                 cards_2x2 = (
-                    (6, 48, "持仓均价 / 摊薄保本", f"{pos.avg_cost_price:.3f}", f"保本 {pos.diluted_cost_price:.3f}", theme.text_rgb),
-                    (163, 48, "持仓浮盈", _format_card_money(pos.holding_pnl, True, privacy), format_percent(pos.holding_pnl_rate, True), pnl_color),
-                    (6, 102, "当日盈亏", _format_card_money(pos.daily_pnl, True, privacy), format_percent(pos.daily_pnl_rate, True), day_color),
-                    (163, 102, "已实现 / 仓位", _format_card_money(pos.realized_pnl_cum, True, privacy), f"{'****' if privacy else pos.quantity}股 · {format_percent(pos.weight_ratio, False)}", theme.accent_rgb),
+                    (
+                        6,
+                        48,
+                        "持仓均价 / 摊薄保本",
+                        f"{pos.avg_cost_price:.3f}",
+                        f"保本 {pos.diluted_cost_price:.3f}",
+                        theme.text_rgb,
+                    ),
+                    (
+                        163,
+                        48,
+                        "持仓浮盈",
+                        _format_card_money(pos.holding_pnl, True, privacy),
+                        format_percent(pos.holding_pnl_rate, True),
+                        pnl_color,
+                    ),
+                    (
+                        6,
+                        102,
+                        "当日盈亏",
+                        _format_card_money(pos.daily_pnl, True, privacy),
+                        format_percent(pos.daily_pnl_rate, True),
+                        day_color,
+                    ),
+                    (
+                        163,
+                        102,
+                        "已实现 / 仓位",
+                        _format_card_money(pos.realized_pnl_cum, True, privacy),
+                        qty_sub,
+                        theme.accent_rgb,
+                    ),
                 )
                 for left_x, top_y, label, main_val, sub_val, val_col in cards_2x2:
-                    draw_pill(draw, (left_x, top_y, left_x + 151, top_y + 49), fill=theme.card_rgb, outline=theme.border_rgb, is_pixel=is_pixel, radius=3)
-                    draw_text(draw, (left_x + 6, top_y + 3), label, fill=theme.muted_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
-                    v_font = select_font_for_text(main_val, fonts["num_md"], fonts["cjk_sm"])
-                    draw_text(draw, (left_x + 6, top_y + 17), main_val, fill=val_col, font=v_font, is_pixel=is_pixel)
-                    s_font = select_font_for_text(sub_val, fonts["num_tiny"], fonts["cjk_tiny"])
-                    draw_text(draw, (left_x + 6, top_y + 34), sub_val, fill=theme.muted_rgb, font=s_font, is_pixel=is_pixel)
+                    draw_pill(
+                        draw,
+                        (left_x, top_y, left_x + 151, top_y + 49),
+                        fill=theme.card_rgb,
+                        outline=theme.border_rgb,
+                        is_pixel=is_pixel,
+                        radius=3,
+                    )
+                    draw_text(
+                        draw,
+                        (left_x + 6, top_y + 3),
+                        label,
+                        fill=theme.muted_rgb,
+                        font=fonts["cjk_tiny"],
+                        is_pixel=is_pixel,
+                    )
+                    val_font = select_font_for_text(main_val, fonts["num_md"], fonts["cjk_sm"])
+                    draw_text(draw, (left_x + 6, top_y + 17), main_val, fill=val_col, font=val_font, is_pixel=is_pixel)
+                    sub_font = select_font_for_text(sub_val, fonts["num_tiny"], fonts["cjk_tiny"])
+                    draw_text(
+                        draw,
+                        (left_x + 6, top_y + 34),
+                        sub_val,
+                        fill=theme.muted_rgb,
+                        font=sub_font,
+                        is_pixel=is_pixel,
+                    )
             else:
                 _render_valuation_2x2_cards(draw, pos, is_etf, theme, fonts, is_pixel)
 
@@ -1046,8 +1261,16 @@ def render_rgb_frame(
                 item = active_group.items[min(ui_state.watchlist_selected_index, len(active_group.items) - 1)]
                 row_color = direction_rgb(item.change_percent, theme)
                 is_etf = item.security_type == SecurityType.ETF
-                draw_text(draw, (6, 25), truncate_display(item.name, 10), fill=theme.text_rgb, font=fonts["cjk_md"], is_pixel=is_pixel)
-                price_line = f"{_format_stock_price(item.last_price, is_etf)} {format_percent(item.change_percent, True)}"
+                draw_text(
+                    draw,
+                    (6, 25),
+                    truncate_display(item.name, 10),
+                    fill=theme.text_rgb,
+                    font=fonts["cjk_md"],
+                    is_pixel=is_pixel,
+                )
+                wl_price = _format_stock_price(item.last_price, is_etf)
+                price_line = f"{wl_price} {format_percent(item.change_percent, True)}"
                 draw_right_aligned(draw, width - 6, 26, price_line, row_color, fonts["num_sm"], is_pixel=is_pixel)
                 _render_valuation_2x2_cards(draw, item, is_etf, theme, fonts, is_pixel)
 
@@ -1060,10 +1283,25 @@ def render_rgb_frame(
         url_x = 6 + measure_width(draw, "后台", fonts["cjk_tiny"]) + 4
         draw_text(draw, (url_x, 25), url_line, fill=theme.accent_rgb, font=fonts["num_tiny"], is_pixel=is_pixel)
         style_short = "像素风" if is_pixel else "终端风"
-        draw_right_aligned(draw, width - 6, 24, f"{style_short} 亮{telemetry.backlight_percent}%", theme.muted_rgb, fonts["cjk_tiny"], is_pixel=is_pixel)
+        draw_right_aligned(
+            draw,
+            width - 6,
+            24,
+            f"{style_short} 亮{telemetry.backlight_percent}%",
+            theme.muted_rgb,
+            fonts["cjk_tiny"],
+            is_pixel=is_pixel,
+        )
 
         if snapshot.last_error:
-            draw_text(draw, (6, 38), f"告警:{truncate_display(snapshot.last_error, 34)}", fill=theme.warn_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
+            draw_text(
+                draw,
+                (6, 38),
+                f"告警:{truncate_display(snapshot.last_error, 34)}",
+                fill=theme.warn_rgb,
+                font=fonts["cjk_tiny"],
+                is_pixel=is_pixel,
+            )
         else:
             short_latency = "--" if metrics.last_quote_latency_ms is None else f"{metrics.last_quote_latency_ms:.0f}ms"
             stat_line = (
@@ -1081,8 +1319,8 @@ def render_rgb_frame(
             )
         else:
             cache_line = _format_status_hardware_line(telemetry) or f"RSS:{telemetry.memory_rss_mb:.0f}MB"
-        c_font = select_font_for_text(cache_line, fonts["num_tiny"], fonts["cjk_tiny"])
-        draw_text(draw, (6, 52), cache_line, fill=theme.muted_rgb, font=c_font, is_pixel=is_pixel)
+        cache_font = select_font_for_text(cache_line, fonts["num_tiny"], fonts["cjk_tiny"])
+        draw_text(draw, (6, 52), cache_line, fill=theme.muted_rgb, font=cache_font, is_pixel=is_pixel)
 
         total_help = len(STATUS_HELP_ITEMS)
         max_offset = max(0, total_help - STATUS_HELP_VISIBLE_ROWS)
@@ -1090,16 +1328,32 @@ def render_rgb_frame(
         end = min(total_help, start + STATUS_HELP_VISIBLE_ROWS)
 
         draw_text(draw, (6, 66), "快捷键教程", fill=theme.accent_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
-        draw_right_aligned(draw, width - 6, 66, f"W/S滚动 {start + 1}-{end}/{total_help}", theme.muted_rgb, fonts["cjk_tiny"], is_pixel=is_pixel)
+        draw_right_aligned(
+            draw,
+            width - 6,
+            66,
+            f"W/S滚动 {start + 1}-{end}/{total_help}",
+            theme.muted_rgb,
+            fonts["cjk_tiny"],
+            is_pixel=is_pixel,
+        )
 
-        draw_pill(draw, (5, 80, width - 9, height - 16), fill=theme.card_rgb, outline=theme.border_rgb, is_pixel=is_pixel, radius=3)
+        draw_pill(
+            draw,
+            (5, 80, width - 9, height - 16),
+            fill=theme.card_rgb,
+            outline=theme.border_rgb,
+            is_pixel=is_pixel,
+            radius=3,
+        )
         for row_idx, (key_label, desc_text) in enumerate(STATUS_HELP_ITEMS[start:end]):
             row_y = 84 + row_idx * 17
             draw_text(draw, (9, row_y), key_label, fill=theme.accent_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
             draw_text(draw, (76, row_y), desc_text, fill=theme.text_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
 
         _draw_scrollbar(draw, width, 82, height - 18, total_help, STATUS_HELP_VISIBLE_ROWS, start, theme)
-        _draw_footer(draw, width, height, _format_status_hardware_line(telemetry)[:28], "T切风格  B背光", theme, fonts, is_pixel)
+        hw_footer = _format_status_hardware_line(telemetry)[:28]
+        _draw_footer(draw, width, height, hw_footer, "T切风格  B背光", theme, fonts, is_pixel)
 
     if esc_hold_progress is not None:
         draw_esc_hold_bar(draw, width, height, esc_hold_progress, fonts["cjk_xs"], theme, is_pixel=is_pixel)

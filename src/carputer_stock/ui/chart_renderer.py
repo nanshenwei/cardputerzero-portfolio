@@ -434,7 +434,14 @@ def _draw_intraday_plot(
     if cost_price is not None and lo_val <= cost_price <= hi_val:
         cy = _to_y(cost_price)
         draw_dotted_hline(draw, x0, x1, cy, theme.cost_line_rgb, step=5)
-        draw_text(draw, (x0 + 2, max(y0, cy - 10)), "本", fill=theme.cost_line_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
+        draw_text(
+            draw,
+            (x0 + 2, max(y0, cy - 10)),
+            "本",
+            fill=theme.cost_line_rgb,
+            font=fonts["cjk_tiny"],
+            is_pixel=is_pixel,
+        )
 
     # 分时均价黄线（先画）与现价折线（后画置顶）
     avg_coords: list[tuple[int, int]] = []
@@ -538,7 +545,14 @@ def _draw_kline_plot(
     if cost_price is not None and lo_val <= cost_price <= hi_val:
         cy = _to_y(cost_price)
         draw_dotted_hline(draw, x0, x1, cy, theme.cost_line_rgb, step=5)
-        draw_text(draw, (x0 + 2, max(y0, cy - 10)), "本", fill=theme.cost_line_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
+        draw_text(
+            draw,
+            (x0 + 2, max(y0, cy - 10)),
+            "本",
+            fill=theme.cost_line_rgb,
+            font=fonts["cjk_tiny"],
+            is_pixel=is_pixel,
+        )
 
     # 蜡烛与量柱（右对齐排布，最新一根紧靠右轴）
     max_vol = max((float(bar.volume) for bar in visible), default=0.0)
@@ -551,7 +565,8 @@ def _draw_kline_plot(
         is_up = bar.close_price >= bar.open_price
         col = theme.up_rgb if is_up else theme.down_rgb
 
-        draw.line((cx, _to_y(bar.high_price), cx, _to_y(bar.low_price)), fill=col, width=1)  # type: ignore[attr-defined]
+        wick_seg = (cx, _to_y(bar.high_price), cx, _to_y(bar.low_price))
+        draw.line(wick_seg, fill=col, width=1)  # type: ignore[attr-defined]
         body_top = _to_y(max(bar.open_price, bar.close_price))
         body_bot = _to_y(min(bar.open_price, bar.close_price))
         draw.rectangle((cx - 1, body_top, cx + 1, max(body_top, body_bot)), fill=col)  # type: ignore[attr-defined]

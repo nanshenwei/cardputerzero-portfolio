@@ -300,7 +300,12 @@ def _build_render_signature(
         metric_snapshot.last_quote_latency_ms,
         metric_snapshot.avg_quote_latency_ms,
     )
-    spark_sig = tuple(sorted((sym, len(sp.points), sp.points[-1][1] if sp.points else None) for sym, sp in sparklines.items()))
+    spark_sig = tuple(
+        sorted(
+            (sym, len(sp.points), sp.points[-1][1] if sp.points else None)
+            for sym, sp in sparklines.items()
+        )
+    )
     esc_sig = None if esc_hold_progress is None else int(round(esc_hold_progress * 20))
     return (snapshot, ui_sig, telemetry, metrics_sig, runtime_settings, chart_snapshot, spark_sig, cache_stats, esc_sig)
 
