@@ -12,6 +12,7 @@ from enum import Enum
 import time
 from typing import Callable
 
+from carputer_stock.domain.indicators import A_SHARE_INTRADAY_MAX_SLOT
 from carputer_stock.domain.market_hours import CHINA_TZ, MarketSessionState, now_china
 from carputer_stock.domain.models import (
     CHART_PERIOD_ORDER,
@@ -78,8 +79,8 @@ STATUS_HELP_ITEMS: tuple[tuple[str, str], ...] = (
     ("W·S / Ent", "选股 · 回车直达走势图(再按切详情)"),
     ("图 A·D/W·S", "切周期(分时/日周月K/分钟K) · 切股"),
     ("M / V / T", "M切换均线 · V分时列表 · T像素风"),
-    ("K线缩放/平移", "Q/E 缩放 · Shift+A/D 平移"),
-    ("K线 0 键", "一键复位默认K线根数并回最新"),
+    ("图表缩放/平移", "Q/E 缩放 · Shift+A/D 平移"),
+    ("图表 0 键", "分时回全天 · K线回默认窗口"),
     ("O / W到顶", "持仓页进出表头排序选择框"),
     ("表头 A·D", "切列(市值/今日/持仓) Ent排序"),
     ("I 键", "一键反转当前持仓排序 正序/倒序"),
@@ -127,6 +128,51 @@ _SORT_KEY_EXTRACTORS: dict[SortMode, Callable[[PositionSnapshot], Decimal]] = {
 }
 
 
+_INTRADAY_WINDOW_MINUTES = (A_SHARE_INTRADAY_MAX_SLOT, 120, 60, 30, 15)
+_INTRADAY_REFRESH_SECONDS = 15
+
+
+@dataclass(frozen=True)
+class IntradayViewport:
+    """以交易分钟为单位；未固定右端时跟随最新行情，回看历史时固定结束槽位。"""
+
+    level: int = 0
+    historical_end: int | None = None
+
+    @property
+    def minutes(self) -> int:
+        return _INTRADAY_WINDOW_MINUTES[self.level]
+
+    def bounds(self, latest_slot: int) -> tuple[int, int]:
+        end = latest_slot if self.historical_end is None else min(latest_slot, self.historical_end)
+        start = max(0, end - self.minutes)
+        return start, start + self.minutes
+
+    def after_key(self, action: KeyAction, latest_slot: int | None) -> "IntradayViewport":
+        """单档缩放或移动四分之一窗口；回到最右端即恢复跟随。"""
+        if action == KeyAction.CHART_VIEW_RESET:
+            return IntradayViewport()
+
+        level = self.level
+        if action == KeyAction.CHART_ZOOM_IN:
+            level = min(level + 1, len(_INTRADAY_WINDOW_MINUTES) - 1)
+        elif action == KeyAction.CHART_ZOOM_OUT:
+            level = max(level - 1, 0)
+        if level == 0:
+            return IntradayViewport()
+        if latest_slot is None:
+            return IntradayViewport(level)
+
+        window = _INTRADAY_WINDOW_MINUTES[level]
+        end = self.historical_end if self.historical_end is not None else latest_slot
+        if action == KeyAction.CHART_PAN_LEFT:
+            end -= max(1, window // 4)
+        elif action == KeyAction.CHART_PAN_RIGHT:
+            end += max(1, window // 4)
+        end = max(window, end)
+        return IntradayViewport(level, end if end < latest_slot else None)
+
+
 @dataclass
 class UiState:
     """当前 UI 交互状态。"""
@@ -148,6 +194,7 @@ class UiState:
     chart_show_cost_line: bool = True
     chart_kline_zoom_level: int = KLINE_DEFAULT_ZOOM_LEVEL
     chart_kline_pan_offset: int = 0
+    intraday_viewport: IntradayViewport = IntradayViewport()
     detail_page: int = 0
     positions_sparkline_mode: bool = False
     ui_style_override: str | None = None
@@ -278,6 +325,7 @@ class UiController:
         self._sparkline_visible_rows = max(1, sparkline_visible_rows)
         self._state = UiState()
         self._settings_synced = False
+        self._next_intraday_refresh = 0.0
         self._last_interaction_monotonic: float = (
             initial_monotonic if initial_monotonic is not None else time.monotonic()
         )
@@ -289,6 +337,13 @@ class UiController:
     def state(self) -> UiState:
         """返回当前 UI 状态对象。"""
         return self._state
+
+    def intraday_refresh_due(self, now: float, session: MarketSessionState) -> bool:
+        """屏幕停在盘中分时页时定期获取新快照，平移和缩放本身只操作已有数据。"""
+        if session != MarketSessionState.TRADING or now < self._next_intraday_refresh:
+            return False
+        self._next_intraday_refresh = now + _INTRADAY_REFRESH_SECONDS
+        return True
 
     @property
     def visible_rows(self) -> int:
@@ -443,6 +498,7 @@ class UiController:
         now_monotonic: float | None = None,
         settings: RuntimeSettings | None = None,
         chart_bar_count: int | None = None,
+        latest_intraday_slot: int | None = None,
     ) -> UiActionEffect:
         """根据按键动作更新 UI 状态，并返回需由外层触发的副作用指令。"""
         self._clamp_all(snapshot)
@@ -507,7 +563,12 @@ class UiController:
             KeyAction.CHART_PAN_RIGHT,
             KeyAction.CHART_VIEW_RESET,
         ):
-            if self._state.active_view == UiView.CHART and self._state.chart_period != ChartPeriod.INTRADAY:
+            if self._state.active_view != UiView.CHART:
+                return UiActionEffect()
+            if self._state.chart_period == ChartPeriod.INTRADAY:
+                viewport = self._state.intraday_viewport
+                self._state.intraday_viewport = viewport.after_key(action, latest_intraday_slot)
+            else:
                 self._handle_kline_viewport_action(action, chart_bar_count=chart_bar_count)
             return UiActionEffect()
 
@@ -616,6 +677,7 @@ class UiController:
                 next_period = CHART_PERIOD_ORDER[(cur_idx + step) % len(CHART_PERIOD_ORDER)]
                 self._state.chart_period = next_period
                 self._state.chart_kline_pan_offset = 0
+                self._state.intraday_viewport = IntradayViewport(self._state.intraday_viewport.level)
                 sym = self.active_chart_symbol(snapshot) or ""
                 return UiActionEffect(
                     request_chart_symbol=sym,
@@ -650,6 +712,7 @@ class UiController:
                     self._state.selected_index = (self._state.selected_index + delta) % len(snapshot.positions)
                     self._clamp_all(snapshot)
                 self._state.chart_kline_pan_offset = 0
+                self._state.intraday_viewport = IntradayViewport(self._state.intraday_viewport.level)
                 sym = self.active_chart_symbol(snapshot) or ""
                 return UiActionEffect(
                     request_chart_symbol=sym,
@@ -706,6 +769,7 @@ class UiController:
                 self._state.chart_source_view = UiView.POSITIONS
                 self._state.active_view = UiView.CHART
                 self._state.chart_kline_pan_offset = 0
+                self._state.intraday_viewport = IntradayViewport(self._state.intraday_viewport.level)
                 sym = self.active_chart_symbol(snapshot) or ""
                 return UiActionEffect(
                     request_chart_symbol=sym,
@@ -717,6 +781,7 @@ class UiController:
                     self._state.chart_source_view = UiView.WATCHLIST
                     self._state.active_view = UiView.CHART
                     self._state.chart_kline_pan_offset = 0
+                    self._state.intraday_viewport = IntradayViewport(self._state.intraday_viewport.level)
                     sym = self.active_chart_symbol(snapshot) or ""
                     return UiActionEffect(
                         request_chart_symbol=sym,

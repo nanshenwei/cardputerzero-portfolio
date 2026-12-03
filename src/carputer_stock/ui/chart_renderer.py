@@ -8,6 +8,7 @@
 边界：纯展示绘制模块，只消费只读快照对象，绝不发起网络或磁盘读写（遵循附录 B.2）。
 """
 
+from bisect import bisect_left, bisect_right
 from decimal import Decimal
 
 from carputer_stock.domain.indicators import (
@@ -29,6 +30,7 @@ from carputer_stock.domain.models import (
 )
 from carputer_stock.domain.symbol import SecurityType
 from carputer_stock.ui.controller import (
+    IntradayViewport,
     KLINE_DEFAULT_ZOOM_LEVEL,
     KLINE_ZOOM_SLOT_WIDTHS,
     UiState,
@@ -353,18 +355,18 @@ def render_chart_view(
         )
     elif ui_state.chart_period == ChartPeriod.INTRADAY:
         if chart_snapshot.intraday_points:
-            _draw_intraday_plot(
+            span_text = _draw_intraday_plot(
                 draw=draw,
                 width=width,
                 chart=chart_snapshot,
                 is_etf=is_etf,
+                viewport=ui_state.intraday_viewport,
                 show_ma=ui_state.chart_show_ma,
                 cost_price=cost_price,
                 theme=theme,
                 fonts=fonts,
                 is_pixel=is_pixel,
             )
-            span_text = _format_kline_span(chart_snapshot, visible_candles)
         else:
             msg = chart_snapshot.error_message[:22] if chart_snapshot.error_message else "暂无分时走势数据"
             draw_centered_text(draw, _CHART_BOX, msg, fill=theme.faint_rgb, font=fonts["cjk_xs"], is_pixel=is_pixel)
@@ -445,7 +447,12 @@ def render_chart_view(
     elif is_kline_mode:
         hint_text = "A/D切周期 Q/E缩放 Shift+A/D平移"
     else:
-        hint_text = "A/D切周期 W/S切股 Enter详情"
+        if ui_state.intraday_viewport.level:
+            mode = "历史" if ui_state.intraday_viewport.historical_end is not None else "跟随"
+            footer_status = f"{mode}{ui_state.intraday_viewport.minutes}分 {ma_hint}"
+            hint_text = "Q/E缩放 Shift+A/D平移 0全天"
+        else:
+            hint_text = "A/D切周期 W/S切股 Q/E缩放"
 
     st_font = select_font_for_text(footer_status, fonts["num_tiny"], fonts["cjk_tiny"])
     draw_text(draw, (6, height - 13), footer_status, fill=status_col, font=st_font, is_pixel=is_pixel)
@@ -459,6 +466,15 @@ def render_chart_view(
     draw_right_aligned(draw, width - 6, height - 13, hint_text, theme.faint_rgb, hint_font, is_pixel=is_pixel)
 
 
+def _intraday_time_label(slot: int, start_edge: bool) -> str:
+    """午间两端共用一个交易槽：左边界显示下午开盘，右边界显示上午收盘。"""
+    midday = A_SHARE_INTRADAY_MAX_SLOT // 2
+    minutes = 9 * 60 + 30 + slot
+    if slot > midday or (slot == midday and start_edge):
+        minutes += 90
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
 def _draw_intraday_plot(
     draw: object,
     width: int,
@@ -469,17 +485,49 @@ def _draw_intraday_plot(
     theme: ThemePalette,
     fonts: dict[str, object],
     is_pixel: bool,
-) -> None:
-    """绘制 A 股分时走势（240 槽全时段展开 + 昨收对称虚线 + 黄色均价线 + 量柱 + 成本线）。"""
+    viewport: IntradayViewport = IntradayViewport(),
+) -> str:
+    """按可见交易时段绘制价格、均价、完整历史算出的 MA 与量柱，返回窗口时间标签。"""
     x0, y0, x1, y1 = _CHART_BOX
     vx0, vy0, _, vy1 = _VOL_BOX
-    points = chart.intraday_points
-    prev_close = chart.prev_close if chart.prev_close > ZERO else points[0].price
+    all_points = chart.intraday_points
+    slots = []
+    for index, point in enumerate(all_points):
+        slot = minute_hhmm_to_slot(point.minute_hhmm)
+        slots.append(slot if slot is not None else min(index, A_SHARE_INTRADAY_MAX_SLOT))
+    window_start, window_end = viewport.bounds(slots[-1])
+    first = bisect_left(slots, window_start)
+    stop = bisect_right(slots, window_end)
+    points = all_points[first:stop]
+    if viewport.level:
+        span_text = f"{_intraday_time_label(window_start, True)}-{_intraday_time_label(window_end, False)}"
+    else:
+        span_text = _format_kline_span(chart, len(points))
+    if not points:
+        draw_centered_text(draw, _CHART_BOX, "此时段无分时数据", theme.muted_rgb, fonts["cjk_xs"], is_pixel=is_pixel)
+        return span_text
+
+    prev_close = chart.prev_close if chart.prev_close > ZERO else all_points[0].price
     last_price = points[-1].price
-    price_color = direction_rgb(last_price - prev_close, theme)
+    price_color = direction_rgb(all_points[-1].price - prev_close, theme)
+    ma_lines = ()
+    if show_ma:
+        ma_lines = (
+            (chart.ma5[first:stop], theme.text_rgb),
+            (chart.ma10[first:stop], theme.ma10_rgb),
+            (chart.ma20[first:stop], theme.ma20_rgb),
+        )
 
     price_vals = [pt.price for pt in points] + [pt.avg_price for pt in points if pt.avg_price > ZERO]
-    lo_val, hi_val = compute_symmetric_price_bounds(price_vals, prev_close)
+    if viewport.level:
+        for series, _ in ma_lines:
+            price_vals.extend(value for value in series if value is not None)
+        low, high = min(price_vals), max(price_vals)
+        tick = Decimal("0.001") if is_etf else Decimal("0.01")
+        padding = max((high - low) / 20, tick)
+        lo_val, hi_val = max(ZERO, low - padding), high + padding
+    else:
+        lo_val, hi_val = compute_symmetric_price_bounds(price_vals, prev_close)
     span = float(hi_val - lo_val) or 1.0
     chart_w = max(1, x1 - x0)
     chart_h = max(1, y1 - y0)
@@ -489,17 +537,16 @@ def _draw_intraday_plot(
         clamped = max(0.0, min(1.0, ratio))
         return int(round(y1 - clamped * chart_h))
 
-    def _to_x(hhmm: str, fallback_idx: int) -> int:
-        slot = minute_hhmm_to_slot(hhmm)
-        if slot is not None:
-            return x0 + int(round(slot * chart_w / float(A_SHARE_INTRADAY_MAX_SLOT)))
-        return x0 + int(round(fallback_idx * chart_w / float(max(1, len(points) - 1))))
+    def _to_x(slot: int) -> int:
+        return x0 + round((slot - window_start) * chart_w / viewport.minutes)
 
-    # 网格：上下边界 + 昨收中线 + 午休 50% 竖虚线
     draw_dotted_hline(draw, x0, x1, y0, theme.border_rgb, step=3)
-    draw_dotted_hline(draw, x0, x1, _to_y(prev_close), theme.faint_rgb, step=3)
+    if lo_val <= prev_close <= hi_val:
+        draw_dotted_hline(draw, x0, x1, _to_y(prev_close), theme.faint_rgb, step=3)
     draw_dotted_hline(draw, x0, x1, y1, theme.border_rgb, step=3)
-    draw_dotted_vline(draw, (x0 + x1) // 2, y0, y1, theme.border_rgb, step=4)
+    lunch_slot = A_SHARE_INTRADAY_MAX_SLOT // 2
+    if window_start < lunch_slot < window_end:
+        draw_dotted_vline(draw, _to_x(lunch_slot), y0, y1, theme.border_rgb, step=4)
 
     # 可选持仓成本参考虚线（仅当成本落在当前视口范围内）
     if cost_price is not None and lo_val <= cost_price <= hi_val:
@@ -518,7 +565,7 @@ def _draw_intraday_plot(
     avg_coords: list[tuple[int, int]] = []
     price_coords: list[tuple[int, int]] = []
     for idx, pt in enumerate(points):
-        px = _to_x(pt.minute_hhmm, idx)
+        px = _to_x(slots[first + idx])
         price_coords.append((px, _to_y(pt.price)))
         if pt.avg_price > ZERO:
             avg_coords.append((px, _to_y(pt.avg_price)))
@@ -527,11 +574,10 @@ def _draw_intraday_plot(
         draw.line(avg_coords, fill=theme.vwap_rgb, width=1)  # type: ignore[attr-defined]
 
     # 分时 MA5 用浅白色，与每日成交均价的黄线区分。现价线最后绘制。
-    if show_ma:
-        for series, color in ((chart.ma5, theme.text_rgb), (chart.ma10, theme.ma10_rgb), (chart.ma20, theme.ma20_rgb)):
-            coords = [(point_x, _to_y(avg)) for (point_x, _), avg in zip(price_coords, series) if avg is not None]
-            if len(coords) >= 2:
-                draw.line(coords, fill=color, width=1)  # type: ignore[attr-defined]
+    for series, color in ma_lines:
+        coords = [(point_x, _to_y(avg)) for (point_x, _), avg in zip(price_coords, series) if avg is not None]
+        if len(coords) >= 2:
+            draw.line(coords, fill=color, width=1)  # type: ignore[attr-defined]
 
     if len(price_coords) >= 2:
         draw.line(price_coords, fill=price_color, width=1)  # type: ignore[attr-defined]
@@ -540,9 +586,9 @@ def _draw_intraday_plot(
     max_vol = max((float(pt.volume) for pt in points), default=0.0)
     if max_vol > 0.0:
         vol_h = max(1, vy1 - vy0)
-        prev_pt_price = prev_close
+        prev_pt_price = all_points[first - 1].price if first else prev_close
         for idx, pt in enumerate(points):
-            bar_x = _to_x(pt.minute_hhmm, idx)
+            bar_x = _to_x(slots[first + idx])
             bar_h = max(1, int(round(vol_h * float(pt.volume) / max_vol)))
             v_col = theme.up_rgb if pt.price >= prev_pt_price else theme.down_rgb
             draw.line((bar_x, vy1 - bar_h, bar_x, vy1), fill=_half_rgb(v_col), width=1)  # type: ignore[attr-defined]
@@ -561,12 +607,14 @@ def _draw_intraday_plot(
         lo_val=lo_val,
         last_val=last_price,
         last_y=last_y,
-        last_col=price_color,
+        last_col=direction_rgb(last_price - prev_close, theme),
+        precise_prices=bool(viewport.level),
         is_etf=is_etf,
         theme=theme,
         fonts=fonts,
         is_pixel=is_pixel,
     )
+    return span_text
 
 
 def _draw_kline_plot(
@@ -728,15 +776,17 @@ def _draw_right_price_axis(
     theme: ThemePalette,
     fonts: dict[str, object],
     is_pixel: bool,
+    precise_prices: bool = False,
 ) -> None:
     """绘制右侧 50px 价格轴（高/低避让标 + 横穿虚线 + 实心现价块）。"""
+    format_price = _format_price if precise_prices else _format_axis_price
     axis_x = x1 + 4
     for val, vy in ((hi_val, y0), (lo_val, y1)):
         if abs(vy - last_y) > 12:
             draw_text(
                 draw,
                 (axis_x, max(y0 - 4, vy - 5)),
-                _format_axis_price(val, is_etf),
+                format_price(val, is_etf),
                 fill=theme.muted_rgb,
                 font=fonts["num_tiny"],
                 is_pixel=is_pixel,
@@ -749,7 +799,7 @@ def _draw_right_price_axis(
     draw_centered_text(
         draw,
         tag_box,
-        _format_axis_price(last_val, is_etf),
+        format_price(last_val, is_etf),
         fill=theme.bg_rgb,
         font=fonts["num_tiny"],
         is_pixel=is_pixel,

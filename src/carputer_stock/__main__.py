@@ -13,6 +13,7 @@ import time
 from typing import Callable
 
 from carputer_stock.config import AppConfig, load_app_config
+from carputer_stock.domain.indicators import minute_hhmm_to_slot
 from carputer_stock.domain.models import (
     ChartPeriod,
     ChartSnapshot,
@@ -287,6 +288,7 @@ def _build_render_signature(
         state.chart_period,
         state.chart_show_ma,
         state.chart_show_cost_line,
+        state.intraday_viewport,
         state.chart_kline_zoom_level,
         state.chart_kline_pan_offset,
         state.detail_page,
@@ -339,12 +341,15 @@ def _step_ui_loop(
         processed = 0
         while key_action is not None and processed < _MAX_COALESCED_KEYS_PER_FRAME:
             bar_count: int | None = None
+            latest_slot = None
             if controller.state.active_view.value == "CHART" and chart_reader is not None:
                 cur_sym = controller.active_chart_symbol(snapshot)
                 if cur_sym:
                     cur_chart = chart_reader(cur_sym, controller.state.chart_period)
                     if cur_chart is not None:
                         bar_count = len(cur_chart.bars)
+                        if cur_chart.intraday_points:
+                            latest_slot = minute_hhmm_to_slot(cur_chart.intraday_points[-1].minute_hhmm)
 
             effect = controller.handle_key(
                 key_action,
@@ -352,6 +357,7 @@ def _step_ui_loop(
                 now_monotonic=now_mono,
                 settings=runtime_settings,
                 chart_bar_count=bar_count,
+                latest_intraday_slot=latest_slot,
             )
             if effect.request_refresh:
                 refresh_callback()
@@ -384,7 +390,11 @@ def _step_ui_loop(
         active_sym = controller.active_chart_symbol(snapshot)
         if active_sym and chart_reader is not None:
             active_chart_snapshot = chart_reader(active_sym, controller.state.chart_period)
-            if active_chart_snapshot is None and chart_requester is not None:
+            refresh_intraday = (
+                controller.state.chart_period == ChartPeriod.INTRADAY
+                and controller.intraday_refresh_due(now_mono, snapshot.session_state)
+            )
+            if chart_requester is not None and (active_chart_snapshot is None or refresh_intraday):
                 chart_requester(active_sym, controller.state.chart_period, False)
 
     sparklines = sparklines_reader() if sparklines_reader is not None else {}

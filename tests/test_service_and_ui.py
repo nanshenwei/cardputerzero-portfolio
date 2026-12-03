@@ -869,6 +869,47 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
             if len(frames_by_style) == 2:
                 self.assertNotEqual(frames_by_style["terminal"], frames_by_style["pixel"])
 
+    def test_intraday_zoom_tracks_live_and_pins_history(self) -> None:
+        """午休不占横轴；新分钟跟随到右端，历史窗口固定，开盘及全天边界可复位。"""
+        from carputer_stock.ui.controller import IntradayViewport
+
+        viewport = IntradayViewport()
+        for _ in range(3):
+            viewport = viewport.after_key(KeyAction.CHART_ZOOM_IN, 139)
+        self.assertEqual(viewport.bounds(139), (109, 139))
+        self.assertEqual(viewport.bounds(140), (110, 140))
+        historical = viewport.after_key(KeyAction.CHART_PAN_LEFT, 140)
+        self.assertEqual(historical.bounds(145), (103, 133))
+        live = historical.after_key(KeyAction.CHART_PAN_RIGHT, 140)
+        self.assertEqual(live.bounds(145), (115, 145))
+        self.assertEqual(live.bounds(2), (0, 30))
+        self.assertEqual(live.after_key(KeyAction.CHART_VIEW_RESET, 145).bounds(145), (0, 240))
+
+    def test_intraday_zoom_axis_uses_only_visible_lines(self) -> None:
+        """旧高价与昨日收盘均在窗外；M 切换后只有可见均线能扩展纵轴。"""
+        from unittest.mock import Mock, patch
+
+        from carputer_stock.domain.models import ChartPeriod, ChartSnapshot, IntradayPoint
+        from carputer_stock.ui.chart_renderer import _draw_intraday_plot
+        from carputer_stock.ui.controller import IntradayViewport
+        from carputer_stock.ui.theme import CN_THEME
+
+        points = tuple(
+            IntradayPoint(minute, Decimal(price), Decimal(price), Decimal(10))
+            for minute, price in (("09:30", "30"), ("13:00", "10"), ("13:15", "11"))
+        )
+        chart = ChartSnapshot(
+            "sh600000", "示例", ChartPeriod.INTRADAY, "2026-12-03", Decimal(20),
+            intraday_points=points, ma20=(None, Decimal(14), Decimal(13)),
+        )
+        with patch("carputer_stock.ui.chart_renderer._draw_right_price_axis") as axis:
+            for show_ma, expected_high in ((True, Decimal("14.2")), (False, Decimal("11.05"))):
+                label = _draw_intraday_plot(
+                    Mock(), 320, chart, False, show_ma, None, CN_THEME, {}, True, IntradayViewport(4),
+                )
+                self.assertEqual(label, "13:00-13:15")
+                self.assertEqual(axis.call_args.kwargs["hi_val"], expected_high)
+
     def test_kline_period_priority_and_zero_zoom_pan_rendering(self) -> None:
         """验证周期优先级顺序、Zero 组合键/单键映射、K 线缩放平移边界及双风格渲染。"""
         from carputer_stock.domain.models import CHART_PERIOD_ORDER, ChartPeriod, ChartSnapshot, KlineBar, UiStyle
