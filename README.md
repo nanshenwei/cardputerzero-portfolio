@@ -4,6 +4,29 @@
 
 这是一个可自托管的 A 股持仓与行情看板。用 Windows 或 Mac 电脑部署，在本机浏览器中看行情、记成交；也可以把后台放在普通 Linux 服务器上，让电脑和手机访问同一本 SQLite 账本。CardputerZero 是可选的桌面小屏，独立网页版包含完整的持仓、图表、监控墙和导入功能。
 
+## 界面预览
+
+以下均为像素主题。持仓、资金、成交和行情全部为演示数据，已关闭脱敏。点击截图可打开原图，查看小字和图表细节。
+
+**Web 总览** · 在持仓列表中选中一只股票，右侧即可查看它的分时走势。
+
+[![像素风 Web 总览，左侧为持仓和迷你分时图，右侧为所选证券的分时与成交量](docs/screenshots/web-overview.png)](docs/screenshots/web-overview.png)
+
+**K 线监控墙** · 开启全屏盯盘后，4 列 × 3 行同时显示 12 只证券的日 K、均线、成交量和买卖点。
+
+[![像素风 Web 监控墙，全屏 4 列 × 3 行展示十二只证券的日 K、均线和成交量](docs/screenshots/web-kline-wall.png)](docs/screenshots/web-kline-wall.png)
+
+| Zero 首页 | Zero 日 K |
+| --- | --- |
+| [![Zero 像素首页，显示虚构账户的总资产、当日盈亏和仓位](docs/screenshots/zero-home.png)](docs/screenshots/zero-home.png) | [![Zero 像素日 K 线，显示蜡烛、三条均线、成交量与周期切换栏](docs/screenshots/zero-daily.png)](docs/screenshots/zero-daily.png) |
+
+<details>
+<summary>查看 Web 交易流水截图</summary>
+
+[![完整交易页面，展示模拟买卖与银证转账的股数、成交价、金额和费用](docs/screenshots/web-activity.png)](docs/screenshots/web-activity.png)
+
+</details>
+
 ## 能看什么
 
 | 功能 | 独立网页版 | 可选 Zero 屏幕 |

@@ -4,6 +4,29 @@
 
 A self-hosted dashboard for mainland China A-share portfolios. Run it on a Windows PC or Mac to track quotes and record trades in your browser, or host it on a Linux server so your computer and phone share one SQLite ledger. CardputerZero is an optional desk display. The standalone web app includes holdings, charts, the monitor wall, and imports.
 
+## Screenshots
+
+All five views use the pixel theme. Prices, holdings, balances, and trades are synthetic, with privacy mode off so the figures are visible. Click any screenshot to open the full-resolution image.
+
+**Web dashboard** · Select a stock in the holdings table to see its intraday price and volume on the right.
+
+[![Pixel dashboard with holdings and sparklines on the left and the selected stock’s intraday chart on the right](docs/screenshots/web-overview.png)](docs/screenshots/web-overview.png)
+
+**Candlestick monitor wall** · Fullscreen mode shows twelve daily charts in four columns and three rows, with moving averages, trading volume, and trade markers.
+
+[![Fullscreen four-by-three monitor wall with twelve daily candlestick charts, moving averages, and volume](docs/screenshots/web-kline-wall.png)](docs/screenshots/web-kline-wall.png)
+
+| Zero home screen | Zero daily candlesticks |
+| --- | --- |
+| [![Zero home screen with demo account balances, daily profit and loss, and allocation](docs/screenshots/zero-home.png)](docs/screenshots/zero-home.png) | [![Daily candlesticks on the Zero with three moving averages, volume, and the period selector](docs/screenshots/zero-daily.png)](docs/screenshots/zero-daily.png) |
+
+<details>
+<summary>View the web transaction history</summary>
+
+[![Full transaction workspace showing synthetic buys, sells, and cash transfers, including quantities, prices, amounts, and fees](docs/screenshots/web-activity.png)](docs/screenshots/web-activity.png)
+
+</details>
+
 ## What you can do
 
 | Feature | Standalone web dashboard | Optional Zero display |
