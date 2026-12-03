@@ -891,7 +891,7 @@ function drawSparklineCanvas(canvas, sparkData, changePercent, isPixelTheme, pri
   }
   ctx.clearRect(0, 0, cssW, cssH);
 
-    const groups = privacy ? [] : (sparkData?.trade_markers || []);
+    const groups = privacy ? [] : (sparkData?.trade_markers || []).filter(group => group.anchor);
     canvas.tradeHits = [];
     canvas.title = "点击放大查看分时走势";
     canvas.onmousemove = event => {
@@ -933,16 +933,9 @@ function drawSparklineCanvas(canvas, sparkData, changePercent, isPixelTheme, pri
             return;
         }
         const palette = tradePalette();
-        const summaries = new Set();
         ctx.save();
-        ctx.font = "bold 10px " + palette["font-mono"];
-        ctx.textBaseline = "top";
         for (const group of groups) {
             const buy = group.side === "BUY";
-            if (!group.anchor) {
-                summaries.add(buy ? "B" : "S");
-                continue;
-            }
             const x = toX(minuteToSlot(group.anchor));
             const y = Math.max(3, Math.min(cssH - 3, toY(Number(group.average_price))));
             const base = buy ? y + 3 : y - 3;
@@ -954,15 +947,6 @@ function drawSparklineCanvas(canvas, sparkData, changePercent, isPixelTheme, pri
             ctx.lineTo(x + 3, base);
             ctx.closePath();
             ctx.fill();
-        }
-        if (summaries.size) {
-            const label = "日" + [...summaries].join("/");
-            ctx.fillStyle = palette.card;
-            const width = ctx.measureText(label).width + 2;
-            canvas.tradeHits.push({ x: width / 2, y: 5, width, height: 11, groups: groups.filter(g => !g.anchor) });
-            ctx.fillRect(0, 0, width, 11);
-            ctx.fillStyle = palette.text;
-            ctx.fillText(label, 1, 0);
         }
         ctx.restore();
     }

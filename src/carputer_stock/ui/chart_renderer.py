@@ -164,7 +164,7 @@ def draw_sparkline(
     sparkline: SparklineSnapshot | None,
     line_color: tuple[int, int, int],
     theme: ThemePalette,
-    trade_font: object | None = None,
+    show_trades: bool = False,
 ) -> None:
     """绘制列表行 54×14px 迷你分时折线（含 1px 昨收点阵基准线，盘中按 240 槽留白）。"""
     x0, y0, x1, y1 = box
@@ -201,12 +201,10 @@ def draw_sparkline(
     if len(coords) >= 2:
         draw.line(coords, fill=line_color, width=1)  # type: ignore[attr-defined]
 
-    if trade_font is None:
+    if not show_trades:
         return
-    summary_sides = set()
     for group in sparkline.trade_markers:
         if not group.anchor:
-            summary_sides.add(group.side)
             continue
         slot = minute_hhmm_to_slot(group.anchor)
         if slot is None:
@@ -216,10 +214,6 @@ def draw_sparkline(
         buy = group.side == TradeSide.BUY
         base = py + 2 if buy else py - 2
         draw.polygon([(px, py), (px - 2, base), (px + 2, base)], fill=theme.up_rgb if buy else theme.down_rgb)
-    if summary_sides:
-        label = "日" + "".join(glyph for side, glyph in ((TradeSide.BUY, "B"), (TradeSide.SELL, "S"))
-                              if side in summary_sides)
-        draw.text((x0, y0), label, fill=theme.text_rgb, font=trade_font, anchor="lt")
 
 
 def draw_esc_hold_bar(

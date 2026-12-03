@@ -929,7 +929,7 @@ def render_rgb_frame(
                 )
                 draw_sparkline(
                     draw, (96, ry + 3, 156, ry + row_h - 6), spark_map.get(pos.symbol), chg_col, theme,
-                    trade_font=None if privacy else fonts["cjk_tiny"],
+                    show_trades=not privacy,
                 )
                 price_str = _format_stock_price(pos.last_price, pos.security_type == SecurityType.ETF)
                 draw_right_aligned(draw, 240, ry + 4, price_str, theme.text_rgb, fonts["num_sm"], is_pixel=is_pixel)
@@ -1062,7 +1062,7 @@ def render_rgb_frame(
                         plot_box = (plot_left, ry + 4, plot_right, ry + row_h - 6)
                         draw_sparkline(
                             draw, plot_box, spark_map.get(pos.symbol), chg_col, theme,
-                            trade_font=None if privacy else fonts["cjk_tiny"],
+                            show_trades=not privacy,
                         )
 
                 # 右列：持仓盈亏额/率
@@ -1170,7 +1170,7 @@ def render_rgb_frame(
                     )
                     draw_sparkline(
                         draw, (96, ry + 4, 156, ry + row_h - 6), spark_map.get(item.symbol), chg_col, theme,
-                        trade_font=None if privacy else fonts["cjk_tiny"],
+                        show_trades=not privacy,
                     )
                     price_str = _format_stock_price(item.last_price, item.security_type == SecurityType.ETF)
                     draw_right_aligned(draw, 240, ry + 4, price_str, theme.text_rgb, fonts["num_sm"], is_pixel=is_pixel)
