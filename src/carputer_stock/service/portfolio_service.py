@@ -683,6 +683,7 @@ class PortfolioService:
                 api_key=resolved_key,
                 model=model,
                 timeout_seconds=timeout_val,
+                local_preset_endpoint=self._ocr_config.local_preset_endpoint,
             )
             if self._config_path is not None:
                 try:

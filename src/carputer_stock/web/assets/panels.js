@@ -1236,7 +1236,9 @@ async function loadOcrConfig() {
   const res = await fetch("/api/ocr-config");
   const data = await res.json();
   const ocr = data.ocr || {};
-  document.getElementById("oEndpoint").value = ocr.endpoint_url || "";
+    const endpointInput = document.getElementById("oEndpoint");
+    endpointInput.value = ocr.endpoint_url || "";
+    endpointInput.dataset.localPreset = ocr.local_preset_endpoint || "";
   document.getElementById("oModel").value = ocr.model || "google/gemini-2.5-flash";
   document.getElementById("oTimeout").value = ocr.timeout_seconds || 30;
   document.getElementById("oApiKey").value = "";
@@ -1257,7 +1259,8 @@ function applyOcrPreset(kind) {
     document.getElementById("oEndpoint").value = "https://api.deepseek.com/v1/chat/completions";
     document.getElementById("oModel").value = "deepseek-chat";
   } else {
-    document.getElementById("oEndpoint").value = "";
+    const endpointInput = document.getElementById("oEndpoint");
+    endpointInput.value = endpointInput.dataset.localPreset || "";
     document.getElementById("oModel").value = "qwen2.5vl";
   }
 }

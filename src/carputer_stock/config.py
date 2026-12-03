@@ -34,6 +34,7 @@ class OcrConfig:
     api_key: str = ""
     model: str = "gpt-4o-mini"
     timeout_seconds: float = 25.0
+    local_preset_endpoint: str = ""
 
     @property
     def is_configured(self) -> bool:
@@ -57,6 +58,7 @@ class OcrConfig:
             "endpoint_url": self.endpoint_url,
             "model": self.model,
             "timeout_seconds": self.timeout_seconds,
+            "local_preset_endpoint": self.local_preset_endpoint,
             "has_api_key": bool(self.api_key.strip()),
             "api_key_masked": self.masked_api_key(),
             "is_configured": self.is_configured,
@@ -167,6 +169,7 @@ def load_app_config(config_path: Path | None = None) -> AppConfig:
         api_key=str(ocr_dict.get("api_key", "")).strip(),
         model=str(ocr_dict.get("model", "gpt-4o-mini")).strip() or "gpt-4o-mini",
         timeout_seconds=_read_positive_float(ocr_dict.get("timeout_seconds"), 25.0, 2.0),
+        local_preset_endpoint=str(ocr_dict.get("local_preset_endpoint", "")).strip(),
     )
 
     color_scheme = str(raw_data.get("color_scheme", "cn")).strip().lower()
@@ -258,6 +261,7 @@ def save_ocr_config(config_path: Path, ocr_config: OcrConfig) -> None:
         "api_key": ocr_config.api_key.strip(),
         "model": ocr_config.model.strip() or "google/gemini-2.5-flash",
         "timeout_seconds": float(ocr_config.timeout_seconds),
+        "local_preset_endpoint": ocr_config.local_preset_endpoint,
     }
 
     config_path.parent.mkdir(parents=True, exist_ok=True)

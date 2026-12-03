@@ -17,6 +17,7 @@
   "color_scheme": "cn",
   "ocr": {
     "endpoint_url": "",
+    "local_preset_endpoint": "",
     "api_key": "",
     "model": "gpt-4o-mini",
     "timeout_seconds": 25.0
