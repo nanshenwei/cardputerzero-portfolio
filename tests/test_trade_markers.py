@@ -151,3 +151,19 @@ class TestTradeMarkers(unittest.TestCase):
             release.set()
             old.join(3)
         self.assertIs(service.get_cached_sparklines_nonblocking((symbol,))[symbol], latest)
+
+    def test_bulk_read_preserves_visible_lcd_rows_under_cache_limit(self):
+        symbols = tuple(f"sh{600000 + index}" for index in range(65))
+        visible = symbols[:6]
+        store, portfolio = Mock(), Mock()
+        portfolio.get_trade_revision.return_value = 0
+        portfolio.get_chart_trades.return_value = []
+        store.load_latest_sparklines.side_effect = lambda requested, max_points: {
+            sym: SparklineSnapshot(sym, "2026-12-03", Decimal("10"), ()) for sym in requested
+        }
+        service = MarketChartService(store, [Mock()], portfolio, MetricsRegistry())
+        service.get_cached_sparklines_nonblocking(visible)
+        service.get_sparklines(visible)
+        self.assertEqual(len(service.get_sparklines(symbols)), 65)
+        self.assertEqual(set(service.get_cached_sparklines_nonblocking(visible)), set(visible))
+        self.assertEqual(len(service.get_cached_sparklines_nonblocking()), 60)

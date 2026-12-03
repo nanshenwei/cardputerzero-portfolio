@@ -859,7 +859,10 @@ class MarketChartService:
         self._sparkline_lru[symbol] = spark
         self._sparkline_lru.move_to_end(symbol)
         while len(self._sparkline_lru) > _MAX_SPARKLINE_ENTRIES:
-            self._sparkline_lru.popitem(last=False)
+            # Web 批量读取也使用此缓存，先逐出当前 LCD 可见行以外的证券。
+            oldest = next(iter(self._sparkline_lru))
+            victim = next((sym for sym in self._sparkline_lru if sym not in self._visible_spark_symbols), oldest)
+            del self._sparkline_lru[victim]
 
     @staticmethod
     def _resolve_prev_close(
