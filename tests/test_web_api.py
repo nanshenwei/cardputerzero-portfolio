@@ -9,15 +9,20 @@ from decimal import Decimal
 from pathlib import Path
 import base64
 import json
+import re
 import tempfile
 import unittest
 
 from carputer_stock.domain.market_hours import CHINA_TZ
+from carputer_stock.domain.models import ChartPeriod, IntradayPoint, KlineBar
+from carputer_stock.infra.chart_provider import ChartProvider, IntradaySeriesResult, KlineSeriesResult
 from carputer_stock.infra.ledger_store import LedgerStore
+from carputer_stock.infra.market_cache_store import SqliteMarketCacheStore
 from carputer_stock.infra.observability import MetricsRegistry
 from carputer_stock.infra.ocr_provider import OcrHoldingsDraft, OcrProvider, OcrTradesDraft, OcrWatchlistDraft
 from carputer_stock.infra.sqlite_store import SqliteLedgerStore
 from carputer_stock.service.daemon_client import DaemonSnapshotClient, deserialize_ui_state_payload
+from carputer_stock.service.market_chart_service import MarketChartService
 from carputer_stock.service.portfolio_service import PortfolioService
 from carputer_stock.web.server import WebApiRouter
 
@@ -611,6 +616,160 @@ class TestSqliteWebApiAndOcrDedup(unittest.TestCase):
             self.assertEqual(cleared[0].name, "拓维信息")
             self.assertEqual(cleared[0].avg_buy_price, Decimal("20.0000"))
             self.assertEqual(cleared[0].realized_pnl, Decimal("1980.00"))
+
+    def test_web_chart_modal_html_and_style_settings(self) -> None:
+        """验证 Phase 5.4 Web 走势弹窗、原生 Canvas、零外网 CDN 依赖及风格/图表/缓存全链路。"""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            metrics = MetricsRegistry()
+            store = SqliteLedgerStore(db_path=root / "ledger.db", backup_dir=root / "backups", metrics=metrics)
+            cache_store = SqliteMarketCacheStore(db_path=root / "market_cache.db")
+            fixed_now = datetime(2026, 12, 2, 16, 0, tzinfo=CHINA_TZ)
+            service = PortfolioService(store=store, metrics=metrics, clock=lambda: fixed_now)
+            class _StubChartProvider(ChartProvider):
+                @property
+                def provider_name(self) -> str:
+                    return "stub_chart"
+
+                def fetch_intraday(self, symbol: str) -> IntradaySeriesResult:
+                    return IntradaySeriesResult(
+                        symbol=symbol,
+                        trading_date="2026-12-02",
+                        prev_close=Decimal("1480.00"),
+                        points=(
+                            IntradayPoint("09:30", Decimal("1485.00"), Decimal("1485.00"), Decimal("100"), Decimal("100")),
+                            IntradayPoint("15:00", Decimal("1492.00"), Decimal("1488.50"), Decimal("150"), Decimal("250")),
+                        ),
+                        source="stub_chart",
+                    )
+
+                def fetch_kline(self, symbol: str, period: ChartPeriod, count: int = 160) -> KlineSeriesResult:
+                    return KlineSeriesResult(
+                        symbol=symbol,
+                        period=period,
+                        bars=(
+                            KlineBar(
+                                "2026-12-02",
+                                Decimal("1480.00"),
+                                Decimal("1495.00"),
+                                Decimal("1478.00"),
+                                Decimal("1492.00"),
+                                Decimal("250"),
+                            ),
+                        ),
+                        source="stub_chart",
+                    )
+
+            chart_service = MarketChartService(
+                cache_store=cache_store,
+                portfolio_service=service,
+                metrics=metrics,
+                providers=[_StubChartProvider()],
+                clock=lambda: fixed_now,
+            )
+            router = WebApiRouter(
+                portfolio_service=service,
+                metrics=metrics,
+                write_pin="2468",
+                chart_service=chart_service,
+            )
+
+            def _call(
+                method: str,
+                path: str,
+                payload: dict[str, object] | None = None,
+                pin: str | None = None,
+            ) -> tuple[int, dict[str, object]]:
+                headers: dict[str, str] = {}
+                body = b""
+                if payload is not None:
+                    body = json.dumps(payload).encode("utf-8")
+                    headers["Content-Type"] = "application/json"
+                if pin is not None:
+                    headers["X-Write-Pin"] = pin
+                resp = router.dispatch(method, path, headers, body)
+                return int(resp.status), json.loads(resp.body.decode("utf-8"))
+
+            home_resp = router.dispatch("GET", "/", {})
+            self.assertEqual(int(home_resp.status), 200)
+            html = home_resp.body.decode("utf-8")
+
+            # 确认零外部 CDN 静态资源引用（纯局域网离线可用）
+            ext_cdn = re.findall(r"<(?:script|link)\b[^>]+(?:src|href)\s*=\s*['\"]https?://", html, re.IGNORECASE)
+            self.assertEqual(ext_cdn, [])
+
+            # 确认走势图模态框、8 个周期按钮、Canvas、估值网格与缓存控件均存在
+            for token in (
+                'id="chartModalBackdrop"',
+                'id="stockChartCanvas"',
+                'id="chartValGrid"',
+                'data-period="intraday"',
+                'data-period="5m"',
+                'data-period="15m"',
+                'data-period="30m"',
+                'data-period="60m"',
+                'data-period="1D"',
+                'data-period="1W"',
+                'data-period="1M"',
+                'id="sUiStyle"',
+                'id="sChartDefaultPeriod"',
+                'id="sChartShowMa"',
+                'id="sChartShowCostLine"',
+                'id="mcDbSize"',
+                "clearMarketCache()",
+                "PE动 / PB",
+                "drawIntradayCanvas",
+                "drawKlineCanvas",
+            ):
+                self.assertIn(token, html)
+
+            # 验证 /api/settings 热更新 ui_style 与图表配置并持久化到 /api/ledger
+            status, updated = _call(
+                "POST",
+                "/api/settings",
+                {
+                    "ui_style": "pixel",
+                    "chart_default_period": "1D",
+                    "chart_show_ma": False,
+                    "chart_show_cost_line": False,
+                },
+                pin="2468",
+            )
+            self.assertEqual(status, 200)
+            rs = updated["runtime_settings"]
+            self.assertEqual(rs["ui_style"], "pixel")
+            self.assertEqual(rs["chart_default_period"], "1D")
+            self.assertFalse(rs["chart_show_ma"])
+            self.assertFalse(rs["chart_show_cost_line"])
+
+            status, ledger = _call("GET", "/api/ledger")
+            self.assertEqual(status, 200)
+            self.assertEqual(ledger["runtime_settings"]["ui_style"], "pixel")
+            self.assertEqual(ledger["runtime_settings"]["chart_default_period"], "1D")
+
+            # 验证 /api/chart 返回前端 Canvas 渲染所需的完整契约字段
+            status, chart_res = _call("GET", "/api/chart?symbol=600519&period=intraday")
+            self.assertEqual(status, 200)
+            self.assertTrue(chart_res["ok"])
+            self.assertEqual(chart_res["symbol"], "sh600519")
+            self.assertEqual(len(chart_res["intraday_points"]), 2)
+            self.assertIn("valuation", chart_res)
+            self.assertIn("security_type", chart_res)
+
+            # 验证 /api/market-cache/stats 与 PIN 保护的 /api/market-cache/clear
+            status, stats_res = _call("GET", "/api/market-cache/stats")
+            self.assertEqual(status, 200)
+            self.assertTrue(stats_res["ok"])
+            self.assertIn("db_size_kb", stats_res["stats"])
+            self.assertEqual(stats_res["stats"]["intraday_point_count"], 2)
+
+            status, denied = _call("POST", "/api/market-cache/clear", {}, pin="0000")
+            self.assertEqual(status, 401)
+            self.assertEqual(denied["error_code"], "UNAUTHORIZED")
+
+            status, cleared = _call("POST", "/api/market-cache/clear", {}, pin="2468")
+            self.assertEqual(status, 200)
+            self.assertEqual(cleared["stats"]["kline_bar_count"], 0)
 
 
 if __name__ == "__main__":

@@ -368,9 +368,9 @@ CREATE TABLE IF NOT EXISTS kline_meta (
 - [x] **阶段验证**：51/51 全量测试（含 Pillow 双风格 RGB 渲染）通过；Mac 端 2× 六宫格预览图目视核对无裁切、无重叠、双风格清晰锐利
 
 ### Phase 5.4：局域网 Web 后台走势图、估值面板与缓存设置（Web 端）
-- [ ] `web/static_page.py`：持仓与自选表接入个股点击打开「走势与估值模态框」；实现高 DPI 原生 Canvas 分时/K 线/均线/成本线/成交量绘图与鼠标/触屏十字光标交互
-- [ ] `web/static_page.py`：在系统设置页新增 LCD 风格切换（`terminal` / `pixel`）、默认图表设置与 `market_cache.db` 状态查看/一键清理
-- [ ] **阶段验证**：Mac 浏览器与窄屏（模拟手机竖屏）联调验证，确认无外网 CDN 依赖、所有周期切换与估值渲染正确、PIN 保护与缓存清理生效
+- [x] `web/static_page.py`：持仓、自选与已清仓表新增 `PE动 / PB` 估值列及点击证券名称打开「走势与估值模态框」；实现零依赖高 DPI 原生 Canvas 分时/K 线/均线/成本线/成交量绘图与鼠标/触屏十字光标交互
+- [x] `web/static_page.py`：在系统设置页新增 LCD 风格切换（`terminal` / `pixel`）、默认图表周期/均线/成本线设置与 `market_cache.db` 状态查看/PIN 保护一键清理
+- [x] **阶段验证（自动化与语法运行时验证）**：52/52 单测与无套接字 Web API 集成测试通过，确认零外网 CDN 引用、`node --check` 语法与 Node VM Canvas 分时/K 线/十字光标/ETF 估值运行时冒烟通过、PIN 保护与缓存清理生效（真机浏览器交互目视联调待启动实机服务后核对）
 
 ### Phase 5.5：代码规范自检与 CardputerZero ARM64 实机验收
 - [ ] 按 `engineering-guidelines.md` §2.8 执行 R1–R8 可读性与契约自检（分别记录工具/语法检查与人工命名/分段/契约复核）
