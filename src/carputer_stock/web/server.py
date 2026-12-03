@@ -19,8 +19,10 @@ import json
 import threading
 
 from carputer_stock.domain.market_hours import session_display_label
-from carputer_stock.domain.models import PortfolioSnapshot
+from carputer_stock.domain.models import ChartPeriod, PortfolioSnapshot, Quote, normalize_chart_period
+from carputer_stock.domain.symbol import SecurityType, infer_security_type, normalize_symbol
 from carputer_stock.infra.observability import MetricsRegistry, get_logger
+from carputer_stock.service.market_chart_service import MarketChartService
 from carputer_stock.service.portfolio_service import PortfolioService
 from carputer_stock.web.static_page import INDEX_HTML
 
@@ -37,6 +39,29 @@ class HttpResponseData:
     content_type: str
     body: bytes
     extra_headers: tuple[tuple[str, str], ...] = ()
+
+
+def _opt_str(value: object) -> str | None:
+    """将可选数值转换为字符串，None 保持为 None。"""
+    return None if value is None else str(value)
+
+
+def _serialize_valuation_fields(item: object) -> dict[str, object]:
+    """序列化持仓/自选/Quote 对象的 12 项估值与盘口扩展字段。"""
+    return {
+        "pe_dynamic": _opt_str(getattr(item, "pe_dynamic", None)),
+        "pe_static": _opt_str(getattr(item, "pe_static", None)),
+        "pe_ttm": _opt_str(getattr(item, "pe_ttm", None)),
+        "pb": _opt_str(getattr(item, "pb", None)),
+        "total_market_cap": _opt_str(getattr(item, "total_market_cap", None)),
+        "float_market_cap": _opt_str(getattr(item, "float_market_cap", None)),
+        "turnover_rate": _opt_str(getattr(item, "turnover_rate", None)),
+        "amplitude": _opt_str(getattr(item, "amplitude", None)),
+        "volume_lots": getattr(item, "volume_lots", None),
+        "amount_wan": _opt_str(getattr(item, "amount_wan", None)),
+        "limit_up_price": _opt_str(getattr(item, "limit_up_price", None)),
+        "limit_down_price": _opt_str(getattr(item, "limit_down_price", None)),
+    }
 
 
 def serialize_snapshot(snapshot: PortfolioSnapshot) -> dict[str, object]:
@@ -89,6 +114,7 @@ def serialize_snapshot(snapshot: PortfolioSnapshot) -> dict[str, object]:
                 "weight_ratio": str(pos.weight_ratio),
                 "has_live_quote": pos.has_live_quote,
                 "is_suspended": pos.is_suspended,
+                **_serialize_valuation_fields(pos),
             }
             for pos in snapshot.positions
         ],
@@ -111,6 +137,7 @@ def serialize_snapshot(snapshot: PortfolioSnapshot) -> dict[str, object]:
                         "is_held": item.is_held,
                         "has_live_quote": item.has_live_quote,
                         "is_suspended": item.is_suspended,
+                        **_serialize_valuation_fields(item),
                     }
                     for item in group.items
                 ],
@@ -143,11 +170,13 @@ class WebApiRouter:
         metrics: MetricsRegistry,
         write_pin: str = "",
         refresh_trigger: Callable[[], None] | None = None,
+        chart_service: MarketChartService | None = None,
     ) -> None:
         self._service = portfolio_service
         self._metrics = metrics
         self._write_pin = write_pin.strip()
         self._refresh_trigger = refresh_trigger
+        self._chart_service = chart_service
 
     def dispatch(
         self,
@@ -191,21 +220,90 @@ class WebApiRouter:
         if path == "/api/health":
             snap = self._service.get_snapshot()
             metric_snap = self._service.get_metrics()
+            health_payload: dict[str, object] = {
+                "ok": True,
+                "sync_health": snap.sync_health.value,
+                "active_source": snap.active_source,
+                "stale_seconds": round(snap.stale_seconds, 1),
+                "pin_enabled": bool(self._write_pin),
+                "db_backup_supported": self._service.supports_db_backup(),
+                "chart_supported": self._chart_service is not None,
+                "metrics": {
+                    "counters": metric_snap.counters,
+                    "last_quote_latency_ms": metric_snap.last_quote_latency_ms,
+                    "avg_quote_latency_ms": metric_snap.avg_quote_latency_ms,
+                },
+            }
+            if self._chart_service is not None:
+                health_payload["market_cache"] = self._chart_service.get_cache_stats().to_dict()
+            return _json_response(HTTPStatus.OK, health_payload)
+
+        if path == "/api/chart":
+            if self._chart_service is None:
+                return _json_response(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"ok": False, "error_code": "CHART_UNAVAILABLE", "message": "图表服务未启用"},
+                )
+
+            raw_sym = self._parse_query_str(query_params, "symbol")
+            if not raw_sym:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": "MISSING_SYMBOL", "message": "缺少 symbol 参数"},
+                )
+
+            try:
+                norm_sym = normalize_symbol(raw_sym)
+            except ValueError as exc:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": "INVALID_SYMBOL", "message": str(exc)},
+                )
+
+            raw_period = self._parse_query_str(query_params, "period")
+            period = normalize_chart_period(raw_period, default=ChartPeriod.INTRADAY)
+            force_flag = self._parse_query_str(query_params, "force") in ("1", "true", "yes")
+            chart_snap = self._chart_service.get_chart(norm_sym, period, force_refresh=force_flag)
+            avg_cost = self._service.get_position_avg_cost(norm_sym)
+            live_quote = self._service.get_quote(norm_sym)
+            sec_type = infer_security_type(norm_sym)
+            valuation = self._build_chart_valuation_payload(live_quote, sec_type)
+            payload = chart_snap.to_dict()
+            payload["ok"] = True
+            payload["security_type"] = sec_type.value
+            payload["avg_cost_price"] = str(avg_cost) if avg_cost is not None else None
+            payload["valuation"] = valuation
+            return _json_response(HTTPStatus.OK, payload)
+
+        if path == "/api/sparklines":
+            if self._chart_service is None:
+                return _json_response(HTTPStatus.OK, {"ok": True, "items": {}})
+
+            raw_symbols = self._parse_query_str(query_params, "symbols")
+            symbol_list = (
+                [token.strip() for token in raw_symbols.split(",") if token.strip()]
+                if raw_symbols
+                else None
+            )
+            sparks = self._chart_service.get_sparklines(symbol_list)
             return _json_response(
                 HTTPStatus.OK,
                 {
                     "ok": True,
-                    "sync_health": snap.sync_health.value,
-                    "active_source": snap.active_source,
-                    "stale_seconds": round(snap.stale_seconds, 1),
-                    "pin_enabled": bool(self._write_pin),
-                    "db_backup_supported": self._service.supports_db_backup(),
-                    "metrics": {
-                        "counters": metric_snap.counters,
-                        "last_quote_latency_ms": metric_snap.last_quote_latency_ms,
-                        "avg_quote_latency_ms": metric_snap.avg_quote_latency_ms,
-                    },
+                    "items": {sym: spark.to_dict() for sym, spark in sparks.items()},
                 },
+            )
+
+        if path == "/api/market-cache/stats":
+            if self._chart_service is None:
+                return _json_response(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"ok": False, "error_code": "CHART_UNAVAILABLE", "message": "行情缓存服务未启用"},
+                )
+
+            return _json_response(
+                HTTPStatus.OK,
+                {"ok": True, "stats": self._chart_service.get_cache_stats().to_dict()},
             )
 
         if path == "/api/snapshot":
@@ -481,6 +579,16 @@ class WebApiRouter:
                 self._refresh_trigger()
             return _json_response(HTTPStatus.OK, {"ok": True, "runtime_settings": result.value.to_dict()})
 
+        if path == "/api/market-cache/clear":
+            if self._chart_service is None:
+                return _json_response(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"ok": False, "error_code": "CHART_UNAVAILABLE", "message": "行情缓存服务未启用"},
+                )
+
+            stats = self._chart_service.clear_cache()
+            return _json_response(HTTPStatus.OK, {"ok": True, "stats": stats.to_dict()})
+
         if path == "/api/ocr-config":
             result = self._service.update_ocr_config(body)
             if not result.ok or result.value is None:
@@ -703,6 +811,38 @@ class WebApiRouter:
             {"ok": False, "error_code": "NOT_FOUND", "message": "接口不存在"},
         )
 
+    @staticmethod
+    def _build_chart_valuation_payload(
+        quote: Quote | None,
+        security_type: SecurityType,
+    ) -> dict[str, object]:
+        """构造图表接口附带的实时盘口与估值指标字典（ETF 隐藏 PE/PB）。"""
+        if quote is None:
+            return {
+                "last_price": None,
+                "prev_close": None,
+                "open_price": None,
+                "high_price": None,
+                "low_price": None,
+                **_serialize_valuation_fields(object()),
+            }
+
+        fields = _serialize_valuation_fields(quote)
+        if security_type == SecurityType.ETF:
+            fields["pe_dynamic"] = None
+            fields["pe_static"] = None
+            fields["pe_ttm"] = None
+            fields["pb"] = None
+
+        return {
+            "last_price": str(quote.last_price),
+            "prev_close": str(quote.prev_close),
+            "open_price": str(quote.open_price),
+            "high_price": str(quote.high_price),
+            "low_price": str(quote.low_price),
+            **fields,
+        }
+
     def _parse_query_str(self, query_params: dict[str, list[str]], key: str) -> str:
         """从 URL 查询参数安全读取首个字符串值。"""
         values = query_params.get(key)
@@ -783,6 +923,7 @@ class StockWebServer:
         metrics: MetricsRegistry,
         write_pin: str = "",
         refresh_trigger: Callable[[], None] | None = None,
+        chart_service: MarketChartService | None = None,
     ) -> None:
         self._host = host
         self._port = port
@@ -791,6 +932,7 @@ class StockWebServer:
             metrics=metrics,
             write_pin=write_pin,
             refresh_trigger=refresh_trigger,
+            chart_service=chart_service,
         )
         handler_cls = self._build_handler_class()
         self._httpd = _ReusableThreadingHTTPServer((self._host, self._port), handler_cls)

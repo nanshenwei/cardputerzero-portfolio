@@ -6,6 +6,8 @@
 
 from datetime import datetime
 from decimal import Decimal
+from http import HTTPStatus
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -29,13 +31,30 @@ from carputer_stock.domain.models import (
     PositionRecord,
     Quote,
     RuntimeSettings,
+    SyncHealthState,
     WatchlistGroup,
     WatchlistItem,
 )
 from carputer_stock.domain.symbol import SecurityType
-from carputer_stock.infra.chart_provider import EastMoneyChartProvider, TencentChartProvider
+from carputer_stock.infra.chart_provider import (
+    ChartProvider,
+    EastMoneyChartProvider,
+    IntradaySeriesResult,
+    KlineSeriesResult,
+    TencentChartProvider,
+)
 from carputer_stock.infra.market_cache_store import SqliteMarketCacheStore
+from carputer_stock.infra.observability import MetricsRegistry
 from carputer_stock.infra.quote_provider import TencentQuoteProvider
+from carputer_stock.infra.sqlite_store import SqliteLedgerStore
+from carputer_stock.service.daemon_client import (
+    deserialize_chart_snapshot,
+    deserialize_snapshot,
+    deserialize_sparklines,
+)
+from carputer_stock.service.market_chart_service import MarketChartService
+from carputer_stock.service.portfolio_service import PortfolioService
+from carputer_stock.web.server import WebApiRouter, serialize_snapshot
 
 
 class TestValuationParsingAndSnapshot(unittest.TestCase):
@@ -389,6 +408,196 @@ class TestChartProvidersAndMarketCache(unittest.TestCase):
 
             store.clear_all()
             self.assertEqual(store.get_stats().kline_bar_count, 0)
+
+
+class _StubChartProvider(ChartProvider):
+    """用于离线测试缓存命中与主备切换的桩图表数据源。"""
+
+    def __init__(self, name: str, should_fail: bool = False) -> None:
+        self._name = name
+        self.should_fail = should_fail
+        self.intraday_calls = 0
+        self.kline_calls = 0
+
+    @property
+    def provider_name(self) -> str:
+        return self._name
+
+    def fetch_intraday(self, symbol: str) -> IntradaySeriesResult:
+        self.intraday_calls += 1
+        if self.should_fail:
+            raise RuntimeError(f"{self._name} unavailable")
+        return IntradaySeriesResult(
+            symbol=symbol,
+            trading_date="2026-12-02",
+            prev_close=Decimal("1481.06"),
+            points=(
+                IntradayPoint("09:30", Decimal("1470.58"), Decimal("1470.58"), Decimal("333"), Decimal("333")),
+                IntradayPoint("15:00", Decimal("1481.78"), Decimal("1478.20"), Decimal("500"), Decimal("39828")),
+            ),
+            source=self._name,
+        )
+
+    def fetch_kline(self, symbol: str, period: ChartPeriod, count: int = 160) -> KlineSeriesResult:
+        self.kline_calls += 1
+        if self.should_fail:
+            raise RuntimeError(f"{self._name} unavailable")
+        if period == ChartPeriod.M5:
+            bar_time = "2026-12-02 15:00"
+        else:
+            bar_time = "2026-12-02"
+        bars = (
+            KlineBar("2026-12-01", Decimal("1464.33"), Decimal("1486.43"), Decimal("1450.10"), Decimal("1481.06"), Decimal("38560")),
+            KlineBar(bar_time, Decimal("1470.58"), Decimal("1494.74"), Decimal("1462.00"), Decimal("1481.78"), Decimal("39828")),
+        )
+        return KlineSeriesResult(symbol=symbol, period=period, bars=bars, source=self._name)
+
+
+class TestMarketChartServiceAndWebApi(unittest.TestCase):
+    """验证 Phase 5.2 图表服务缓存命中、主备切换、估值保活及 Web/Daemon 序列化往返。"""
+
+    def test_post_close_cache_hit_failover_and_web_api_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            metrics = MetricsRegistry()
+            ledger_store = SqliteLedgerStore(root / "ledger.db", root / "backups", metrics=metrics)
+            post_close_dt = datetime(2026, 12, 2, 19, 30, tzinfo=CHINA_TZ)
+            epoch_val = post_close_dt.timestamp()
+
+            portfolio = PortfolioService(
+                store=ledger_store,
+                metrics=metrics,
+                clock=lambda: post_close_dt,
+            )
+            portfolio.calibrate_snapshot(
+                cash_available_raw="50000",
+                cash_frozen_raw="0",
+                positions_input=[
+                    {"symbol": "sh600519", "name": "贵州茅台", "quantity": 50, "avg_cost_price": "1420.00"},
+                ],
+            )
+            # 先喂入带估值的腾讯行情，再切新浪备源（无估值），验证同日估值保留不丢失
+            portfolio.update_quotes(
+                {
+                    "sh600519": Quote(
+                        symbol="sh600519",
+                        name="贵州茅台",
+                        last_price=Decimal("1481.78"),
+                        prev_close=Decimal("1481.06"),
+                        open_price=Decimal("1470.58"),
+                        high_price=Decimal("1494.74"),
+                        low_price=Decimal("1462.00"),
+                        source="tencent",
+                        pe_dynamic=Decimal("21.55"),
+                        pe_static=Decimal("22.50"),
+                        pe_ttm=Decimal("22.55"),
+                        pb=Decimal("6.83"),
+                        total_market_cap=Decimal("18523.46"),
+                        turnover_rate=Decimal("0.32"),
+                    )
+                },
+                source_name="tencent",
+                health_state=SyncHealthState.HEALTHY,
+            )
+            portfolio.update_quotes(
+                {
+                    "sh600519": Quote(
+                        symbol="sh600519",
+                        name="贵州茅台",
+                        last_price=Decimal("1482.00"),
+                        prev_close=Decimal("1481.06"),
+                        source="sina",
+                    )
+                },
+                source_name="sina",
+                health_state=SyncHealthState.HEALTHY,
+            )
+            preserved = portfolio.get_quote("sh600519")
+            assert preserved is not None
+            self.assertEqual(preserved.last_price, Decimal("1482.00"))
+            self.assertEqual(preserved.pe_dynamic, Decimal("21.55"))
+            self.assertEqual(preserved.pb, Decimal("6.83"))
+
+            # 局部更新 ui_style 不覆盖其他运行设置
+            portfolio.update_runtime_settings({"trading_poll_seconds": 5.0})
+            res_style = portfolio.update_runtime_settings({"ui_style": "pixel"})
+            self.assertTrue(res_style.ok)
+            assert res_style.value is not None
+            self.assertEqual(res_style.value.ui_style, "pixel")
+            self.assertEqual(res_style.value.trading_poll_seconds, 5.0)
+
+            primary = _StubChartProvider("tencent", should_fail=True)
+            backup = _StubChartProvider("eastmoney", should_fail=False)
+            cache_store = SqliteMarketCacheStore(root / "market_cache.db")
+            chart_service = MarketChartService(
+                cache_store=cache_store,
+                providers=[primary, backup],
+                portfolio_service=portfolio,
+                metrics=metrics,
+                clock=lambda: post_close_dt,
+                epoch_clock=lambda: epoch_val,
+            )
+
+            # 首次查询：主源失败自动切备源，落库 market_cache.db
+            snap1 = chart_service.get_chart("sh600519", ChartPeriod.INTRADAY)
+            self.assertFalse(snap1.cache_hit)
+            self.assertEqual(snap1.source, "eastmoney")
+            self.assertEqual(len(snap1.intraday_points), 2)
+            self.assertEqual(backup.intraday_calls, 1)
+
+            # 二次查询（盘后）：100% 命中本地缓存，零网络请求
+            snap2 = chart_service.get_chart("sh600519", ChartPeriod.INTRADAY)
+            self.assertTrue(snap2.cache_hit)
+            self.assertEqual(backup.intraday_calls, 1)
+
+            # 日K 首次拉取与二次零请求命中
+            d1_first = chart_service.get_chart("sh600519", ChartPeriod.D1)
+            self.assertFalse(d1_first.cache_hit)
+            self.assertEqual(backup.kline_calls, 1)
+            d1_second = chart_service.get_chart("sh600519", ChartPeriod.D1)
+            self.assertTrue(d1_second.cache_hit)
+            self.assertEqual(backup.kline_calls, 1)
+            # 融合了实时价 1482.00 到末根日K收盘价
+            self.assertEqual(d1_second.bars[-1].close_price, Decimal("1482.00"))
+
+            # WebApiRouter 路由 + PIN 保护 + DaemonClient 反序列化往返验证
+            router = WebApiRouter(
+                portfolio_service=portfolio,
+                metrics=metrics,
+                write_pin="2468",
+                chart_service=chart_service,
+            )
+
+            chart_resp = router.dispatch("GET", "/api/chart?symbol=600519&period=1D", {})
+            self.assertEqual(chart_resp.status, HTTPStatus.OK)
+            chart_json = json.loads(chart_resp.body.decode("utf-8"))
+            self.assertTrue(chart_json["ok"])
+            self.assertEqual(chart_json["avg_cost_price"], "1420.0000")
+            self.assertEqual(chart_json["valuation"]["pe_dynamic"], "21.55")
+            self.assertEqual(chart_json["valuation"]["pb"], "6.83")
+            roundtrip_chart = deserialize_chart_snapshot(chart_json)
+            self.assertEqual(roundtrip_chart.symbol, "sh600519")
+            self.assertEqual(len(roundtrip_chart.bars), 2)
+
+            spark_resp = router.dispatch("GET", "/api/sparklines", {})
+            self.assertEqual(spark_resp.status, HTTPStatus.OK)
+            spark_map = deserialize_sparklines(json.loads(spark_resp.body.decode("utf-8")))
+            self.assertIn("sh600519", spark_map)
+
+            snap_roundtrip = deserialize_snapshot(serialize_snapshot(portfolio.get_snapshot()))
+            self.assertEqual(snap_roundtrip.positions[0].pe_ttm, Decimal("22.55"))
+            self.assertEqual(snap_roundtrip.positions[0].pb, Decimal("6.83"))
+
+            # 清空缓存接口须校验 PIN
+            denied = router.dispatch("POST", "/api/market-cache/clear", {}, b"{}")
+            self.assertEqual(denied.status, HTTPStatus.UNAUTHORIZED)
+
+            cleared = router.dispatch("POST", "/api/market-cache/clear", {"X-Write-Pin": "2468"}, b"{}")
+            self.assertEqual(cleared.status, HTTPStatus.OK)
+            cleared_json = json.loads(cleared.body.decode("utf-8"))
+            self.assertEqual(cleared_json["stats"]["kline_bar_count"], 0)
+            # 确认清空行情缓存丝毫不影响个人持仓账本
+            self.assertEqual(len(portfolio.get_snapshot().positions), 1)
 
 
 if __name__ == "__main__":

@@ -7,27 +7,40 @@
 边界：仅作为只读展示数据源与刷新触发器；不直接读写账本文件，不拉取外部公网行情。
 """
 
+from collections import OrderedDict
 from decimal import Decimal
 import json
 import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from carputer_stock.domain.market_hours import MarketSessionState
 from carputer_stock.domain.models import (
+    ChartPeriod,
+    ChartSnapshot,
+    IntradayPoint,
+    KlineBar,
+    MarketCacheStats,
     PortfolioSnapshot,
     PositionSnapshot,
     RuntimeSettings,
+    SparklineSnapshot,
     SyncHealthState,
     WatchlistGroupSnapshot,
     WatchlistItemSnapshot,
     ZERO,
+    normalize_chart_period,
 )
 from carputer_stock.domain.symbol import SecurityType
 from carputer_stock.infra.observability import MetricsSnapshot, get_logger
 
 
 _LOGGER = get_logger("service.daemon_client")
+_MAX_CLIENT_CHART_CACHE = 24
+_SPARKLINE_POLL_SECONDS = 15.0
+_CACHE_STATS_POLL_SECONDS = 30.0
 
 
 def _dec(raw_value: object) -> Decimal:
@@ -36,6 +49,118 @@ def _dec(raw_value: object) -> Decimal:
         return Decimal(str(raw_value))
     except Exception:
         return ZERO
+
+
+def _opt_dec(raw_value: object) -> Decimal | None:
+    """安全将可选 JSON 数值字段解析为 Decimal，None 或非法值返回 None。"""
+    if raw_value is None or str(raw_value).strip() == "":
+        return None
+    try:
+        parsed = Decimal(str(raw_value))
+        return parsed if parsed.is_finite() else None
+    except Exception:
+        return None
+
+
+def _opt_int(raw_value: object) -> int | None:
+    """安全将可选 JSON 整数字段解析为 int。"""
+    if raw_value is None or isinstance(raw_value, bool):
+        return None
+    try:
+        return int(raw_value)
+    except (TypeError, ValueError):
+        return None
+
+
+def deserialize_chart_snapshot(raw: dict[str, object]) -> ChartSnapshot:
+    """将 /api/chart 响应 JSON 字典还原为不可变 ChartSnapshot。"""
+    period = normalize_chart_period(raw.get("period"), default=ChartPeriod.INTRADAY)
+    raw_bars = raw.get("bars", [])
+    bars: list[KlineBar] = []
+    if isinstance(raw_bars, list):
+        for entry in raw_bars:
+            if not isinstance(entry, dict):
+                continue
+            bars.append(
+                KlineBar(
+                    bar_time=str(entry.get("bar_time", "")),
+                    open_price=_dec(entry.get("open", "0")),
+                    high_price=_dec(entry.get("high", "0")),
+                    low_price=_dec(entry.get("low", "0")),
+                    close_price=_dec(entry.get("close", "0")),
+                    volume=_dec(entry.get("volume", "0")),
+                    amount=_dec(entry.get("amount", "0")),
+                )
+            )
+
+    raw_pts = raw.get("intraday_points", [])
+    points: list[IntradayPoint] = []
+    if isinstance(raw_pts, list):
+        for entry in raw_pts:
+            if not isinstance(entry, dict):
+                continue
+            points.append(
+                IntradayPoint(
+                    minute_hhmm=str(entry.get("minute", "")),
+                    price=_dec(entry.get("price", "0")),
+                    avg_price=_dec(entry.get("avg_price", "0")),
+                    volume=_dec(entry.get("volume", "0")),
+                    cum_volume=_dec(entry.get("cum_volume", "0")),
+                )
+            )
+
+    ma_node = raw.get("ma")
+    ma5: list[Decimal | None] = []
+    ma10: list[Decimal | None] = []
+    ma20: list[Decimal | None] = []
+    if isinstance(ma_node, dict):
+        for key, target in (("ma5", ma5), ("ma10", ma10), ("ma20", ma20)):
+            arr = ma_node.get(key)
+            if isinstance(arr, list):
+                target.extend(_opt_dec(val) for val in arr)
+
+    return ChartSnapshot(
+        symbol=str(raw.get("symbol", "")),
+        name=str(raw.get("name", "")),
+        period=period,
+        trading_date=str(raw.get("trading_date", "")),
+        prev_close=_dec(raw.get("prev_close", "0")),
+        bars=tuple(bars),
+        intraday_points=tuple(points),
+        ma5=tuple(ma5),
+        ma10=tuple(ma10),
+        ma20=tuple(ma20),
+        source=str(raw.get("source", "")),
+        cache_hit=bool(raw.get("cache_hit", False)),
+        fetched_at=str(raw.get("fetched_at", "")),
+        is_stale=bool(raw.get("is_stale", False)),
+        error_message=str(raw.get("error_message", "")),
+    )
+
+
+def deserialize_sparklines(raw: dict[str, object]) -> dict[str, SparklineSnapshot]:
+    """将 /api/sparklines 响应字典还原为 {symbol: SparklineSnapshot}。"""
+    items_node = raw.get("items")
+    if not isinstance(items_node, dict):
+        return {}
+
+    result: dict[str, SparklineSnapshot] = {}
+    for sym, entry in items_node.items():
+        if not isinstance(entry, dict):
+            continue
+        raw_pts = entry.get("points", [])
+        parsed_pts: list[tuple[str, Decimal]] = []
+        if isinstance(raw_pts, list):
+            for pair in raw_pts:
+                if isinstance(pair, list) and len(pair) >= 2:
+                    parsed_pts.append((str(pair[0]), _dec(pair[1])))
+        result[str(sym)] = SparklineSnapshot(
+            symbol=str(entry.get("symbol", sym)),
+            trading_date=str(entry.get("trading_date", "")),
+            prev_close=_dec(entry.get("prev_close", "0")),
+            points=tuple(parsed_pts),
+        )
+    return result
 
 
 def deserialize_snapshot(raw: dict[str, object]) -> PortfolioSnapshot:
@@ -74,6 +199,18 @@ def deserialize_snapshot(raw: dict[str, object]) -> PortfolioSnapshot:
                     weight_ratio=_dec(item.get("weight_ratio", "0")),
                     has_live_quote=bool(item.get("has_live_quote", False)),
                     is_suspended=bool(item.get("is_suspended", False)),
+                    pe_dynamic=_opt_dec(item.get("pe_dynamic")),
+                    pe_static=_opt_dec(item.get("pe_static")),
+                    pe_ttm=_opt_dec(item.get("pe_ttm")),
+                    pb=_opt_dec(item.get("pb")),
+                    total_market_cap=_opt_dec(item.get("total_market_cap")),
+                    float_market_cap=_opt_dec(item.get("float_market_cap")),
+                    turnover_rate=_opt_dec(item.get("turnover_rate")),
+                    amplitude=_opt_dec(item.get("amplitude")),
+                    volume_lots=_opt_int(item.get("volume_lots")),
+                    amount_wan=_opt_dec(item.get("amount_wan")),
+                    limit_up_price=_opt_dec(item.get("limit_up_price")),
+                    limit_down_price=_opt_dec(item.get("limit_down_price")),
                 )
             )
 
@@ -106,6 +243,18 @@ def deserialize_snapshot(raw: dict[str, object]) -> PortfolioSnapshot:
                             is_held=bool(entry.get("is_held", False)),
                             has_live_quote=bool(entry.get("has_live_quote", False)),
                             is_suspended=bool(entry.get("is_suspended", False)),
+                            pe_dynamic=_opt_dec(entry.get("pe_dynamic")),
+                            pe_static=_opt_dec(entry.get("pe_static")),
+                            pe_ttm=_opt_dec(entry.get("pe_ttm")),
+                            pb=_opt_dec(entry.get("pb")),
+                            total_market_cap=_opt_dec(entry.get("total_market_cap")),
+                            float_market_cap=_opt_dec(entry.get("float_market_cap")),
+                            turnover_rate=_opt_dec(entry.get("turnover_rate")),
+                            amplitude=_opt_dec(entry.get("amplitude")),
+                            volume_lots=_opt_int(entry.get("volume_lots")),
+                            amount_wan=_opt_dec(entry.get("amount_wan")),
+                            limit_up_price=_opt_dec(entry.get("limit_up_price")),
+                            limit_down_price=_opt_dec(entry.get("limit_down_price")),
                         )
                     )
             groups.append(
@@ -204,10 +353,12 @@ class DaemonSnapshotClient:
         base_url: str,
         poll_interval_seconds: float = 0.5,
         timeout_seconds: float = 1.5,
+        write_pin: str = "",
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._poll_interval = max(0.2, poll_interval_seconds)
         self._timeout = max(0.3, timeout_seconds)
+        self._write_pin = write_pin.strip()
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
@@ -220,6 +371,12 @@ class DaemonSnapshotClient:
             last_quote_latency_ms=None,
             avg_quote_latency_ms=None,
         )
+        self._charts: OrderedDict[tuple[str, ChartPeriod], ChartSnapshot] = OrderedDict()
+        self._chart_inflight: set[tuple[str, ChartPeriod]] = set()
+        self._sparklines: dict[str, SparklineSnapshot] = {}
+        self._cache_stats: MarketCacheStats | None = None
+        self._last_sparkline_poll: float = 0.0
+        self._last_cache_stats_poll: float = 0.0
 
     def probe_and_fetch_once(self) -> bool:
         """同步尝试拉取一次 /api/ui-state，成功则更新缓存并返回 True。"""
@@ -284,6 +441,145 @@ class DaemonSnapshotClient:
         with self._lock:
             return self._metrics
 
+    def get_sparklines(self) -> dict[str, SparklineSnapshot]:
+        """返回最新缓存的列表迷你分时快照字典（零网络、零阻塞）。"""
+        with self._lock:
+            return dict(self._sparklines)
+
+    def get_cache_stats(self) -> MarketCacheStats | None:
+        """返回最新缓存的独立行情库统计快照。"""
+        with self._lock:
+            return self._cache_stats
+
+    def get_cached_chart_nonblocking(self, symbol: str, period: ChartPeriod) -> ChartSnapshot | None:
+        """从本地内存缓存零阻塞读取指定标的走势快照。"""
+        key = (symbol.strip().lower(), period)
+        with self._lock:
+            snap = self._charts.get(key)
+            if snap is not None:
+                self._charts.move_to_end(key)
+            return snap
+
+    def request_chart_async(
+        self,
+        symbol: str,
+        period: ChartPeriod,
+        force_refresh: bool = False,
+    ) -> None:
+        """异步从后台守护进程拉取 /api/chart 写入内存缓存，不阻塞 UI 渲染循环。"""
+        norm_sym = symbol.strip().lower()
+        key = (norm_sym, period)
+        with self._lock:
+            if key in self._chart_inflight and not force_refresh:
+                return
+            self._chart_inflight.add(key)
+
+        threading.Thread(
+            target=self._fetch_chart_worker,
+            args=(norm_sym, period, force_refresh),
+            name=f"daemon-chart-{norm_sym}-{period.value}",
+            daemon=True,
+        ).start()
+
+    def update_runtime_settings_async(self, patch: dict[str, object]) -> None:
+        """异步向后台守护进程提交局部运行设置更新（如按键切像素风格）。"""
+        threading.Thread(
+            target=self._post_settings_async,
+            args=(dict(patch),),
+            name="daemon-settings-patch",
+            daemon=True,
+        ).start()
+
+    def _fetch_chart_worker(self, symbol: str, period: ChartPeriod, force_refresh: bool) -> None:
+        """拉取守护进程 /api/chart 并更新有界内存缓存。"""
+        key = (symbol, period)
+        query = urllib.parse.urlencode(
+            {
+                "symbol": symbol,
+                "period": period.value,
+                "force": "1" if force_refresh else "0",
+            }
+        )
+        url = f"{self._base_url}/api/chart?{query}"
+        request = urllib.request.Request(url, method="GET")
+        try:
+            with urllib.request.urlopen(request, timeout=max(4.0, self._timeout * 3.0)) as response:
+                if int(response.status) == 200:
+                    payload = json.loads(response.read().decode("utf-8"))
+                    if isinstance(payload, dict) and payload.get("ok"):
+                        chart_snap = deserialize_chart_snapshot(payload)
+                        with self._lock:
+                            self._charts[key] = chart_snap
+                            self._charts.move_to_end(key)
+                            while len(self._charts) > _MAX_CLIENT_CHART_CACHE:
+                                self._charts.popitem(last=False)
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+            _LOGGER.warning("向守护进程拉取走势图失败(%s %s): %s", symbol, period.value, str(exc))
+        finally:
+            with self._lock:
+                self._chart_inflight.discard(key)
+
+    def _post_settings_async(self, patch: dict[str, object]) -> None:
+        """向守护进程发送 POST /api/settings 更新设置。"""
+        url = f"{self._base_url}/api/settings"
+        raw_body = json.dumps(patch, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(url, data=raw_body, method="POST")
+        request.add_header("Content-Type", "application/json")
+        if self._write_pin:
+            request.add_header("X-Write-Pin", self._write_pin)
+        try:
+            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+                if int(response.status) == 200:
+                    payload = json.loads(response.read().decode("utf-8"))
+                    raw_settings = payload.get("runtime_settings") if isinstance(payload, dict) else None
+                    if isinstance(raw_settings, dict):
+                        with self._lock:
+                            self._settings = RuntimeSettings.from_dict(raw_settings)
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+            _LOGGER.warning("同步运行设置至守护进程失败: %s", str(exc))
+        finally:
+            self._wake_event.set()
+
+    def _poll_sparklines_and_stats_if_due(self) -> None:
+        """低频拉取列表迷你分时与缓存统计，避免加重本机轮询负担。"""
+        now_mono = time.monotonic()
+        if (now_mono - self._last_sparkline_poll) >= _SPARKLINE_POLL_SECONDS:
+            self._last_sparkline_poll = now_mono
+            url = f"{self._base_url}/api/sparklines"
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=self._timeout) as resp:
+                    if int(resp.status) == 200:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                        if isinstance(payload, dict) and payload.get("ok"):
+                            parsed = deserialize_sparklines(payload)
+                            with self._lock:
+                                self._sparklines = parsed
+            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError):
+                pass
+
+        if (now_mono - self._last_cache_stats_poll) >= _CACHE_STATS_POLL_SECONDS:
+            self._last_cache_stats_poll = now_mono
+            url = f"{self._base_url}/api/market-cache/stats"
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=self._timeout) as resp:
+                    if int(resp.status) == 200:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                        stats_node = payload.get("stats") if isinstance(payload, dict) else None
+                        if isinstance(stats_node, dict):
+                            stats = MarketCacheStats(
+                                db_path=str(stats_node.get("db_path", "")),
+                                db_size_bytes=int(stats_node.get("db_size_bytes", 0)),
+                                symbol_count=int(stats_node.get("symbol_count", 0)),
+                                kline_bar_count=int(stats_node.get("kline_bar_count", 0)),
+                                intraday_point_count=int(stats_node.get("intraday_point_count", 0)),
+                                cache_hit_count=int(stats_node.get("cache_hit_count", 0)),
+                                cache_miss_count=int(stats_node.get("cache_miss_count", 0)),
+                            )
+                            with self._lock:
+                                self._cache_stats = stats
+            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError):
+                pass
+
     def trigger_refresh_now(self) -> None:
         """异步通知后台守护进程立即拉取最新公网行情，不阻塞 UI 渲染循环。"""
         threading.Thread(
@@ -311,6 +607,7 @@ class DaemonSnapshotClient:
         while not self._stop_event.is_set():
             if self.probe_and_fetch_once():
                 consecutive_errors = 0
+                self._poll_sparklines_and_stats_if_due()
             else:
                 consecutive_errors += 1
                 if consecutive_errors >= 3:

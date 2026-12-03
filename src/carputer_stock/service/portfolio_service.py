@@ -68,6 +68,43 @@ SnapshotListener = Callable[[PortfolioSnapshot], None]
 LedgerStoreLike = LedgerStore | SqliteLedgerStore
 
 
+def _merge_quote_valuations(previous: Quote | None, incoming: Quote) -> Quote:
+    """切备源（如新浪）缺失估值字段时保留同交易日已有有效估值，价格与涨跌始终用最新源。"""
+    if previous is None:
+        return incoming
+
+    return Quote(
+        symbol=incoming.symbol,
+        name=incoming.name or previous.name,
+        last_price=incoming.last_price,
+        prev_close=incoming.prev_close,
+        open_price=incoming.open_price,
+        high_price=incoming.high_price,
+        low_price=incoming.low_price,
+        quote_time=incoming.quote_time,
+        source=incoming.source,
+        is_suspended=incoming.is_suspended,
+        pe_dynamic=incoming.pe_dynamic if incoming.pe_dynamic is not None else previous.pe_dynamic,
+        pe_static=incoming.pe_static if incoming.pe_static is not None else previous.pe_static,
+        pe_ttm=incoming.pe_ttm if incoming.pe_ttm is not None else previous.pe_ttm,
+        pb=incoming.pb if incoming.pb is not None else previous.pb,
+        total_market_cap=(
+            incoming.total_market_cap if incoming.total_market_cap is not None else previous.total_market_cap
+        ),
+        float_market_cap=(
+            incoming.float_market_cap if incoming.float_market_cap is not None else previous.float_market_cap
+        ),
+        turnover_rate=incoming.turnover_rate if incoming.turnover_rate is not None else previous.turnover_rate,
+        amplitude=incoming.amplitude if incoming.amplitude is not None else previous.amplitude,
+        volume_lots=incoming.volume_lots if incoming.volume_lots is not None else previous.volume_lots,
+        amount_wan=incoming.amount_wan if incoming.amount_wan is not None else previous.amount_wan,
+        limit_up_price=incoming.limit_up_price if incoming.limit_up_price is not None else previous.limit_up_price,
+        limit_down_price=(
+            incoming.limit_down_price if incoming.limit_down_price is not None else previous.limit_down_price
+        ),
+    )
+
+
 class PortfolioService:
     """线程安全的持仓管理与快照发布协调服务。
 
@@ -148,6 +185,41 @@ class PortfolioService:
     def get_metrics(self) -> MetricsSnapshot:
         """返回可观测指标快照。"""
         return self._metrics.snapshot()
+
+    def get_quote(self, raw_symbol: str) -> Quote | None:
+        """返回指定标准代码的最新实时行情与估值快照（零网络 IO）。"""
+        try:
+            symbol = normalize_symbol(raw_symbol)
+        except ValueError:
+            return None
+
+        with self._lock:
+            return self._quotes.get(symbol)
+
+    def get_position_avg_cost(self, raw_symbol: str) -> Decimal | None:
+        """若当前持有该标的，返回其移动加权平均成本价；未持仓返回 None。"""
+        try:
+            symbol = normalize_symbol(raw_symbol)
+        except ValueError:
+            return None
+
+        with self._lock:
+            for pos in self._ledger.positions:
+                if pos.symbol == symbol and pos.quantity > 0:
+                    return pos.avg_cost_price
+
+        return None
+
+    def get_symbol_display_name(self, raw_symbol: str) -> str:
+        """按实时行情 > 持仓 > 自选优先级返回标的中文简称。"""
+        try:
+            symbol = normalize_symbol(raw_symbol)
+        except ValueError:
+            return str(raw_symbol).strip()
+
+        with self._lock:
+            name_map = self._build_symbol_name_map_locked()
+            return name_map.get(symbol, symbol)
 
     def estimate_fee_for_input(
         self,
@@ -322,13 +394,15 @@ class PortfolioService:
             return self._ledger.runtime_settings
 
     def update_runtime_settings(self, raw_settings: dict[str, object]) -> Result[RuntimeSettings]:
-        """校验并更新运行策略设置，原子落盘后立即生效。"""
-        try:
-            new_settings = RuntimeSettings.from_dict(raw_settings)
-        except ValueError as exc:
-            return Result.failure("INVALID_RUNTIME_SETTINGS", str(exc))
-
+        """校验并更新运行策略设置（支持局部字段增量更新），原子落盘后立即生效。"""
         with self._lock:
+            merged_raw: dict[str, object] = dict(self._ledger.runtime_settings.to_dict())
+            merged_raw.update(raw_settings)
+            try:
+                new_settings = RuntimeSettings.from_dict(merged_raw)
+            except ValueError as exc:
+                return Result.failure("INVALID_RUNTIME_SETTINGS", str(exc))
+
             updated_ledger = deepcopy(self._ledger)
             updated_ledger.runtime_settings = new_settings
             updated_ledger.updated_at = self._clock().isoformat(timespec="seconds")
@@ -336,9 +410,10 @@ class PortfolioService:
 
         self._notify_listeners(snapshot)
         _LOGGER.info(
-            "已更新运行设置: poll=%ss idle=%ss backlight_takeover=%s",
+            "已更新运行设置: poll=%ss idle=%ss ui_style=%s backlight_takeover=%s",
             str(new_settings.trading_poll_seconds),
             str(new_settings.idle_poll_seconds),
+            new_settings.ui_style,
             str(new_settings.backlight_takeover),
         )
         return Result.success(new_settings)
@@ -838,11 +913,16 @@ class PortfolioService:
         source_name: str,
         health_state: SyncHealthState = SyncHealthState.HEALTHY,
     ) -> PortfolioSnapshot:
-        """接收后台行情服务拉取的新行情，保留历史有效价并发布新快照。"""
+        """接收后台行情服务拉取的新行情，保留同日有效估值字段并发布新快照。"""
         with self._lock:
             now_dt = self._clock()
-            self._quotes.update(new_quotes)
             did_rollover = self._rollover_if_needed_locked(now_dt)
+            if did_rollover:
+                self._quotes.clear()
+
+            for sym, incoming in new_quotes.items():
+                previous = self._quotes.get(sym)
+                self._quotes[sym] = _merge_quote_valuations(previous, incoming)
 
             # 若行情带来了更准确的股票中文名，顺手回填内存账本显示名
             name_updated = False

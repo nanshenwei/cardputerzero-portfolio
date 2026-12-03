@@ -13,6 +13,8 @@ from typing import Callable
 
 from carputer_stock.config import AppConfig, load_app_config
 from carputer_stock.domain.models import PortfolioSnapshot, RuntimeSettings
+from carputer_stock.infra.chart_provider import EastMoneyChartProvider, TencentChartProvider
+from carputer_stock.infra.market_cache_store import SqliteMarketCacheStore
 from carputer_stock.infra.observability import MetricsRegistry, MetricsSnapshot, configure_logging, get_logger
 from carputer_stock.infra.ocr_provider import OpenAICompatibleVisionOcrProvider
 from carputer_stock.infra.quote_provider import SinaQuoteProvider, TencentQuoteProvider
@@ -21,6 +23,7 @@ from carputer_stock.platform.hardware import DeviceTelemetry, PlatformBackend
 from carputer_stock.platform.linux_zero import LinuxZeroPlatformBackend
 from carputer_stock.platform.simulator import TerminalPlatformBackend
 from carputer_stock.service.daemon_client import DaemonSnapshotClient
+from carputer_stock.service.market_chart_service import MarketChartService
 from carputer_stock.service.market_sync_service import MarketSyncService
 from carputer_stock.service.portfolio_service import PortfolioService
 from carputer_stock.ui.controller import UiController
@@ -122,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
     daemon_arg = str(args.daemon_url).strip()
     if backend is not None and daemon_arg.lower() != "none":
         probe_url = f"http://127.0.0.1:{web_port}" if daemon_arg.lower() == "auto" else daemon_arg
-        candidate = DaemonSnapshotClient(base_url=probe_url)
+        candidate = DaemonSnapshotClient(base_url=probe_url, write_pin=config.write_pin)
         if candidate.probe_and_fetch_once():
             daemon_client = candidate
             _LOGGER.info("已附着常驻后台守护进程(%s)，前台仅负责屏幕显示与按键交互", probe_url)
@@ -178,6 +181,17 @@ def main(argv: list[str] | None = None) -> int:
         idle_poll_seconds=config.idle_poll_seconds,
         max_backoff_seconds=config.max_backoff_seconds,
     )
+    market_cache_store = SqliteMarketCacheStore(db_path=config.market_cache_db_path)
+    chart_providers = [
+        TencentChartProvider(timeout_seconds=max(5.0, config.http_timeout_seconds), metrics=metrics),
+        EastMoneyChartProvider(timeout_seconds=max(5.0, config.http_timeout_seconds), metrics=metrics),
+    ]
+    market_chart = MarketChartService(
+        cache_store=market_cache_store,
+        providers=chart_providers,
+        portfolio_service=portfolio_service,
+        metrics=metrics,
+    )
     web_server = StockWebServer(
         host=config.web_host,
         port=web_port,
@@ -185,10 +199,12 @@ def main(argv: list[str] | None = None) -> int:
         metrics=metrics,
         write_pin=config.write_pin,
         refresh_trigger=market_sync.trigger_refresh_now,
+        chart_service=market_chart,
     )
 
     try:
         market_sync.start()
+        market_chart.start()
         web_server.start()
         last_render_key: object = None
 
@@ -213,6 +229,7 @@ def main(argv: list[str] | None = None) -> int:
         if backend is not None:
             backend.close()
         web_server.stop()
+        market_chart.stop()
         market_sync.stop()
 
     return 0

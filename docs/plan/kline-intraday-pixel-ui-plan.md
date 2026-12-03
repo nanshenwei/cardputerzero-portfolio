@@ -355,10 +355,10 @@ CREATE TABLE IF NOT EXISTS kline_meta (
 - [x] **阶段验证**：Mac 本机单元测试 49/49 通过，覆盖估值解析（含亏损负 PE、ETF、截断报文）、OCHL 解析、盘后定价点过滤、SQLite 增量读写/除权跳变检测/裁剪/损坏自愈、MA 计算与实时末根融合
 
 ### Phase 5.2：图表协调服务 + 守护进程 API + 薄客户端异步拉取（服务层打通）
-- [ ] `service/market_chart_service.py`：实现二级缓存（内存 LRU + SQLite）、交易时段感知 TTL（盘后零请求）、主备切换退避、实时 `Quote` 融合、温和后台 Sparkline 预热与 `MetricsRegistry` 缓存命中计数
-- [ ] `service/portfolio_service.py` & `web/server.py`：挂载 `MarketChartService`，新增 `/api/chart`、`/api/sparklines`、`/api/market-cache/stats`、`/api/market-cache/clear`，并透传新估值字段与设置项
-- [ ] `service/daemon_client.py` & `__main__.py`：薄客户端新增非阻塞异步图表与 Sparkline 拉取缓存，确保渲染帧零阻塞；兼容独立运行与守护附着双模式
-- [ ] **阶段验证**：无套接字 Web API 集成测试 + 并发线程安全/盘后零网络命中测试
+- [x] `service/market_chart_service.py`：实现二级缓存（内存 LRU + SQLite）、交易时段感知 TTL（盘后零请求）、主备切换退避、实时 `Quote` 融合、温和后台 Sparkline 预热与 `MetricsRegistry` 缓存命中计数
+- [x] `service/portfolio_service.py` & `web/server.py`：挂载 `MarketChartService`，新增 `/api/chart`、`/api/sparklines`、`/api/market-cache/stats`、`/api/market-cache/clear`，并透传新估值字段与设置项（含同日切备源估值保活与局部设置增量合并）
+- [x] `service/daemon_client.py` & `__main__.py`：薄客户端新增非阻塞异步图表与 Sparkline 拉取缓存，确保渲染帧零阻塞；兼容独立运行与守护附着双模式
+- [x] **阶段验证**：50/50 单元测试与无套接字 Web API 集成测试全部通过，覆盖盘后零请求命中、主备源切换、估值保活、PIN 校验清空缓存与 Daemon 反序列化往返
 
 ### Phase 5.3：双风格像素主题（`terminal` / `pixel`）+ 320×170 图表渲染器与 UI 交互升级（LCD 端）
 - [ ] `ui/theme.py` & `ui/pixel_font.py`：落地 `terminal` / `pixel` 双主题色板、1-bit 点阵光栅化缓存与 Fusion Pixel 字体加载/回退机制（准备开源字体资源与许可证文件）
