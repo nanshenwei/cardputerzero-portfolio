@@ -119,8 +119,8 @@ class SqliteLedgerStore:
             _LOGGER.warning("无可用 SQLite 备份，回退为空账本")
             return PortfolioLedger()
 
-    def save(self, ledger: PortfolioLedger) -> None:
-        """仅更新热状态（account/positions/watchlist/settings/fee_profile），不重写历史流水表。"""
+    def save(self, ledger: PortfolioLedger, *, rollover_from: PortfolioLedger | None = None) -> None:
+        """保存热状态；若本次提交同时切日，旧日清仓明细与新状态在同一事务内落盘。"""
         self._maybe_create_daily_backup()
         self._ensure_schema()
         hot_payload = self._serialize_hot_state(ledger)
@@ -128,6 +128,9 @@ class SqliteLedgerStore:
         try:
             with self._connect(self._db_path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                if rollover_from is not None:
+                    closed = [position for position in rollover_from.positions if position.quantity == 0]
+                    self._insert_cleared_positions(conn, closed, rollover_from.trading_date)
                 self._upsert_hot_state(conn, hot_payload)
                 conn.commit()
         except (OSError, sqlite3.Error) as exc:
@@ -397,20 +400,29 @@ class SqliteLedgerStore:
         self._ensure_schema()
         with self._connect(self._db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            for pos in positions:
-                conn.execute(
-                    "INSERT INTO archived_positions(cleared_date, symbol, name, security_type, "
-                    "avg_cost_price, realized_pnl_cum) VALUES(?, ?, ?, ?, ?, ?)",
-                    (
-                        cleared_date,
-                        pos.symbol,
-                        pos.name,
-                        pos.security_type.value,
-                        str(pos.avg_cost_price),
-                        str(pos.realized_pnl_cum),
-                    ),
-                )
+            self._insert_cleared_positions(conn, positions, cleared_date)
             conn.commit()
+
+    def _insert_cleared_positions(
+        self,
+        conn: sqlite3.Connection,
+        positions: Sequence[PositionRecord],
+        cleared_date: str,
+    ) -> None:
+        """使用调用方事务保存清仓明细。"""
+        for pos in positions:
+            conn.execute(
+                "INSERT INTO archived_positions(cleared_date, symbol, name, security_type, "
+                "avg_cost_price, realized_pnl_cum) VALUES(?, ?, ?, ?, ?, ?)",
+                (
+                    cleared_date,
+                    pos.symbol,
+                    pos.name,
+                    pos.security_type.value,
+                    str(pos.avg_cost_price),
+                    str(pos.realized_pnl_cum),
+                ),
+            )
 
     def load_all_trades_and_archived(
         self,

@@ -997,7 +997,15 @@ class PortfolioService:
 
     def _commit_ledger_locked(self, updated_ledger: PortfolioLedger) -> PortfolioSnapshot:
         """在持锁状态下先原子落盘，成功后更新内存账本与缓存快照。"""
-        self._store.save(updated_ledger)
+        advanced_day = bool(self._ledger.trading_date and self._ledger.trading_date < updated_ledger.trading_date)
+        if advanced_day and isinstance(self._store, SqliteLedgerStore):
+            # 校准先于新日首轮行情到达时，也须一次性归档原日零股明细。
+            updated_ledger.trade_history = []
+            self._store.save(updated_ledger, rollover_from=self._ledger)
+        else:
+            self._store.save(updated_ledger)
+        if advanced_day:
+            self._quotes.clear()
         self._ledger = updated_ledger
         self._cached_snapshot = self._rebuild_snapshot_locked()
         return self._cached_snapshot

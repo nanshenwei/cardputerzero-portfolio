@@ -596,6 +596,62 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
             # (21.880 - 20.96) * 1900 - 30.16 = 1748.00 - 30.16 = 1717.84
             self.assertEqual(snap.daily_pnl, Decimal("1717.84"))
 
+    def test_calibration_keeps_day_close_until_atomic_rollover(self) -> None:
+        """清仓后反复校准/重启不丢昨仓与已实现；次日首个请求若是校准，只归档一次。"""
+        from carputer_stock.infra.sqlite_store import SqliteLedgerStore
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            store = SqliteLedgerStore(root / "ledger.db", root / "backups")
+            now = datetime(2026, 11, 26, 13, 0, tzinfo=CHINA_TZ)
+            service = PortfolioService(store, MetricsRegistry(), clock=lambda: now)
+            position = {"symbol": "600000", "quantity": 100, "avg_cost_price": "8"}
+            self.assertTrue(service.calibrate_snapshot("1000", "0", [position]).ok)
+            quotes = {"sh600000": Quote("sh600000", "测试股", Decimal("9"), Decimal("10"))}
+            service.update_quotes(quotes, "test")
+            self.assertTrue(service.record_trade("600000", "SELL", 100, "9", fee_override_raw="2").ok)
+            for rows in ([], [{"symbol": "600000", "quantity": 0}], []):
+                self.assertTrue(service.calibrate_snapshot("1898", "0", rows).ok)
+                service = PortfolioService(store, MetricsRegistry(), clock=lambda: now)
+                snap = service.update_quotes(quotes, "test")
+                self.assertEqual(snap.daily_pnl, Decimal("-102"))
+                self.assertEqual(snap.total_realized_pnl, Decimal("98"))
+                self.assertFalse(snap.positions)
+                self.assertIn("sh600000", service.get_tracked_symbols())
+                self.assertEqual(len(store.load().intraday_trades), 1)
+
+            now = datetime(2026, 11, 27, 9, 0, tzinfo=CHINA_TZ)
+            for _ in range(2):
+                self.assertTrue(service.calibrate_snapshot("1898", "0", []).ok)
+                service = PortfolioService(store, MetricsRegistry(), clock=lambda: now)
+                self.assertEqual(service.get_snapshot().daily_pnl, Decimal("0"))
+                self.assertEqual(service.get_snapshot().total_realized_pnl, Decimal("98"))
+            ledger = store.load()
+            trades, archived = store.load_all_trades_and_archived(ledger)
+            self.assertFalse(ledger.positions)
+            self.assertEqual(len(trades), 1)
+            self.assertEqual([(day, pos.symbol) for day, pos in archived], [("2026-11-26", "sh600000")])
+
+    def test_calibrate_intraday_round_trip_and_rebuy(self) -> None:
+        """日内买入又卖清时昨仓为零；校准后重新买入同标的不重复持仓或累计落袋。"""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            store = LedgerStore(root / "ledger.json", root / "backups")
+            now = datetime(2026, 11, 26, 13, 0, tzinfo=CHINA_TZ)
+            service = PortfolioService(store, MetricsRegistry(), clock=lambda: now)
+            self.assertTrue(service.calibrate_snapshot("2000", "0", []).ok)
+            self.assertTrue(service.record_trade("600000", "BUY", 100, "8", fee_override_raw="1").ok)
+            self.assertTrue(service.record_trade("600000", "SELL", 100, "9", fee_override_raw="1").ok)
+            self.assertTrue(service.calibrate_snapshot("2098", "0", []).ok)
+            self.assertEqual(service.get_snapshot().daily_pnl, Decimal("98"))
+            self.assertTrue(service.record_trade("600000", "BUY", 100, "9", fee_override_raw="0").ok)
+            rows = [{"symbol": "600000", "quantity": 100, "avg_cost_price": "9"}]
+            self.assertTrue(service.calibrate_snapshot("1198", "0", rows).ok)
+            ledger = store.load()
+            self.assertEqual([(pos.quantity, pos.prev_close_quantity) for pos in ledger.positions], [(100, 0)])
+            self.assertEqual(service.get_snapshot().total_realized_pnl, Decimal("98"))
+            self.assertEqual(service.get_snapshot().daily_pnl, Decimal("98"))
+
     def test_evdev_read_skips_syn_msc_and_keyup_without_spurious_none(self) -> None:
         """验证单次按键伴随的 EV_MSC/EV_SYN/松键事件会在内部跳过，不阻塞连按响应。"""
         import os

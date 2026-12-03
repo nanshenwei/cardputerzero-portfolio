@@ -391,7 +391,7 @@ def calibrate_ledger_snapshot(
     """按用户核对后的持仓与资金快照批量校准账本。
 
     说明：校准会保留匹配代码已有的 realized_pnl_cum（除非显式传入覆盖），
-    且默认将新持仓的 prev_close_quantity 对齐到当前 quantity（用于首次初始化当日基准）。
+    当日已清仓记录保留至下一交易日归档；新持仓默认以当前数量初始化昨仓。
 
     Args:
         ledger: 当前账本（不修改原对象）。
@@ -412,6 +412,8 @@ def calibrate_ledger_snapshot(
         raise ValueError("昨日收盘总资产不能为负数")
 
     updated = deepcopy(ledger)
+    local_dt = _to_china_dt(current_time)
+    rollover_trading_day_if_needed(updated, {}, local_dt)
     existing_map = {position.symbol: position for position in updated.positions}
 
     new_positions: list[PositionRecord] = []
@@ -479,7 +481,11 @@ def calibrate_ledger_snapshot(
             )
         )
 
-    local_dt = _to_china_dt(current_time)
+    # 校准表只描述当前持有的证券。卖清记录仍承载当天买卖净额、昨仓及累计已实现盈亏。
+    held_symbols = {position.symbol for position in new_positions}
+    new_positions.extend(
+        position for position in updated.positions if position.quantity == 0 and position.symbol not in held_symbols
+    )
     updated.account = AccountState(
         cash_available=_q_money(cash_available),
         cash_frozen=_q_money(cash_frozen),
@@ -493,7 +499,6 @@ def calibrate_ledger_snapshot(
         nav_shares=updated.account.nav_shares,
     )
     updated.positions = new_positions
-    updated.trading_date = resolve_effective_trading_date(local_dt).isoformat()
     updated.updated_at = local_dt.isoformat(timespec="seconds")
     return updated
 
