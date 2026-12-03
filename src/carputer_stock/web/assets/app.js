@@ -322,6 +322,9 @@ function switchWorkspace(wsName) {
     return;
   }
   activeWorkspace = wsName;
+    if (window.location.hash !== "#" + wsName) {
+        window.history.replaceState(window.history.state, "", "#" + wsName);
+    }
   document.querySelectorAll(".workspace").forEach((el) => {
     el.classList.toggle("active", el.id === `ws-${wsName}`);
   });
@@ -1095,6 +1098,9 @@ function initGlobalInteractions() {
 syncChartViewControls();
 initOcrPasteAndDrop();
 initGlobalInteractions();
+if (window.location.hash) {
+    switchWorkspace(window.location.hash.slice(1));
+}
 loadHealth();
 loadLedger();
 loadMonitorConfig();
