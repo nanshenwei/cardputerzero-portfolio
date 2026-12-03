@@ -9,6 +9,7 @@
 """
 
 from bisect import bisect_left, bisect_right
+from collections.abc import Callable
 from decimal import Decimal
 
 from carputer_stock.domain.indicators import (
@@ -475,6 +476,46 @@ def _intraday_time_label(slot: int, start_edge: bool) -> str:
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
+def _draw_intraday_percent_axis(
+    draw: object,
+    low: Decimal,
+    high: Decimal,
+    prev_close: Decimal,
+    price_y: Callable[[Decimal], int],
+    theme: ThemePalette,
+    font: object,
+    is_pixel: bool,
+) -> int:
+    """用价格轴的坐标画昨收涨跌幅刻度，返回曲线和量柱共用的左边界。"""
+    left, _, right, _ = _CHART_BOX
+    if prev_close <= ZERO:
+        return left
+
+    # 优先标出昨收，再排上下限及四分位刻度，避免小屏上的标签相互覆盖。
+    candidates = [prev_close] if low <= prev_close <= high else []
+    candidates.extend((high, low))
+    candidates.extend(low + (high - low) * step / 4 for step in (2, 1, 3))
+    percent_span = (high - low) * 100 / prev_close
+    digits = 3 if percent_span < Decimal("0.05") else 2
+    ticks: list[tuple[int, str, Decimal]] = []
+    for price in candidates:
+        y = price_y(price)
+        if any(abs(y - placed_y) < 12 for placed_y, _, _ in ticks):
+            continue
+        change = (price - prev_close) * 100 / prev_close
+        label = f"{change:+.{digits}f}%" if change else "0%"
+        ticks.append((y, label, change))
+
+    label_right = 2 + max(measure_width(draw, label, font) for _, label, _ in ticks)
+    plot_left = label_right + 4
+    for y, label, change in ticks:
+        color = direction_rgb(change, theme)
+        draw_right_aligned(draw, label_right, y - 5, label, color, font, is_pixel=is_pixel)
+        grid_color = theme.border_rgb if change else theme.faint_rgb
+        draw_dotted_hline(draw, plot_left, right, y, grid_color, step=3)
+    return plot_left
+
+
 def _draw_intraday_plot(
     draw: object,
     width: int,
@@ -489,7 +530,7 @@ def _draw_intraday_plot(
 ) -> str:
     """按可见交易时段绘制价格、均价、完整历史算出的 MA 与量柱，返回窗口时间标签。"""
     x0, y0, x1, y1 = _CHART_BOX
-    vx0, vy0, _, vy1 = _VOL_BOX
+    _, vy0, _, vy1 = _VOL_BOX
     all_points = chart.intraday_points
     slots = []
     for index, point in enumerate(all_points):
@@ -529,7 +570,6 @@ def _draw_intraday_plot(
     else:
         lo_val, hi_val = compute_symmetric_price_bounds(price_vals, prev_close)
     span = float(hi_val - lo_val) or 1.0
-    chart_w = max(1, x1 - x0)
     chart_h = max(1, y1 - y0)
 
     def _to_y(val: Decimal) -> int:
@@ -540,10 +580,8 @@ def _draw_intraday_plot(
     def _to_x(slot: int) -> int:
         return x0 + round((slot - window_start) * chart_w / viewport.minutes)
 
-    draw_dotted_hline(draw, x0, x1, y0, theme.border_rgb, step=3)
-    if lo_val <= prev_close <= hi_val:
-        draw_dotted_hline(draw, x0, x1, _to_y(prev_close), theme.faint_rgb, step=3)
-    draw_dotted_hline(draw, x0, x1, y1, theme.border_rgb, step=3)
+    x0 = _draw_intraday_percent_axis(draw, lo_val, hi_val, chart.prev_close, _to_y, theme, fonts["num_tiny"], is_pixel)
+    chart_w = max(1, x1 - x0)
     lunch_slot = A_SHARE_INTRADAY_MAX_SLOT // 2
     if window_start < lunch_slot < window_end:
         draw_dotted_vline(draw, _to_x(lunch_slot), y0, y1, theme.border_rgb, step=4)

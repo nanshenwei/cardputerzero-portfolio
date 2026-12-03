@@ -902,13 +902,45 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
             "sh600000", "示例", ChartPeriod.INTRADAY, "2026-12-03", Decimal(20),
             intraday_points=points, ma20=(None, Decimal(14), Decimal(13)),
         )
-        with patch("carputer_stock.ui.chart_renderer._draw_right_price_axis") as axis:
+        font = Mock()
+        font.getbbox.return_value = (0, 0, 35, 10)
+        with (
+            patch("carputer_stock.ui.chart_renderer._draw_right_price_axis") as axis,
+            patch("carputer_stock.ui.chart_renderer.draw_right_aligned") as tick_labels,
+        ):
             for show_ma, expected_high in ((True, Decimal("14.2")), (False, Decimal("11.05"))):
+                tick_labels.reset_mock()
                 label = _draw_intraday_plot(
-                    Mock(), 320, chart, False, show_ma, None, CN_THEME, {}, True, IntradayViewport(4),
+                    Mock(), 320, chart, False, show_ma, None, CN_THEME, {"num_tiny": font}, True, IntradayViewport(4),
                 )
                 self.assertEqual(label, "13:00-13:15")
                 self.assertEqual(axis.call_args.kwargs["hi_val"], expected_high)
+                expected_percent = (expected_high / chart.prev_close - 1) * 100
+                labels = [call.args[3] for call in tick_labels.call_args_list]
+                self.assertIn(f"{expected_percent:+.2f}%", labels)
+                self.assertNotIn("0%", labels)
+
+    def test_intraday_percent_axis_prioritizes_zero_and_requires_prev_close(self) -> None:
+        """跨昨收时画出正负刻度及唯一零线；扩大查看缺少昨收的数据时不伪造涨跌幅。"""
+        from unittest.mock import Mock, patch
+
+        from carputer_stock.ui.chart_renderer import _draw_intraday_percent_axis
+        from carputer_stock.ui.theme import CN_THEME
+
+        font = Mock()
+        font.getbbox.return_value = (0, 0, 30, 10)
+
+        def price_y(price: Decimal) -> int:
+            return 49 + int((102 - price) * 18)
+
+        with patch("carputer_stock.ui.chart_renderer.draw_right_aligned") as labels:
+            values = (Decimal(98), Decimal(102))
+            _draw_intraday_percent_axis(Mock(), *values, Decimal(100), price_y, CN_THEME, font, True)
+            ticks = {call.args[3]: call.args[2] + 5 for call in labels.call_args_list}
+            self.assertEqual(ticks, {"+2.00%": 49, "+1.00%": 67, "0%": 85, "-1.00%": 103, "-2.00%": 121})
+            labels.reset_mock()
+            _draw_intraday_percent_axis(Mock(), *values, Decimal(0), price_y, CN_THEME, font, True)
+            labels.assert_not_called()
 
     def test_kline_period_priority_and_zero_zoom_pan_rendering(self) -> None:
         """验证周期优先级顺序、Zero 组合键/单键映射、K 线缩放平移边界及双风格渲染。"""
