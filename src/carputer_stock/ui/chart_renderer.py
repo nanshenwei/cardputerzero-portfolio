@@ -476,7 +476,7 @@ def _intraday_time_label(slot: int, start_edge: bool) -> str:
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
-def _draw_intraday_percent_axis(
+def _draw_intraday_grid(
     draw: object,
     low: Decimal,
     high: Decimal,
@@ -485,35 +485,36 @@ def _draw_intraday_percent_axis(
     theme: ThemePalette,
     font: object,
     is_pixel: bool,
-) -> int:
-    """用价格轴的坐标画昨收涨跌幅刻度，返回曲线和量柱共用的左边界。"""
+) -> tuple[int, list[tuple[Decimal, int]]]:
+    """绘制横向网格与左轴百分比，并返回绘图区左沿和右侧价格轴共用的价位与像素坐标。"""
     left, _, right, _ = _CHART_BOX
-    if prev_close <= ZERO:
-        return left
-
-    # 优先标出昨收，再排上下限及四分位刻度，避免小屏上的标签相互覆盖。
-    candidates = [prev_close] if low <= prev_close <= high else []
+    candidates = [prev_close] if ZERO < prev_close and low <= prev_close <= high else []
     candidates.extend((high, low))
     candidates.extend(low + (high - low) * step / 4 for step in (2, 1, 3))
-    percent_span = (high - low) * 100 / prev_close
-    digits = 3 if percent_span < Decimal("0.05") else 2
-    ticks: list[tuple[int, str, Decimal]] = []
+
+    ticks: list[tuple[Decimal, int]] = []
+    percent_labels: list[tuple[int, str, Decimal]] = []
+    digits = 3 if (high - low) * 100 < Decimal("0.05") * prev_close else 2
     for price in candidates:
         y = price_y(price)
-        if any(abs(y - placed_y) < 12 for placed_y, _, _ in ticks):
+        if any(abs(y - placed_y) < 12 for _, placed_y in ticks):
             continue
-        change = (price - prev_close) * 100 / prev_close
-        label = f"{change:+.{digits}f}%" if change else "0%"
-        ticks.append((y, label, change))
+        ticks.append((price, y))
+        if prev_close > ZERO:
+            change = (price - prev_close) * 100 / prev_close
+            label = f"{change:+.{digits}f}%" if change else "0%"
+            percent_labels.append((y, label, change))
 
-    label_right = 2 + max(measure_width(draw, label, font) for _, label, _ in ticks)
-    plot_left = label_right + 4
-    for y, label, change in ticks:
-        color = direction_rgb(change, theme)
-        draw_right_aligned(draw, label_right, y - 5, label, color, font, is_pixel=is_pixel)
-        grid_color = theme.border_rgb if change else theme.faint_rgb
-        draw_dotted_hline(draw, plot_left, right, y, grid_color, step=3)
-    return plot_left
+    if percent_labels:
+        label_right = 2 + max(measure_width(draw, label, font) for _, label, _ in percent_labels)
+        left = label_right + 4
+        for y, label, change in percent_labels:
+            draw_right_aligned(draw, label_right, y - 5, label, direction_rgb(change, theme), font, is_pixel=is_pixel)
+
+    for price, y in ticks:
+        grid_color = theme.faint_rgb if price == prev_close else theme.border_rgb
+        draw_dotted_hline(draw, left, right, y, grid_color, step=3)
+    return left, ticks
 
 
 def _draw_intraday_plot(
@@ -580,7 +581,9 @@ def _draw_intraday_plot(
     def _to_x(slot: int) -> int:
         return x0 + round((slot - window_start) * chart_w / viewport.minutes)
 
-    x0 = _draw_intraday_percent_axis(draw, lo_val, hi_val, chart.prev_close, _to_y, theme, fonts["num_tiny"], is_pixel)
+    x0, grid_ticks = _draw_intraday_grid(
+        draw, lo_val, hi_val, chart.prev_close, _to_y, theme, fonts["num_tiny"], is_pixel,
+    )
     chart_w = max(1, x1 - x0)
     lunch_slot = A_SHARE_INTRADAY_MAX_SLOT // 2
     if window_start < lunch_slot < window_end:
@@ -632,7 +635,7 @@ def _draw_intraday_plot(
             draw.line((bar_x, vy1 - bar_h, bar_x, vy1), fill=_half_rgb(v_col), width=1)  # type: ignore[attr-defined]
             prev_pt_price = pt.price
 
-    # 右侧价格轴：高/低标签 + 横穿虚线 + 现价实心胶囊
+    # 分时右轴逐线标价，末点由独立色块和水平参考线标出。
     last_y = _to_y(last_price)
     _draw_right_price_axis(
         draw=draw,
@@ -646,7 +649,7 @@ def _draw_intraday_plot(
         last_val=last_price,
         last_y=last_y,
         last_col=direction_rgb(last_price - prev_close, theme),
-        precise_prices=bool(viewport.level),
+        grid_ticks=grid_ticks,
         is_etf=is_etf,
         theme=theme,
         fonts=fonts,
@@ -814,24 +817,28 @@ def _draw_right_price_axis(
     theme: ThemePalette,
     fonts: dict[str, object],
     is_pixel: bool,
-    precise_prices: bool = False,
+    grid_ticks: list[tuple[Decimal, int]] | None = None,
 ) -> None:
-    """绘制右侧 50px 价格轴（高/低避让标 + 横穿虚线 + 实心现价块）。"""
-    format_price = _format_price if precise_prices else _format_axis_price
+    """分时逐条标注网格价格；K 线使用高低参考价。两者均单独标出可见末价。"""
     axis_x = x1 + 4
-    for val, vy in ((hi_val, y0), (lo_val, y1)):
-        if abs(vy - last_y) > 12:
-            draw_text(
-                draw,
-                (axis_x, max(y0 - 4, vy - 5)),
-                format_price(val, is_etf),
-                fill=theme.muted_rgb,
-                font=fonts["num_tiny"],
-                is_pixel=is_pixel,
-            )
-
-    draw_dotted_hline(draw, x0, x1, last_y, last_col, step=3)
     tag_top = max(y0 - 2, min(y1 - 10, last_y - 6))
+    if grid_ticks is None:
+        format_price = _format_axis_price
+        ticks = [(price, y) for price, y in ((hi_val, y0), (lo_val, y1)) if abs(y - last_y) > 12]
+    else:
+        format_price = _format_price
+        ticks = grid_ticks
+        # 右轴与量柱区相邻；色块与刻度冲突时移至量柱右侧，参考虚线仍在实际价位。
+        if any(abs(y - last_y) <= 12 for _, y in ticks):
+            tag_top = _VOL_BOX[3] - 11
+
+    for price, y in ticks:
+        label_top = y - 5 if grid_ticks is not None else max(y0 - 4, y - 5)
+        draw_text(
+            draw, (axis_x, label_top), format_price(price, is_etf),
+            fill=theme.muted_rgb, font=fonts["num_tiny"], is_pixel=is_pixel,
+        )
+    draw_dotted_hline(draw, x0, x1, last_y, last_col, step=3)
     tag_box = (x1 + 2, tag_top, width - 2, tag_top + 12)
     draw_pill(draw, tag_box, fill=last_col, is_pixel=is_pixel, radius=2)
     draw_centered_text(

@@ -924,7 +924,7 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
         """跨昨收时画出正负刻度及唯一零线；扩大查看缺少昨收的数据时不伪造涨跌幅。"""
         from unittest.mock import Mock, patch
 
-        from carputer_stock.ui.chart_renderer import _draw_intraday_percent_axis
+        from carputer_stock.ui.chart_renderer import _draw_intraday_grid
         from carputer_stock.ui.theme import CN_THEME
 
         font = Mock()
@@ -935,12 +935,35 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
 
         with patch("carputer_stock.ui.chart_renderer.draw_right_aligned") as labels:
             values = (Decimal(98), Decimal(102))
-            _draw_intraday_percent_axis(Mock(), *values, Decimal(100), price_y, CN_THEME, font, True)
+            _, prices = _draw_intraday_grid(Mock(), *values, Decimal(100), price_y, CN_THEME, font, True)
             ticks = {call.args[3]: call.args[2] + 5 for call in labels.call_args_list}
             self.assertEqual(ticks, {"+2.00%": 49, "+1.00%": 67, "0%": 85, "-1.00%": 103, "-2.00%": 121})
+            self.assertEqual({y for _, y in prices}, set(ticks.values()))
             labels.reset_mock()
-            _draw_intraday_percent_axis(Mock(), *values, Decimal(0), price_y, CN_THEME, font, True)
+            _, prices_without_close = _draw_intraday_grid(Mock(), *values, Decimal(0), price_y, CN_THEME, font, True)
+            self.assertEqual(sorted(prices_without_close), sorted(prices))
             labels.assert_not_called()
+
+    def test_intraday_price_labels_survive_last_price_overlap(self) -> None:
+        """现价靠近底线时，右轴仍逐条标注分时网格；ETF 用三位小数。"""
+        from unittest.mock import Mock, patch
+
+        from carputer_stock.ui import chart_renderer
+        from carputer_stock.ui.theme import CN_THEME
+
+        ticks = [(Decimal("14.460") - Decimal("0.035") * step, 49 + step * 18) for step in range(5)]
+        with (
+            patch.object(chart_renderer, "draw_text") as price_labels,
+            patch.object(chart_renderer, "draw_centered_text") as marker,
+        ):
+            chart_renderer._draw_right_price_axis(
+                Mock(), 320, 38, 266, 49, 123, ticks[0][0], ticks[-1][0], Decimal("14.321"),
+                120, CN_THEME.up_rgb, True, CN_THEME, {"num_tiny": object()}, True, grid_ticks=ticks,
+            )
+        drawn = [(call.args[2], call.args[1][1] + 5) for call in price_labels.call_args_list]
+        self.assertEqual(drawn, [(f"{price:.3f}", y) for price, y in ticks])
+        self.assertGreater(marker.call_args.args[1][1], 123)
+        self.assertEqual(marker.call_args.args[2], "14.321")
 
     def test_kline_period_priority_and_zero_zoom_pan_rendering(self) -> None:
         """验证周期优先级顺序、Zero 组合键/单键映射、K 线缩放平移边界及双风格渲染。"""
