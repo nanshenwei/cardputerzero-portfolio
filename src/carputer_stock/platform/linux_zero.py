@@ -57,7 +57,8 @@ _EVDEV_BASE_KEY_MAP: dict[int, KeyAction] = {
 # 页面直达: 1(2)总览 2(3)持仓 3(4)自选 4(5)状态
 # 持仓排序直达: 5(6)市值 6(7)日盈额 7(8)涨跌% 8(9)持仓额 9(10)持仓%
 # 导航: W(17)/F(33)/K(37)上, S(31)/X(45)/J(36)下, A(30)/Z(44)左, D(32)/C(46)右, Space(57)确认
-# 功能: G(34)切自选组, O(24)表头排序聚焦, I(23)反转排序, H(35)/P(25)脱敏, R(19)刷新, B(48)背光
+# 功能: G(34)切自选组, O(24)表头排序聚焦, I(23)反转排序, H(35)/P(25)脱敏, R(19)刷新, B(48)背光,
+#       M(50)开关均线成本线, V(47)切持仓列表视图, T(20)切像素风格
 _NAV_DIRECT_KEY_MAP: dict[int, KeyAction] = {
     2: KeyAction.JUMP_HOME,
     3: KeyAction.JUMP_POSITIONS,
@@ -86,6 +87,9 @@ _NAV_DIRECT_KEY_MAP: dict[int, KeyAction] = {
     25: KeyAction.TOGGLE_PRIVACY,
     19: KeyAction.REFRESH,
     48: KeyAction.CYCLE_BACKLIGHT,
+    50: KeyAction.TOGGLE_MA,
+    47: KeyAction.TOGGLE_LIST_STYLE,
+    20: KeyAction.TOGGLE_UI_STYLE,
 }
 
 
@@ -215,6 +219,20 @@ class EscHoldTracker:
             return KeyAction.QUIT
 
         return None
+
+    def hold_progress(self, now_monotonic: float, show_delay_seconds: float = 0.2) -> float | None:
+        """返回长按 ESC 退出倒计时进度（0.0~1.0）；短按防抖期内返回 None。"""
+        if self._pressed_at is None:
+            return None
+
+        elapsed = max(0.0, now_monotonic - self._pressed_at)
+        if elapsed < show_delay_seconds:
+            return None
+
+        if self._hold_seconds <= 0:
+            return 1.0
+
+        return min(1.0, elapsed / self._hold_seconds)
 
 
 class _MappedFramebuffer:
@@ -439,6 +457,10 @@ class LinuxZeroPlatformBackend(PlatformBackend):
         self._telemetry_cached_at = now_mono
         self._telemetry_cached_port = web_port
         return telemetry
+
+    def get_esc_hold_progress(self) -> float | None:
+        """返回长按 ESC 的实时退出进度条比例，供底部像素进度条渲染。"""
+        return self._esc_tracker.hold_progress(time.monotonic())
 
     def close(self) -> None:
         """释放 framebuffer 映射、键盘描述符与终端回退后端。"""

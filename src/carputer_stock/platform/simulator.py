@@ -68,6 +68,12 @@ _SINGLE_CHAR_KEY_MAP: dict[str, KeyAction] = {
     "P": KeyAction.TOGGLE_PRIVACY,
     "r": KeyAction.REFRESH,
     "R": KeyAction.REFRESH,
+    "m": KeyAction.TOGGLE_MA,
+    "M": KeyAction.TOGGLE_MA,
+    "v": KeyAction.TOGGLE_LIST_STYLE,
+    "V": KeyAction.TOGGLE_LIST_STYLE,
+    "t": KeyAction.TOGGLE_UI_STYLE,
+    "T": KeyAction.TOGGLE_UI_STYLE,
     "q": KeyAction.QUIT,
     "Q": KeyAction.QUIT,
 }

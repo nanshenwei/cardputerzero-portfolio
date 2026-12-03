@@ -34,6 +34,9 @@ class KeyAction(str, Enum):
     SORT_HOLDING_PNL_RATE = "SORT_HOLDING_PNL_RATE"
     CYCLE_GROUP = "CYCLE_GROUP"
     CYCLE_BACKLIGHT = "CYCLE_BACKLIGHT"
+    TOGGLE_MA = "TOGGLE_MA"
+    TOGGLE_LIST_STYLE = "TOGGLE_LIST_STYLE"
+    TOGGLE_UI_STYLE = "TOGGLE_UI_STYLE"
     JUMP_HOME = "JUMP_HOME"
     JUMP_POSITIONS = "JUMP_POSITIONS"
     JUMP_WATCHLIST = "JUMP_WATCHLIST"
@@ -116,6 +119,10 @@ class PlatformBackend(ABC):
     @abstractmethod
     def read_telemetry(self, web_port: int) -> DeviceTelemetry:
         """读取设备电量、内存、IP 与当前背光状态。"""
+
+    def get_esc_hold_progress(self) -> float | None:
+        """返回长按 ESC 退出倒计时进度（0.0~1.0），未触发显示阈值时返回 None。"""
+        return None
 
     @abstractmethod
     def close(self) -> None:

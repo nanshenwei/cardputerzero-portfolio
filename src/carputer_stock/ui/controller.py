@@ -13,15 +13,24 @@ import time
 from typing import Callable
 
 from carputer_stock.domain.market_hours import CHINA_TZ, MarketSessionState, now_china
-from carputer_stock.domain.models import PortfolioSnapshot, PositionSnapshot, RuntimeSettings
+from carputer_stock.domain.models import (
+    CHART_PERIOD_ORDER,
+    ChartPeriod,
+    PortfolioSnapshot,
+    PositionSnapshot,
+    RuntimeSettings,
+    UiStyle,
+    normalize_chart_period,
+)
 from carputer_stock.platform.hardware import KeyAction
 
 
 class UiView(str, Enum):
-    """CardputerZero 主界面与详情视图。"""
+    """CardputerZero 主界面、走势图表与详情视图。"""
 
     HOME = "HOME"
     POSITIONS = "POSITIONS"
+    CHART = "CHART"
     DETAIL = "DETAIL"
     WATCHLIST = "WATCHLIST"
     WATCHLIST_DETAIL = "WATCHLIST_DETAIL"
@@ -53,7 +62,9 @@ _BACKLIGHT_LEVELS = (100, 70, 40, 15)
 STATUS_HELP_VISIBLE_ROWS = 4
 STATUS_HELP_ITEMS: tuple[tuple[str, str], ...] = (
     ("1-4 / A·D", "切换主页面(总览/持仓/自选/状态)"),
-    ("W·S / Ent", "列表上下选股 · 确认进入详情页"),
+    ("W·S / Ent", "选股 · 回车直达走势图(再按切详情)"),
+    ("图 A·D/W·S", "图表页切周期(分时~月K) · 上下切股"),
+    ("M / V / T", "M均线成本线 · V分时列表 · T像素风"),
     ("O / W到顶", "持仓页进出表头排序选择框"),
     ("表头 A·D", "切列(市值/今日/持仓) Ent排序"),
     ("I 键", "一键反转当前持仓排序 正序/倒序"),
@@ -61,7 +72,7 @@ STATUS_HELP_ITEMS: tuple[tuple[str, str], ...] = (
     ("8 / 9", "直达: 持仓额 / 持仓%(再按反序)"),
     ("G 键", "自选股页面切换自选分组"),
     ("H·P / R", "H/P脱敏隐藏 · R刷新 · B调背光"),
-    ("ESC 键", "短按返回上页 · 长按1.5s退出"),
+    ("ESC 键", "短按逐级返回 · 长按1.5s进度条退出"),
 )
 
 # 各列头按 Enter 时的状态循环顺序（双维列与 Web 端保持一致：额▼ -> 额▲ -> %▼ -> %▲）
@@ -116,6 +127,13 @@ class UiState:
     sort_header_focused: bool = False
     sort_header_column: SortColumn = SortColumn.DAILY
     status_scroll_offset: int = 0
+    chart_source_view: UiView = UiView.POSITIONS
+    chart_period: ChartPeriod = ChartPeriod.INTRADAY
+    chart_show_ma: bool = True
+    chart_show_cost_line: bool = True
+    detail_page: int = 0
+    positions_sparkline_mode: bool = False
+    ui_style_override: str | None = None
     privacy_mode: bool = False
     backlight_index: int = 0
     is_auto_dimmed: bool = False
@@ -134,6 +152,10 @@ class UiActionEffect:
 
     request_refresh: bool = False
     new_backlight_percent: int | None = None
+    request_chart_symbol: str = ""
+    request_chart_period: ChartPeriod | None = None
+    request_chart_force: bool = False
+    settings_patch: dict[str, object] | None = None
 
 
 def sort_column_for_mode(sort_mode: SortMode) -> SortColumn:
@@ -227,9 +249,18 @@ class UiController:
     以及盘后背光调暗；三项全关闭时不干涉系统默认背光与休眠。
     """
 
-    def __init__(self, visible_rows: int = 3, initial_monotonic: float | None = None) -> None:
+    def __init__(
+        self,
+        visible_rows: int = 4,
+        watchlist_visible_rows: int = 5,
+        sparkline_visible_rows: int = 6,
+        initial_monotonic: float | None = None,
+    ) -> None:
         self._visible_rows = max(1, visible_rows)
+        self._watchlist_visible_rows = max(1, watchlist_visible_rows)
+        self._sparkline_visible_rows = max(1, sparkline_visible_rows)
         self._state = UiState()
+        self._settings_synced = False
         self._last_interaction_monotonic: float = (
             initial_monotonic if initial_monotonic is not None else time.monotonic()
         )
@@ -244,8 +275,57 @@ class UiController:
 
     @property
     def visible_rows(self) -> int:
-        """列表单屏最大可见行数。"""
+        """列表单屏最大可见行数（持仓常规模式）。"""
         return self._visible_rows
+
+    @property
+    def watchlist_visible_rows(self) -> int:
+        """自选列表单屏最大可见行数。"""
+        return self._watchlist_visible_rows
+
+    @property
+    def sparkline_visible_rows(self) -> int:
+        """持仓迷你分时模式单屏最大可见行数。"""
+        return self._sparkline_visible_rows
+
+    def sync_defaults_from_settings(self, settings: RuntimeSettings) -> None:
+        """首次启动时从持久化运行设置同步图表默认周期与均线开关。"""
+        if self._settings_synced:
+            return
+
+        self._settings_synced = True
+        self._state.chart_period = normalize_chart_period(
+            settings.chart_default_period,
+            default=ChartPeriod.INTRADAY,
+        )
+        self._state.chart_show_ma = bool(settings.chart_show_ma)
+        self._state.chart_show_cost_line = bool(settings.chart_show_cost_line)
+
+    def resolve_ui_style(self, settings: RuntimeSettings | None, fallback_style: str = "terminal") -> str:
+        """解析当前生效界面风格（优先响应机身按键即时切换，再读取持久化运行设置）。"""
+        if self._state.ui_style_override in (UiStyle.TERMINAL.value, UiStyle.PIXEL.value):
+            return self._state.ui_style_override
+
+        if settings is not None and settings.ui_style in (UiStyle.TERMINAL.value, UiStyle.PIXEL.value):
+            return settings.ui_style
+
+        return fallback_style if fallback_style in (UiStyle.TERMINAL.value, UiStyle.PIXEL.value) else "terminal"
+
+    def active_chart_symbol(self, snapshot: PortfolioSnapshot) -> str | None:
+        """返回当前走势图表页或详情页聚焦的标准证券代码。"""
+        if self._state.chart_source_view == UiView.WATCHLIST:
+            groups = snapshot.watchlist_groups
+            if not groups:
+                return None
+            group = groups[min(self._state.watchlist_group_index, len(groups) - 1)]
+            if not group.items:
+                return None
+            return group.items[min(self._state.watchlist_selected_index, len(group.items) - 1)].symbol
+
+        ordered = sort_positions(snapshot.positions, self._state.sort_mode, self._state.sort_descending)
+        if not ordered:
+            return None
+        return ordered[min(self._state.selected_index, len(ordered) - 1)].symbol
 
     def _resolve_active_backlight(self, settings: RuntimeSettings | None) -> int:
         """解析唤醒或亮屏时的目标亮度，优先尊重用户手动 B 键档位。"""
@@ -368,7 +448,45 @@ class UiController:
             return UiActionEffect()
 
         if action == KeyAction.REFRESH:
+            if self._state.active_view == UiView.CHART:
+                sym = self.active_chart_symbol(snapshot) or ""
+                return UiActionEffect(
+                    request_refresh=True,
+                    request_chart_symbol=sym,
+                    request_chart_period=self._state.chart_period if sym else None,
+                    request_chart_force=bool(sym),
+                )
             return UiActionEffect(request_refresh=True)
+
+        if action == KeyAction.TOGGLE_UI_STYLE:
+            current_style = self.resolve_ui_style(settings)
+            next_style = (
+                UiStyle.PIXEL.value
+                if current_style == UiStyle.TERMINAL.value
+                else UiStyle.TERMINAL.value
+            )
+            self._state.ui_style_override = next_style
+            return UiActionEffect(settings_patch={"ui_style": next_style})
+
+        if action == KeyAction.TOGGLE_LIST_STYLE:
+            if self._state.active_view == UiView.POSITIONS:
+                self._state.positions_sparkline_mode = not self._state.positions_sparkline_mode
+                self._state.sort_header_focused = False
+                self._clamp_all(snapshot)
+            return UiActionEffect()
+
+        if action == KeyAction.TOGGLE_MA:
+            if self._state.active_view == UiView.CHART:
+                next_flag = not self._state.chart_show_ma
+                self._state.chart_show_ma = next_flag
+                self._state.chart_show_cost_line = next_flag
+                return UiActionEffect(
+                    settings_patch={
+                        "chart_show_ma": next_flag,
+                        "chart_show_cost_line": next_flag,
+                    }
+                )
+            return UiActionEffect()
 
         if action == KeyAction.CYCLE_BACKLIGHT:
             self._state.backlight_index = (self._state.backlight_index + 1) % len(_BACKLIGHT_LEVELS)
@@ -443,9 +561,21 @@ class UiController:
             if self._state.active_view == UiView.POSITIONS and self._state.sort_header_focused:
                 self._state.sort_header_focused = False
             elif self._state.active_view == UiView.DETAIL:
-                self._state.active_view = UiView.POSITIONS
+                self._state.active_view = UiView.CHART
+                sym = self.active_chart_symbol(snapshot) or ""
+                return UiActionEffect(
+                    request_chart_symbol=sym,
+                    request_chart_period=self._state.chart_period if sym else None,
+                )
             elif self._state.active_view == UiView.WATCHLIST_DETAIL:
-                self._state.active_view = UiView.WATCHLIST
+                self._state.active_view = UiView.CHART
+                sym = self.active_chart_symbol(snapshot) or ""
+                return UiActionEffect(
+                    request_chart_symbol=sym,
+                    request_chart_period=self._state.chart_period if sym else None,
+                )
+            elif self._state.active_view == UiView.CHART:
+                self._state.active_view = self._state.chart_source_view
             else:
                 self._state.sort_header_focused = False
                 self._state.active_view = UiView.HOME
@@ -458,12 +588,23 @@ class UiController:
                 self._state.sort_header_column = _SORT_COLUMNS[(col_index + step) % len(_SORT_COLUMNS)]
                 return UiActionEffect()
 
+            if self._state.active_view == UiView.CHART:
+                cur_idx = CHART_PERIOD_ORDER.index(self._state.chart_period)
+                next_period = CHART_PERIOD_ORDER[(cur_idx + step) % len(CHART_PERIOD_ORDER)]
+                self._state.chart_period = next_period
+                sym = self.active_chart_symbol(snapshot) or ""
+                return UiActionEffect(
+                    request_chart_symbol=sym,
+                    request_chart_period=next_period if sym else None,
+                    settings_patch={"chart_default_period": next_period.value},
+                )
+
             if self._state.active_view == UiView.DETAIL:
-                self._state.active_view = UiView.POSITIONS
+                self._state.detail_page = (self._state.detail_page + step) % 2
                 return UiActionEffect()
 
             if self._state.active_view == UiView.WATCHLIST_DETAIL:
-                self._state.active_view = UiView.WATCHLIST
+                self._state.active_view = UiView.CHART
                 return UiActionEffect()
 
             self._state.sort_header_focused = False
@@ -473,6 +614,27 @@ class UiController:
 
         if action in (KeyAction.UP, KeyAction.DOWN):
             delta = -1 if action == KeyAction.UP else 1
+            if self._state.active_view == UiView.CHART:
+                if self._state.chart_source_view == UiView.WATCHLIST and snapshot.watchlist_groups:
+                    active_group = snapshot.watchlist_groups[self._state.watchlist_group_index]
+                    if active_group.items:
+                        self._state.watchlist_selected_index = (
+                            self._state.watchlist_selected_index + delta
+                        ) % len(active_group.items)
+                        self._clamp_all(snapshot)
+                elif snapshot.positions:
+                    self._state.selected_index = (self._state.selected_index + delta) % len(snapshot.positions)
+                    self._clamp_all(snapshot)
+                sym = self.active_chart_symbol(snapshot) or ""
+                return UiActionEffect(
+                    request_chart_symbol=sym,
+                    request_chart_period=self._state.chart_period if sym else None,
+                )
+
+            if self._state.active_view == UiView.DETAIL:
+                self._state.detail_page = (self._state.detail_page + delta) % 2
+                return UiActionEffect()
+
             if self._state.active_view == UiView.POSITIONS and snapshot.positions:
                 if self._state.sort_header_focused:
                     if action == KeyAction.DOWN:
@@ -481,7 +643,11 @@ class UiController:
                         self._state.scroll_offset = 0
                     return UiActionEffect()
 
-                if action == KeyAction.UP and self._state.selected_index == 0:
+                if (
+                    not self._state.positions_sparkline_mode
+                    and action == KeyAction.UP
+                    and self._state.selected_index == 0
+                ):
                     self._enter_sort_header()
                     return UiActionEffect()
 
@@ -510,16 +676,39 @@ class UiController:
             if self._state.active_view == UiView.POSITIONS and snapshot.positions:
                 if self._state.sort_header_focused:
                     self._cycle_focused_column_sort()
-                else:
-                    self._state.active_view = UiView.DETAIL
-            elif self._state.active_view == UiView.DETAIL:
-                self._state.active_view = UiView.POSITIONS
-            elif self._state.active_view == UiView.WATCHLIST and snapshot.watchlist_groups:
+                    return UiActionEffect()
+
+                self._state.chart_source_view = UiView.POSITIONS
+                self._state.active_view = UiView.CHART
+                sym = self.active_chart_symbol(snapshot) or ""
+                return UiActionEffect(
+                    request_chart_symbol=sym,
+                    request_chart_period=self._state.chart_period if sym else None,
+                )
+            if self._state.active_view == UiView.WATCHLIST and snapshot.watchlist_groups:
                 active_group = snapshot.watchlist_groups[self._state.watchlist_group_index]
                 if active_group.items:
+                    self._state.chart_source_view = UiView.WATCHLIST
+                    self._state.active_view = UiView.CHART
+                    sym = self.active_chart_symbol(snapshot) or ""
+                    return UiActionEffect(
+                        request_chart_symbol=sym,
+                        request_chart_period=self._state.chart_period if sym else None,
+                    )
+            if self._state.active_view == UiView.CHART:
+                self._state.detail_page = 0
+                if self._state.chart_source_view == UiView.WATCHLIST:
                     self._state.active_view = UiView.WATCHLIST_DETAIL
-            elif self._state.active_view == UiView.WATCHLIST_DETAIL:
-                self._state.active_view = UiView.WATCHLIST
+                else:
+                    self._state.active_view = UiView.DETAIL
+                return UiActionEffect()
+            if self._state.active_view in (UiView.DETAIL, UiView.WATCHLIST_DETAIL):
+                self._state.active_view = UiView.CHART
+                sym = self.active_chart_symbol(snapshot) or ""
+                return UiActionEffect(
+                    request_chart_symbol=sym,
+                    request_chart_period=self._state.chart_period if sym else None,
+                )
             return UiActionEffect()
 
         return UiActionEffect()
@@ -554,6 +743,7 @@ class UiController:
         max_status_offset = max(0, len(STATUS_HELP_ITEMS) - STATUS_HELP_VISIBLE_ROWS)
         self._state.status_scroll_offset = max(0, min(max_status_offset, self._state.status_scroll_offset))
 
+        pos_rows = self._sparkline_visible_rows if self._state.positions_sparkline_mode else self._visible_rows
         pos_count = len(snapshot.positions)
         if pos_count <= 0:
             self._state.selected_index = 0
@@ -563,8 +753,8 @@ class UiController:
             self._state.selected_index = max(0, min(pos_count - 1, self._state.selected_index))
             if self._state.selected_index < self._state.scroll_offset:
                 self._state.scroll_offset = self._state.selected_index
-            elif self._state.selected_index >= self._state.scroll_offset + self._visible_rows:
-                self._state.scroll_offset = self._state.selected_index - self._visible_rows + 1
+            elif self._state.selected_index >= self._state.scroll_offset + pos_rows:
+                self._state.scroll_offset = self._state.selected_index - pos_rows + 1
 
         group_count = len(snapshot.watchlist_groups)
         if group_count <= 0:
@@ -580,8 +770,9 @@ class UiController:
             self._state.watchlist_scroll_offset = 0
             return
 
+        wl_rows = self._watchlist_visible_rows
         self._state.watchlist_selected_index = max(0, min(item_count - 1, self._state.watchlist_selected_index))
         if self._state.watchlist_selected_index < self._state.watchlist_scroll_offset:
             self._state.watchlist_scroll_offset = self._state.watchlist_selected_index
-        elif self._state.watchlist_selected_index >= self._state.watchlist_scroll_offset + self._visible_rows:
-            self._state.watchlist_scroll_offset = self._state.watchlist_selected_index - self._visible_rows + 1
+        elif self._state.watchlist_selected_index >= self._state.watchlist_scroll_offset + wl_rows:
+            self._state.watchlist_scroll_offset = self._state.watchlist_selected_index - wl_rows + 1

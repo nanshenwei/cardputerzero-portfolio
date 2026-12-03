@@ -20,11 +20,13 @@ ANSI_DIM = "\x1b[2m"
 
 @dataclass(frozen=True)
 class ThemePalette:
-    """集中式 LCD RGB 与终端 ANSI 主题色表。"""
+    """集中式 LCD RGB 与终端 ANSI 主题色表（融合像素终端高对比层级）。"""
 
     bg_rgb: tuple[int, int, int]
     card_rgb: tuple[int, int, int]
+    sel_rgb: tuple[int, int, int]
     border_rgb: tuple[int, int, int]
+    faint_rgb: tuple[int, int, int]
     text_rgb: tuple[int, int, int]
     muted_rgb: tuple[int, int, int]
     accent_rgb: tuple[int, int, int]
@@ -32,6 +34,11 @@ class ThemePalette:
     down_rgb: tuple[int, int, int]
     flat_rgb: tuple[int, int, int]
     warn_rgb: tuple[int, int, int]
+    vwap_rgb: tuple[int, int, int]
+    ma5_rgb: tuple[int, int, int]
+    ma10_rgb: tuple[int, int, int]
+    ma20_rgb: tuple[int, int, int]
+    cost_line_rgb: tuple[int, int, int]
     up_ansi: str
     down_ansi: str
     flat_ansi: str
@@ -41,16 +48,23 @@ class ThemePalette:
 
 
 CN_THEME = ThemePalette(
-    bg_rgb=(12, 16, 24),
-    card_rgb=(22, 29, 43),
-    border_rgb=(45, 58, 82),
-    text_rgb=(241, 245, 249),
-    muted_rgb=(148, 163, 184),
-    accent_rgb=(56, 189, 248),
-    up_rgb=(239, 68, 68),
-    down_rgb=(34, 197, 94),
-    flat_rgb=(203, 213, 225),
-    warn_rgb=(250, 204, 21),
+    bg_rgb=(12, 15, 22),
+    card_rgb=(20, 26, 38),
+    sel_rgb=(30, 40, 58),
+    border_rgb=(36, 44, 58),
+    faint_rgb=(74, 84, 102),
+    text_rgb=(236, 240, 246),
+    muted_rgb=(134, 146, 166),
+    accent_rgb=(104, 182, 255),
+    up_rgb=(232, 72, 72),
+    down_rgb=(38, 186, 120),
+    flat_rgb=(126, 136, 152),
+    warn_rgb=(245, 194, 66),
+    vwap_rgb=(248, 206, 68),
+    ma5_rgb=(248, 206, 68),
+    ma10_rgb=(216, 124, 255),
+    ma20_rgb=(88, 196, 255),
+    cost_line_rgb=(56, 212, 228),
     up_ansi="\x1b[91m",
     down_ansi="\x1b[92m",
     flat_ansi="\x1b[37m",
@@ -62,14 +76,21 @@ CN_THEME = ThemePalette(
 US_THEME = ThemePalette(
     bg_rgb=CN_THEME.bg_rgb,
     card_rgb=CN_THEME.card_rgb,
+    sel_rgb=CN_THEME.sel_rgb,
     border_rgb=CN_THEME.border_rgb,
+    faint_rgb=CN_THEME.faint_rgb,
     text_rgb=CN_THEME.text_rgb,
     muted_rgb=CN_THEME.muted_rgb,
     accent_rgb=CN_THEME.accent_rgb,
-    up_rgb=(34, 197, 94),
-    down_rgb=(239, 68, 68),
+    up_rgb=(38, 186, 120),
+    down_rgb=(232, 72, 72),
     flat_rgb=CN_THEME.flat_rgb,
     warn_rgb=CN_THEME.warn_rgb,
+    vwap_rgb=CN_THEME.vwap_rgb,
+    ma5_rgb=CN_THEME.ma5_rgb,
+    ma10_rgb=CN_THEME.ma10_rgb,
+    ma20_rgb=CN_THEME.ma20_rgb,
+    cost_line_rgb=CN_THEME.cost_line_rgb,
     up_ansi="\x1b[92m",
     down_ansi="\x1b[91m",
     flat_ansi=CN_THEME.flat_ansi,
@@ -152,6 +173,68 @@ def format_percent(ratio: Decimal, signed: bool = True) -> str:
         return "0.00%"
 
     return f"{pct:.1f}%"
+
+
+def format_valuation(value: Decimal | None, digits: int = 2) -> str:
+    """格式化 PE / PB 等估值倍数；缺失或 ETF 统一显示 '--'。"""
+    if value is None:
+        return "--"
+
+    abs_val = abs(value)
+    if abs_val >= Decimal("1000"):
+        return f"{value:.0f}"
+
+    if abs_val >= Decimal("100"):
+        return f"{value:.1f}"
+
+    return f"{value:.{digits}f}"
+
+
+def format_market_cap_yi(cap_yi: Decimal | None) -> str:
+    """将单位为亿元的市值格式化为紧凑字符串（如 '1.85万亿' / '9847亿' / '22.4亿'）。"""
+    if cap_yi is None or cap_yi <= ZERO:
+        return "--"
+
+    if cap_yi >= Decimal("10000"):
+        return f"{cap_yi / Decimal('10000'):.2f}万亿"
+
+    if cap_yi >= Decimal("1000"):
+        return f"{cap_yi:.0f}亿"
+
+    return f"{cap_yi:.1f}亿"
+
+
+def format_amount_wan(amount_wan: Decimal | None) -> str:
+    """将单位为万元的成交额格式化为紧凑字符串（如 '59.0亿' / '8540万'）。"""
+    if amount_wan is None or amount_wan <= ZERO:
+        return "--"
+
+    if amount_wan >= Decimal("10000"):
+        return f"{amount_wan / Decimal('10000'):.1f}亿"
+
+    return f"{amount_wan:.0f}万"
+
+
+def format_volume_lots(volume_lots: int | None) -> str:
+    """将单位为手的成交量格式化为紧凑字符串（如 '4.0万手' / '850手'）。"""
+    if volume_lots is None or volume_lots <= 0:
+        return "--"
+
+    if volume_lots >= 100_000_000:
+        return f"{volume_lots / 100_000_000.0:.2f}亿手"
+
+    if volume_lots >= 10_000:
+        return f"{volume_lots / 10_000.0:.1f}万手"
+
+    return f"{volume_lots}手"
+
+
+def format_percent_direct(percent_value: Decimal | None, digits: int = 2) -> str:
+    """格式化本身已是百分数的指标（如换手率 1.74 -> '1.74%'）。"""
+    if percent_value is None:
+        return "--"
+
+    return f"{percent_value:.{digits}f}%"
 
 
 def display_width(text: str) -> int:

@@ -154,6 +154,11 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
             controller.handle_key(KeyAction.DOWN, snap)
             self.assertFalse(controller.state.sort_header_focused)
 
+            # 列表按 Enter 默认直达走势图表页，再按 Enter 切到持仓详情卡
+            chart_effect = controller.handle_key(KeyAction.ENTER, snap)
+            self.assertEqual(controller.state.active_view, UiView.CHART)
+            self.assertTrue(bool(chart_effect.request_chart_symbol))
+
             controller.handle_key(KeyAction.ENTER, snap)
             self.assertEqual(controller.state.active_view, UiView.DETAIL)
 
@@ -177,8 +182,8 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
             status_frame = render_tui_frame(snap, controller.state, telemetry, service.get_metrics())
             self.assertIn("延迟: --", status_frame)
             self.assertNotIn("0.0ms", status_frame)
-            self.assertIn("1-4/10", status_frame)
-            self.assertIn("O / W到顶", status_frame)
+            self.assertIn(f"1-4/{len(STATUS_HELP_ITEMS)}", status_frame)
+            self.assertIn("M / V / T", status_frame)
 
             # 向下滚动到底并验证越界钳制与 5-9 排序教程可见
             max_offset = len(STATUS_HELP_ITEMS) - STATUS_HELP_VISIBLE_ROWS
@@ -392,11 +397,37 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
             self.assertFalse(controller.state.sort_header_focused)
             self.assertEqual(controller.state.selected_index, 0)
 
-            # 升序状态下进入 DETAIL 应精确打开排名第 0 的标（市值最小的 510300）
+            # 升序状态下按 Enter 先进入 CHART，再按 Enter 进入 DETAIL 应精确打开排名第 0 的标（市值最小的 510300）
+            controller.handle_key(KeyAction.ENTER, snap)
+            self.assertEqual(controller.state.active_view, UiView.CHART)
+            self.assertEqual(controller.active_chart_symbol(snap), "sh510300")
             controller.handle_key(KeyAction.ENTER, snap)
             self.assertEqual(controller.state.active_view, UiView.DETAIL)
             detail_tui = render_tui_frame(snap, controller.state, telemetry, service.get_metrics())
             self.assertIn("沪深300ETF", detail_tui)
+
+            # 验证 CHART 周期切换(A/D)、上下切股(W/S)、均线开关(M)、列表分时视图(V)与双像素风格切换(T)
+            controller.handle_key(KeyAction.ENTER, snap)
+            self.assertEqual(controller.state.active_view, UiView.CHART)
+            p_eff = controller.handle_key(KeyAction.RIGHT, snap)
+            self.assertEqual(controller.state.chart_period.value, "5m")
+            self.assertEqual(p_eff.settings_patch, {"chart_default_period": "5m"})
+
+            controller.handle_key(KeyAction.DOWN, snap)
+            self.assertEqual(controller.active_chart_symbol(snap), "sz000001")
+
+            ma_eff = controller.handle_key(KeyAction.TOGGLE_MA, snap)
+            self.assertFalse(controller.state.chart_show_ma)
+            self.assertEqual(ma_eff.settings_patch, {"chart_show_ma": False, "chart_show_cost_line": False})
+
+            style_eff = controller.handle_key(KeyAction.TOGGLE_UI_STYLE, snap)
+            self.assertEqual(controller.resolve_ui_style(None), "pixel")
+            self.assertEqual(style_eff.settings_patch, {"ui_style": "pixel"})
+
+            controller.handle_key(KeyAction.BACK, snap)
+            self.assertEqual(controller.state.active_view, UiView.POSITIONS)
+            controller.handle_key(KeyAction.TOGGLE_LIST_STYLE, snap)
+            self.assertTrue(controller.state.positions_sparkline_mode)
 
     def test_post_close_stale_badge_not_false_alarm(self) -> None:
         from carputer_stock.ui.renderer import _sync_badge
@@ -489,8 +520,13 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
         self.assertIsNone(tracker.on_esc_event(1, 10.0))
         self.assertEqual(tracker.on_esc_event(0, 10.3), KeyAction.BACK)
 
-        # 长按满 1.5s -> 退出回 APPLaunch，松开不再误发返回
+        # 长按满 1.5s -> 退出回 APPLaunch，松开不再误发返回；验证中途进度条比例
         self.assertIsNone(tracker.on_esc_event(1, 20.0))
+        self.assertIsNone(tracker.hold_progress(20.1))
+        progress_mid = tracker.hold_progress(20.75)
+        self.assertIsNotNone(progress_mid)
+        assert progress_mid is not None
+        self.assertAlmostEqual(progress_mid, 0.5, places=2)
         self.assertIsNone(tracker.poll_timeout(21.0))
         self.assertEqual(tracker.poll_timeout(21.6), KeyAction.QUIT)
         self.assertIsNone(tracker.on_esc_event(0, 21.8))
@@ -682,6 +718,130 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
             75,
         )
         self.assertFalse(controller.state.is_screen_off)
+
+    def test_dual_style_rgb_and_chart_rendering(self) -> None:
+        """验证 terminal 与 pixel 双风格对走势图、估值详情、Sparkline 与长按退出条均可正常渲染。"""
+        from carputer_stock.domain.models import (
+            ChartPeriod,
+            ChartSnapshot,
+            IntradayPoint,
+            KlineBar,
+            MarketCacheStats,
+            SparklineSnapshot,
+            UiStyle,
+        )
+        from carputer_stock.ui.controller import UiState
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            metrics = MetricsRegistry()
+            store = LedgerStore(root / "ledger.json", root / "backups", metrics=metrics)
+            fixed_now = datetime(2026, 12, 2, 14, 30, tzinfo=CHINA_TZ)
+            service = PortfolioService(store=store, metrics=metrics, clock=lambda: fixed_now)
+            service.calibrate_snapshot(
+                cash_available_raw="20000",
+                cash_frozen_raw="0",
+                positions_input=[
+                    {"symbol": "600519", "name": "贵州茅台", "quantity": 50, "avg_cost_price": "1420"},
+                ],
+            )
+            service.add_watchlist_items("default", [{"symbol": "510300", "name": "沪深300ETF"}])
+            service.update_quotes(
+                {
+                    "sh600519": Quote(
+                        "sh600519",
+                        "贵州茅台",
+                        Decimal("1481.78"),
+                        Decimal("1458.00"),
+                        Decimal("1464.50"),
+                        Decimal("1494.74"),
+                        Decimal("1462.00"),
+                        source="tencent",
+                        pe_dynamic=Decimal("21.55"),
+                        pe_static=Decimal("22.50"),
+                        pe_ttm=Decimal("22.55"),
+                        pb=Decimal("6.83"),
+                        total_market_cap=Decimal("18523.46"),
+                        turnover_rate=Decimal("0.32"),
+                    ),
+                    "sh510300": Quote(
+                        "sh510300",
+                        "沪深300ETF",
+                        Decimal("4.151"),
+                        Decimal("4.179"),
+                        source="tencent",
+                        turnover_rate=Decimal("1.86"),
+                    ),
+                },
+                source_name="tencent",
+                health_state=SyncHealthState.HEALTHY,
+            )
+            snap = service.get_snapshot()
+            telemetry = DeviceTelemetry("192.0.2.10", 8080, 90, 32.0, 80)
+            intraday_chart = ChartSnapshot(
+                symbol="sh600519",
+                name="贵州茅台",
+                period=ChartPeriod.INTRADAY,
+                trading_date="2026-12-02",
+                prev_close=Decimal("1458.00"),
+                intraday_points=(
+                    IntradayPoint("09:30", Decimal("1464.50"), Decimal("1464.50"), Decimal("100")),
+                    IntradayPoint("14:30", Decimal("1481.78"), Decimal("1475.10"), Decimal("200")),
+                ),
+                cache_hit=True,
+                fetched_at="14:30:00",
+            )
+            kline_chart = ChartSnapshot(
+                symbol="sh600519",
+                name="贵州茅台",
+                period=ChartPeriod.D1,
+                trading_date="2026-12-02",
+                prev_close=Decimal("1458.00"),
+                bars=(
+                    KlineBar("2026-12-01", Decimal("1450"), Decimal("1465"), Decimal("1442"), Decimal("1458"), Decimal("30000")),
+                    KlineBar("2026-12-02", Decimal("1464"), Decimal("1494"), Decimal("1462"), Decimal("1481.78"), Decimal("39828")),
+                ),
+                ma5=(None, None),
+                ma10=(None, None),
+                ma20=(None, None),
+                cache_hit=True,
+                fetched_at="14:30:00",
+            )
+            sparks = {
+                "sh600519": SparklineSnapshot("sh600519", "2026-12-02", Decimal("1458.00"), (("09:30", Decimal("1464.50")), ("14:30", Decimal("1481.78")))),
+            }
+            stats = MarketCacheStats("data/market_cache.db", 102400, 2, 120, 480, 10, 2)
+
+            frames_by_style: dict[str, bytes] = {}
+            for style in (UiStyle.TERMINAL.value, UiStyle.PIXEL.value):
+                for state, c_snap, esc_p in (
+                    (UiState(active_view=UiView.HOME), None, 0.5),
+                    (UiState(active_view=UiView.POSITIONS, positions_sparkline_mode=True), None, None),
+                    (UiState(active_view=UiView.WATCHLIST), None, None),
+                    (UiState(active_view=UiView.CHART, chart_period=ChartPeriod.INTRADAY), intraday_chart, None),
+                    (UiState(active_view=UiView.CHART, chart_period=ChartPeriod.D1), kline_chart, None),
+                    (UiState(active_view=UiView.DETAIL, detail_page=1), None, None),
+                    (UiState(active_view=UiView.WATCHLIST_DETAIL), None, None),
+                    (UiState(active_view=UiView.STATUS), None, None),
+                ):
+                    rgb = render_rgb_frame(
+                        snapshot=snap,
+                        ui_state=state,
+                        telemetry=telemetry,
+                        metrics=service.get_metrics(),
+                        ui_style=style,
+                        chart_snapshot=c_snap,
+                        sparklines=sparks,
+                        cache_stats=stats,
+                        esc_hold_progress=esc_p,
+                    )
+                    if rgb is not None:
+                        self.assertEqual(len(rgb), 320 * 170 * 3)
+                        if state.active_view == UiView.HOME:
+                            frames_by_style[style] = rgb
+
+            if len(frames_by_style) == 2:
+                self.assertNotEqual(frames_by_style["terminal"], frames_by_style["pixel"])
 
 
 if __name__ == "__main__":

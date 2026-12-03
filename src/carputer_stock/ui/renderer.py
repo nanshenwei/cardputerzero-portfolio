@@ -1,22 +1,39 @@
-"""CardputerZero 纯展示渲染器（TUI 文本帧 + Pillow 320×170 高清晰度 LCD 帧）。
+"""CardputerZero 纯展示渲染器（TUI 文本帧 + Pillow 320×170 双风格 LCD 帧）。
 
-职责：消费只读 PortfolioSnapshot、UiState、DeviceTelemetry 与 MetricsSnapshot，生成渲染帧。
+职责：消费只读 PortfolioSnapshot、UiState、ChartSnapshot、SparklineSnapshot、
+      DeviceTelemetry、MetricsSnapshot 与 MarketCacheStats，生成渲染帧。
 设计要点：
-1. 针对 1.9" 320×170 低像素密度屏，正文字号 ≥ 13px，数字使用 JetBrainsMono-Bold 等宽粗体防锯齿；
-2. 顶栏采用左对齐清晰排布（电量百分比 + 交易时段 + 链路状态），右侧用 textbbox 精确贴边不裁切；
-3. 非交易时段按空闲轮询周期放宽陈旧阈值，避免收盘后误报“陈旧 XXs”；无采样时延迟显示 '--'。
+1. 支持 terminal（像素终端风）与 pixel（Fusion Pixel 1-bit 纯正点阵像素风）双风格实时切换；
+2. 融合无厚框高对比深空黑布局、1px 细分割线/点阵虚线、实心涨跌胶囊、列表迷你分时 Sparkline；
+3. 持仓列表支持 4 行紧凑盈亏账本与 6 行迷你分时视图切换，自选页默认 5 行高密度 Sparkline；
+4. 详情页补齐市盈率 PE（动/静/TTM）、市净率 PB、总/流通市值、换手率、振幅与涨跌停价。
 边界：遵循附录 B.2，绝不在渲染函数中发起网络请求、磁盘读写或修改业务状态。
 """
 
+from collections.abc import Mapping
 from decimal import Decimal
-from functools import lru_cache
-from pathlib import Path
 
 from carputer_stock.domain.market_hours import MarketSessionState, session_display_label
-from carputer_stock.domain.models import PortfolioSnapshot, SyncHealthState
+from carputer_stock.domain.models import (
+    ChartPeriod,
+    ChartSnapshot,
+    MarketCacheStats,
+    PortfolioSnapshot,
+    SparklineSnapshot,
+    SyncHealthState,
+    UiStyle,
+    ZERO,
+    chart_period_label,
+)
 from carputer_stock.domain.symbol import SecurityType
 from carputer_stock.infra.observability import MetricsSnapshot
 from carputer_stock.platform.hardware import DeviceTelemetry
+from carputer_stock.ui.chart_renderer import (
+    draw_change_chip,
+    draw_esc_hold_bar,
+    draw_sparkline,
+    render_chart_view,
+)
 from carputer_stock.ui.controller import (
     STATUS_HELP_ITEMS,
     STATUS_HELP_VISIBLE_ROWS,
@@ -29,34 +46,31 @@ from carputer_stock.ui.controller import (
     sort_mode_label,
     sort_positions,
 )
+from carputer_stock.ui.pixel_font import (
+    draw_centered_text,
+    draw_dotted_hline,
+    draw_pill,
+    draw_right_aligned,
+    draw_text,
+    load_font_set,
+    measure_width,
+    select_font_for_text,
+)
 from carputer_stock.ui.theme import (
     ANSI_BOLD,
     ANSI_RESET,
     ThemePalette,
     direction_ansi,
     direction_rgb,
+    format_amount_wan,
+    format_market_cap_yi,
     format_money,
     format_percent,
+    format_percent_direct,
+    format_valuation,
     get_theme,
     pad_display,
     truncate_display,
-)
-
-
-_CJK_FONT_CANDIDATES = (
-    "/usr/share/APPLaunch/share/font/AlibabaPuHuiTi-3-55-Regular.ttf",
-    "/usr/share/APPLaunch/share/font/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-    "/Library/Fonts/Arial Unicode.ttf",
-)
-
-_MONO_BOLD_FONT_CANDIDATES = (
-    "/usr/share/APPLaunch/share/font/JetBrainsMono-Bold.ttf",
-    "/usr/share/APPLaunch/share/font/Montserrat-Bold.ttf",
-    "/usr/share/APPLaunch/share/font/DejaVuSansMono.ttf",
-    "/usr/share/APPLaunch/share/font/AlibabaPuHuiTi-3-55-Regular.ttf",
-    "/Library/Fonts/Arial Unicode.ttf",
 )
 
 
@@ -65,11 +79,7 @@ def _sync_badge(
     stale_warn_seconds: float,
     idle_poll_seconds: float = 60.0,
 ) -> tuple[str, bool]:
-    """生成链路状态徽标，返回 (文案, 是否告警色)。
-
-    盘中采用 stale_warn_seconds（默认 20s）；收盘/休市轮询周期为 60s，
-    放宽阈值至 2.5 倍空闲周期，避免正常收盘状态下频繁误报“陈旧”。
-    """
+    """生成链路状态徽标，返回 (文案, 是否告警色)。"""
     if snapshot.sync_health == SyncHealthState.OFFLINE:
         return f"断连{int(snapshot.stale_seconds)}s", True
 
@@ -99,7 +109,7 @@ def _sync_badge(
 
 
 def _format_fixed_two_digit(value: float) -> str:
-    """将百分比或温度数值格式化为固定两位宽度（00~99），防止 1 位/2 位跳变引发抖动。"""
+    """将百分比或温度数值格式化为固定两位宽度（00~99），防止跳变抖动。"""
     rounded = max(0, int(round(value)))
     if rounded >= 100:
         return str(rounded)
@@ -107,7 +117,7 @@ def _format_fixed_two_digit(value: float) -> str:
 
 
 def _format_status_hardware_line(telemetry: DeviceTelemetry) -> str:
-    """生成状态页固定宽度硬件体检行（分离显示 CPU / MEM / CT / BT / VBAT）。"""
+    """生成状态页固定宽度硬件体检行。"""
     parts: list[str] = []
     if telemetry.cpu_percent is not None:
         parts.append(f"CPU:{_format_fixed_two_digit(telemetry.cpu_percent)}%")
@@ -128,7 +138,7 @@ def _format_status_hardware_line(telemetry: DeviceTelemetry) -> str:
 
 
 def _format_latency_text(metrics: MetricsSnapshot) -> str:
-    """格式化行情延迟文案，尚未发起过真实网络请求时返回 '--'。"""
+    """格式化行情延迟文案，尚未发起真实网络请求时返回 '--'。"""
     if metrics.last_quote_latency_ms is None:
         return "--"
 
@@ -138,9 +148,41 @@ def _format_latency_text(metrics: MetricsSnapshot) -> str:
     return f"{metrics.last_quote_latency_ms:.0f}ms (均{metrics.avg_quote_latency_ms:.0f}ms)"
 
 
+def _format_card_money(amount: Decimal, signed: bool, privacy: bool) -> str:
+    """面向窄栏的紧凑金额格式：万/亿级用紧凑单位，千元级去角分防裁切。"""
+    if privacy:
+        return "****"
+
+    prefix = ""
+    if signed:
+        if amount > ZERO:
+            prefix = "+"
+        elif amount < ZERO:
+            prefix = "-"
+    elif amount < ZERO:
+        prefix = "-"
+
+    abs_val = abs(amount)
+    if abs_val >= Decimal("100000000"):
+        return f"{prefix}{abs_val / Decimal('100000000'):.2f}亿"
+
+    if abs_val >= Decimal("10000"):
+        return f"{prefix}{abs_val / Decimal('10000'):.2f}万"
+
+    if abs_val >= Decimal("1000"):
+        return f"{prefix}{abs_val:,.0f}"
+
+    return f"{prefix}{abs_val:,.2f}"
+
+
+def _format_stock_price(price: Decimal, is_etf: bool) -> str:
+    """按 A 股惯例格式化现价：场内 ETF 显示 3 位小数，股票显示 2 位小数。"""
+    return f"{price:.3f}" if is_etf else f"{price:.2f}"
+
+
 def _position_bar(ratio: Decimal, width: int = 12) -> str:
     """绘制 ASCII 仓位进度条。"""
-    clamped = max(Decimal("0"), min(Decimal("1"), ratio))
+    clamped = max(ZERO, min(Decimal("1"), ratio))
     filled = int(round(float(clamped) * width))
     return "[" + "#" * filled + "-" * (width - filled) + "]"
 
@@ -153,7 +195,10 @@ def render_tui_frame(
     color_scheme: str = "cn",
     stale_warn_seconds: float = 20.0,
     idle_poll_seconds: float = 60.0,
-    visible_rows: int = 3,
+    visible_rows: int = 4,
+    chart_snapshot: ChartSnapshot | None = None,
+    cache_stats: MarketCacheStats | None = None,
+    ui_style: str = "terminal",
 ) -> str:
     """渲染适用于终端调试与小屏预览的 ANSI 文本帧。"""
     theme = get_theme(color_scheme)
@@ -165,50 +210,41 @@ def render_tui_frame(
     time_part = snapshot.generated_at[11:19] if len(snapshot.generated_at) >= 19 else "--:--:--"
     lock_part = " [脱敏]" if privacy else ""
     batt_part = f"电量{telemetry.battery_percent}% " if telemetry.battery_percent is not None else ""
-    hw_parts: list[str] = []
-    if telemetry.cpu_percent is not None:
-        hw_parts.append(f"C{_format_fixed_two_digit(telemetry.cpu_percent)}%")
-    if telemetry.mem_used_percent is not None:
-        hw_parts.append(f"M{_format_fixed_two_digit(telemetry.mem_used_percent)}%")
-    if telemetry.cpu_temp_c is not None:
-        hw_parts.append(f"{_format_fixed_two_digit(telemetry.cpu_temp_c)}°")
-    if telemetry.battery_voltage_v is not None:
-        hw_parts.append(f"{telemetry.battery_voltage_v:4.2f}V")
-    hw_part = (" " + " ".join(hw_parts)) if hw_parts else ""
-
     header = (
         f"{theme.accent_ansi}{ANSI_BOLD}{batt_part}{ANSI_RESET}"
-        f"[{session_label}] {sync_color}{sync_label}{ANSI_RESET}{hw_part} "
-        f"{time_part}{lock_part}"
+        f"[{session_label}] {sync_color}{sync_label}{ANSI_RESET} {time_part}{lock_part}"
     )
-    divider = f"{theme.muted_ansi}" + ("-" * 56) + ANSI_RESET
-
+    divider = f"{theme.muted_ansi}" + ("-" * 60) + ANSI_RESET
     lines: list[str] = [header, divider]
 
     if ui_state.active_view == UiView.HOME:
         daily_color = direction_ansi(snapshot.daily_pnl, theme)
         hold_color = direction_ansi(snapshot.total_holding_pnl, theme)
-        daily_amt = format_money(snapshot.daily_pnl, signed=True, privacy_mode=privacy)
-        daily_pct = format_percent(snapshot.daily_pnl_rate, signed=True)
-        total_asset_str = format_money(snapshot.total_asset, privacy_mode=privacy)
-        hold_amt = format_money(snapshot.total_holding_pnl, signed=True, compact=True, privacy_mode=privacy)
-        hold_pct = format_percent(snapshot.total_holding_pnl_rate, signed=True)
-        realized_amt = format_money(snapshot.total_realized_pnl, signed=True, compact=True, privacy_mode=privacy)
-        cash_amt = format_money(snapshot.cash_available, compact=True, privacy_mode=privacy)
-        pos_pct = format_percent(snapshot.position_ratio, signed=False)
-        bar = _position_bar(snapshot.position_ratio)
-
-        lines.append(f"  当日盈亏: {daily_color}{ANSI_BOLD}{daily_amt}  ({daily_pct}){ANSI_RESET}")
-        lines.append(f"  总 资 产: {ANSI_BOLD}{total_asset_str}{ANSI_RESET}   可用现金: {cash_amt}")
-        lines.append(f"  持仓浮盈: {hold_color}{hold_amt} ({hold_pct}){ANSI_RESET}  已实现: {realized_amt}")
-        lines.append(f"  实时仓位: {pos_pct} {theme.accent_ansi}{bar}{ANSI_RESET}  持仓数: {len(snapshot.positions)}")
+        lines.append(
+            f"  当日盈亏: {daily_color}{ANSI_BOLD}"
+            f"{format_money(snapshot.daily_pnl, True, False, privacy)}  "
+            f"({format_percent(snapshot.daily_pnl_rate, True)}){ANSI_RESET}"
+        )
+        lines.append(
+            f"  总 资 产: {ANSI_BOLD}{format_money(snapshot.total_asset, False, False, privacy)}{ANSI_RESET}   "
+            f"可用现金: {format_money(snapshot.cash_available, False, True, privacy)}"
+        )
+        lines.append(
+            f"  持仓浮盈: {hold_color}{format_money(snapshot.total_holding_pnl, True, True, privacy)} "
+            f"({format_percent(snapshot.total_holding_pnl_rate, True)}){ANSI_RESET}  "
+            f"已实现: {format_money(snapshot.total_realized_pnl, True, True, privacy)}"
+        )
+        lines.append(
+            f"  实时仓位: {format_percent(snapshot.position_ratio, False)} "
+            f"{theme.accent_ansi}{_position_bar(snapshot.position_ratio)}{ANSI_RESET}  "
+            f"持仓数: {len(snapshot.positions)}"
+        )
 
     elif ui_state.active_view == UiView.POSITIONS:
         ordered = sort_positions(snapshot.positions, ui_state.sort_mode, ui_state.sort_descending)
         sort_tag = sort_mode_label(ui_state.sort_mode, ui_state.sort_descending)
         active_col = sort_column_for_mode(ui_state.sort_mode)
         arrow = "▼" if ui_state.sort_descending else "▲"
-
         col_chips: list[str] = []
         for col in (SortColumn.MARKET_VALUE, SortColumn.DAILY, SortColumn.HOLDING):
             label = sort_column_label(col, ui_state.sort_mode)
@@ -221,16 +257,9 @@ def render_tui_frame(
             else:
                 col_chips.append(f"{theme.muted_ansi}{label}{ANSI_RESET}")
 
-        header_hint = "[表头聚焦: A/D切列 Enter排序 S回列表]" if ui_state.sort_header_focused else "[O表头 I反序 5-9直达]"
-        lines.append(
-            f"  持仓明细 ({len(ordered)}只)  排序:{theme.accent_ansi}{sort_tag}{ANSI_RESET}  {header_hint}"
-        )
+        mode_tag = "分时简表" if ui_state.positions_sparkline_mode else "盈亏账本"
+        lines.append(f"  持仓明细 ({len(ordered)}只 · {mode_tag})  排序:{theme.accent_ansi}{sort_tag}{ANSI_RESET}")
         lines.append("  表头: " + "  |  ".join(col_chips))
-        lines.append(
-            f"  {pad_display('名称', 12)} {pad_display('现价', 8, True)} "
-            f"{pad_display('涨跌%', 8, True)} {pad_display('日盈亏', 11, True)} "
-            f"{pad_display('浮盈%', 8, True)} {pad_display('仓位', 6, True)}"
-        )
 
         if not ordered:
             lines.append(f"  {theme.muted_ansi}暂无持仓，请通过浏览器打开管理后台录入持仓{ANSI_RESET}")
@@ -243,16 +272,43 @@ def render_tui_frame(
                 cursor = ">" if is_selected else " "
                 chg_color = direction_ansi(pos.change_percent, theme)
                 day_color = direction_ansi(pos.daily_pnl, theme)
-                chg_str = format_percent(pos.change_percent, signed=True)
-                day_str = format_money(pos.daily_pnl, signed=True, compact=True, privacy_mode=privacy)
-                hold_pct_str = format_percent(pos.holding_pnl_rate, signed=True)
-                weight_str = format_percent(pos.weight_ratio, signed=False)
                 lines.append(
                     f"{cursor} {pad_display(pos.name, 12)} "
-                    f"{chg_color}{pad_display(f'{pos.last_price:.2f}', 8, True)} "
-                    f"{pad_display(chg_str, 8, True)}{ANSI_RESET} "
-                    f"{day_color}{pad_display(day_str, 11, True)}{ANSI_RESET} "
-                    f"{pad_display(hold_pct_str, 8, True)} {pad_display(weight_str, 6, True)}"
+                    f"{chg_color}{pad_display(_format_stock_price(pos.last_price, pos.security_type == SecurityType.ETF), 8, True)} "
+                    f"{pad_display(format_percent(pos.change_percent, True), 8, True)}{ANSI_RESET} "
+                    f"{day_color}{pad_display(format_money(pos.daily_pnl, True, True, privacy), 11, True)}{ANSI_RESET} "
+                    f"{pad_display(format_percent(pos.holding_pnl_rate, True), 8, True)}"
+                )
+
+    elif ui_state.active_view == UiView.CHART:
+        period_lbl = chart_period_label(ui_state.chart_period)
+        sym_name = chart_snapshot.name if chart_snapshot is not None else "--"
+        sym_code = chart_snapshot.symbol if chart_snapshot is not None else "--"
+        lines.append(
+            f"  {ANSI_BOLD}走势图 [{period_lbl}]{ANSI_RESET} {sym_name} ({sym_code})  "
+            f"均线:{'开' if ui_state.chart_show_ma else '关'}"
+        )
+        if chart_snapshot is None:
+            lines.append("  正在加载走势缓存...")
+        elif ui_state.chart_period == ChartPeriod.INTRADAY:
+            pts = chart_snapshot.intraday_points
+            lines.append(
+                f"  交易日:{chart_snapshot.trading_date}  昨收:{chart_snapshot.prev_close}  "
+                f"分时点数:{len(pts)}  {'缓存命中' if chart_snapshot.cache_hit else '实时拉取'}"
+            )
+            if pts:
+                lines.append(f"  首点:{pts[0].minute_hhmm} {pts[0].price}  末点:{pts[-1].minute_hhmm} {pts[-1].price} (均:{pts[-1].avg_price})")
+        else:
+            bars = chart_snapshot.bars
+            lines.append(
+                f"  K线条数:{len(bars)}  源:{chart_snapshot.source or '-'}  "
+                f"{'缓存命中' if chart_snapshot.cache_hit else '实时拉取'}"
+            )
+            if bars:
+                last = bars[-1]
+                lines.append(
+                    f"  末根 {last.bar_time}: 开{last.open_price} 高{last.high_price} "
+                    f"低{last.low_price} 收{last.close_price}"
                 )
 
     elif ui_state.active_view == UiView.DETAIL:
@@ -260,17 +316,14 @@ def render_tui_frame(
         if not ordered:
             lines.append("  暂无持仓记录")
         else:
-            index = min(ui_state.selected_index, len(ordered) - 1)
-            pos = ordered[index]
+            pos = ordered[min(ui_state.selected_index, len(ordered) - 1)]
             pnl_color = direction_ansi(pos.holding_pnl, theme)
             day_color = direction_ansi(pos.daily_pnl, theme)
             lines.append(
-                f"  {ANSI_BOLD}{pos.name}{ANSI_RESET} ({pos.symbol})  [{pos.security_type.value}]  "
+                f"  {ANSI_BOLD}{pos.name}{ANSI_RESET} ({pos.symbol}) [{pos.security_type.value}]  "
                 f"现价:{pos.last_price:.3f} ({format_percent(pos.change_percent)})"
             )
-            lines.append(
-                f"  持仓均价: {pos.avg_cost_price:.4f}   摊薄保本价: {pos.diluted_cost_price:.4f}"
-            )
+            lines.append(f"  持仓均价: {pos.avg_cost_price:.4f}   摊薄保本价: {pos.diluted_cost_price:.4f}")
             lines.append(
                 f"  持仓浮盈: {pnl_color}{format_money(pos.holding_pnl, True, False, privacy)} "
                 f"({format_percent(pos.holding_pnl_rate)}){ANSI_RESET}  "
@@ -279,8 +332,12 @@ def render_tui_frame(
             qty_str = "****" if privacy else str(pos.quantity)
             lines.append(
                 f"  当日盈亏: {day_color}{format_money(pos.daily_pnl, True, False, privacy)} "
-                f"({format_percent(pos.daily_pnl_rate)}){ANSI_RESET}  "
-                f"股数:{qty_str}  仓位:{format_percent(pos.weight_ratio, False)}"
+                f"({format_percent(pos.daily_pnl_rate)}){ANSI_RESET}  股数:{qty_str}"
+            )
+            lines.append(
+                f"  估值: PE动 {format_valuation(pos.pe_dynamic)} / 静 {format_valuation(pos.pe_static)} / "
+                f"TTM {format_valuation(pos.pe_ttm)}  PB {format_valuation(pos.pb)}  "
+                f"总市值 {format_market_cap_yi(pos.total_market_cap)}"
             )
 
     elif ui_state.active_view == UiView.WATCHLIST:
@@ -294,7 +351,7 @@ def render_tui_frame(
                 f"  自选股 [{active_group.name} {group_idx + 1}/{len(groups)}] ({len(active_group.items)}只) [G切组]"
             )
             if not active_group.items:
-                lines.append(f"  {theme.muted_ansi}本组暂无自选股，请在 Web 后台手动添加或截图导入{ANSI_RESET}")
+                lines.append(f"  {theme.muted_ansi}本组暂无自选股，请在 Web 后台添加{ANSI_RESET}")
             else:
                 start = ui_state.watchlist_scroll_offset
                 end = min(len(active_group.items), start + visible_rows)
@@ -326,22 +383,29 @@ def render_tui_frame(
                     f"({format_percent(item.change_percent)}){ANSI_RESET}  昨收: {item.prev_close_price:.3f}"
                 )
                 lines.append(
-                    f"  今开: {item.open_price:.3f}  最高: {item.high_price:.3f}  最低: {item.low_price:.3f}"
+                    f"  PE动: {format_valuation(item.pe_dynamic)}  PE静: {format_valuation(item.pe_static)}  "
+                    f"PE(TTM): {format_valuation(item.pe_ttm)}  PB: {format_valuation(item.pb)}"
                 )
-                if item.note:
-                    lines.append(f"  备注: {item.note}")
+                lines.append(
+                    f"  总市值: {format_market_cap_yi(item.total_market_cap)}  "
+                    f"换手: {format_percent_direct(item.turnover_rate)}  振幅: {format_percent_direct(item.amplitude)}"
+                )
 
     else:
         counters = metrics.counters
         latency_str = _format_latency_text(metrics)
         lines.append(
             f"  后台: http://{telemetry.lan_ip}:{telemetry.web_port}  "
-            f"源:{snapshot.active_source or '-'}  延迟: {latency_str}  内存: {telemetry.memory_rss_mb:.1f}MB"
+            f"源:{snapshot.active_source or '-'}  延迟: {latency_str}  风格:{ui_style}"
+        )
+        cache_str = (
+            f"缓存库:{cache_stats.db_size_bytes / 1024.0:.0f}KB(K:{cache_stats.kline_bar_count})"
+            if cache_stats is not None
+            else "缓存库:--"
         )
         lines.append(
-            f"  成功:{counters.get('quote_fetch_ok', 0)}  "
-            f"失败:{counters.get('quote_fetch_error', 0)}  切换:{counters.get('quote_source_switch', 0)}  "
-            f"背光:{telemetry.backlight_percent}%"
+            f"  成功:{counters.get('quote_fetch_ok', 0)}  失败:{counters.get('quote_fetch_error', 0)}  "
+            f"背光:{telemetry.backlight_percent}%  {cache_str}"
         )
         hw_detail = _format_status_hardware_line(telemetry)
         if hw_detail:
@@ -353,184 +417,15 @@ def render_tui_frame(
         max_offset = max(0, total_help - STATUS_HELP_VISIBLE_ROWS)
         start = max(0, min(max_offset, ui_state.status_scroll_offset))
         end = min(total_help, start + STATUS_HELP_VISIBLE_ROWS)
-        lines.append(
-            f"  {theme.accent_ansi}快捷键教程 ({start + 1}-{end}/{total_help}, W/S滚动){ANSI_RESET}"
-        )
+        lines.append(f"  {theme.accent_ansi}快捷键教程 ({start + 1}-{end}/{total_help}, W/S滚动){ANSI_RESET}")
         for key_label, desc_text in STATUS_HELP_ITEMS[start:end]:
             lines.append(f"  {theme.accent_ansi}{pad_display(key_label, 11)}{ANSI_RESET} {desc_text}")
 
     lines.append(divider)
     lines.append(
-        f"{theme.muted_ansi}[A/D或1-4切页] [W/S选股] [O表头 I反序 5-9排序] [G切组] [H脱敏] [R刷新]{ANSI_RESET}"
+        f"{theme.muted_ansi}[1-4/A·D切页] [Ent走势/详情] [M均线 V分时 T像素风] [H脱敏 R刷新]{ANSI_RESET}"
     )
     return "\n".join(lines) + "\n"
-
-
-def _find_first_font(candidates: tuple[str, ...], override_path: str = "") -> str | None:
-    """查找首个存在的 TrueType/OpenType 字体路径。"""
-    if override_path.strip() and Path(override_path.strip()).exists():
-        return override_path.strip()
-
-    for candidate in candidates:
-        if Path(candidate).exists():
-            return candidate
-
-    return None
-
-
-@lru_cache(maxsize=4)
-def _load_font_set(font_path: str) -> dict[str, object]:
-    """加载并缓存中文字体与粗体等宽数字字体集合，避免逐帧重复解析 TrueType 文件。"""
-    from PIL import ImageFont
-
-    cjk_file = _find_first_font(_CJK_FONT_CANDIDATES, font_path)
-    mono_file = _find_first_font(_MONO_BOLD_FONT_CANDIDATES) or cjk_file
-    basic_layout = getattr(getattr(ImageFont, "Layout", None), "BASIC", None)
-
-    def _make(path: str | None, size: int) -> object:
-        if path is not None:
-            try:
-                if basic_layout is not None:
-                    return ImageFont.truetype(path, size, layout_engine=basic_layout)
-                return ImageFont.truetype(path, size)
-            except (OSError, TypeError):
-                try:
-                    return ImageFont.truetype(path, size)
-                except OSError:
-                    pass
-        return ImageFont.load_default()
-
-    return {
-        "cjk_lg": _make(cjk_file, 16),
-        "cjk_md": _make(cjk_file, 15),
-        "cjk_sm": _make(cjk_file, 13),
-        "cjk_xs": _make(cjk_file, 12),
-        "num_hero": _make(mono_file, 26),
-        "num_hero_compact": _make(mono_file, 21),
-        "num_lg": _make(mono_file, 17),
-        "num_md": _make(mono_file, 15),
-        "num_sm": _make(mono_file, 13),
-        "num_xs": _make(mono_file, 12),
-    }
-
-
-def _select_font_for_text(text: str, mono_font: object, cjk_font: object) -> object:
-    """纯 ASCII 与温度符号 ° 优先用 JetBrainsMono-Bold，含中文（如 万/亿/密）自动切中文字体防方框乱码。"""
-    if all(ord(ch) < 128 or ch == "°" for ch in text):
-        return mono_font
-
-    return cjk_font
-
-
-def _format_card_money(amount: Decimal, signed: bool, privacy: bool) -> str:
-    """面向 100px 窄卡片的紧凑金额格式：万/亿级用紧凑单位，千元级去角分防裁切。"""
-    if privacy:
-        return "****"
-
-    prefix = ""
-    if signed:
-        if amount > Decimal("0"):
-            prefix = "+"
-        elif amount < Decimal("0"):
-            prefix = "-"
-    elif amount < Decimal("0"):
-        prefix = "-"
-
-    abs_val = abs(amount)
-    if abs_val >= Decimal("100000000"):
-        return f"{prefix}{abs_val / Decimal('100000000'):.2f}亿"
-
-    if abs_val >= Decimal("10000"):
-        return f"{prefix}{abs_val / Decimal('10000'):.2f}万"
-
-    if abs_val >= Decimal("1000"):
-        return f"{prefix}{abs_val:,.0f}"
-
-    return f"{prefix}{abs_val:,.2f}"
-
-
-def _format_stock_price(price: Decimal, is_etf: bool) -> str:
-    """按 A 股惯例格式化现价：场内 ETF 显示 3 位小数，股票显示 2 位小数。"""
-    if is_etf:
-        return f"{price:.3f}"
-
-    return f"{price:.2f}"
-
-
-@lru_cache(maxsize=512)
-def _measure_text_cached(font: object, text: str) -> int:
-    """缓存文本渲染像素宽度，避免高频翻页/选股时重复触发 FreeType 度量。"""
-    if not text:
-        return 0
-
-    getbbox = getattr(font, "getbbox", None)
-    if callable(getbbox):
-        bbox = getbbox(text)
-        return int(bbox[2] - bbox[0])
-
-    return len(text) * 8
-
-
-@lru_cache(maxsize=512)
-def _rasterize_text_cached(font: object, text: str) -> tuple[object | None, int, int]:
-    """缓存单行文本的 L 通道光栅化掩码及基线偏移（有界 512 项，约 350KB 上限）。"""
-    if not text:
-        return None, 0, 0
-
-    getmask2 = getattr(font, "getmask2", None)
-    if not callable(getmask2):
-        return None, 0, 0
-
-    from PIL import Image
-
-    core_mask, offset = getmask2(text)
-    width_px, height_px = core_mask.size
-    if width_px <= 0 or height_px <= 0:
-        return None, int(offset[0]), int(offset[1])
-
-    mask_image = Image.frombytes("L", (width_px, height_px), bytes(core_mask))
-    return mask_image, int(offset[0]), int(offset[1])
-
-
-def _measure_width(draw: object, text: str, font: object) -> int:
-    """精确测量文本渲染像素宽度（优先走缓存），确保右对齐与防溢出准确。"""
-    if getattr(font, "getbbox", None) is not None:
-        return _measure_text_cached(font, text)
-
-    bbox = draw.textbbox((0, 0), text, font=font)  # type: ignore[attr-defined]
-    return int(bbox[2] - bbox[0])
-
-
-def _draw_text(
-    draw: object,
-    xy: tuple[int, int],
-    text: str,
-    fill: tuple[int, int, int],
-    font: object,
-) -> None:
-    """优先使用缓存光栅掩码高速贴图绘制单行文本，缺失能力时回退标准 draw.text。"""
-    if not text:
-        return
-
-    mask_image, offset_x, offset_y = _rasterize_text_cached(font, text)
-    if mask_image is not None:
-        draw.bitmap((xy[0] + offset_x, xy[1] + offset_y), mask_image, fill=fill)  # type: ignore[attr-defined]
-        return
-
-    draw.text(xy, text, fill=fill, font=font)  # type: ignore[attr-defined]
-
-
-def _draw_right_aligned(
-    draw: object,
-    right_x: int,
-    top_y: int,
-    text: str,
-    fill: tuple[int, int, int],
-    font: object,
-) -> None:
-    """按精确像素宽度右对齐绘制文本。"""
-    text_w = _measure_width(draw, text, font)
-    _draw_text(draw, (max(0, right_x - text_w), top_y), text, fill=fill, font=font)
 
 
 def _draw_battery_icon(
@@ -541,23 +436,13 @@ def _draw_battery_icon(
     theme: ThemePalette,
 ) -> None:
     """在顶栏左侧绘制清晰的像素电池图标。"""
-    body_w = 18
-    body_h = 10
-    draw.rectangle(  # type: ignore[attr-defined]
-        (left_x, top_y, left_x + body_w, top_y + body_h),
-        outline=theme.muted_rgb,
-        width=1,
-    )
-    draw.rectangle(  # type: ignore[attr-defined]
-        (left_x + body_w + 1, top_y + 3, left_x + body_w + 3, top_y + body_h - 3),
-        fill=theme.muted_rgb,
-    )
+    body_w = 16
+    body_h = 9
+    draw.rectangle((left_x, top_y, left_x + body_w, top_y + body_h), outline=theme.muted_rgb, width=1)  # type: ignore[attr-defined]
+    draw.rectangle((left_x + body_w + 1, top_y + 2, left_x + body_w + 2, top_y + body_h - 2), fill=theme.muted_rgb)  # type: ignore[attr-defined]
     fill_w = max(1, int(round((body_w - 4) * max(0, min(100, percent)) / 100.0)))
     fill_color = theme.warn_rgb if percent <= 20 else theme.down_rgb
-    draw.rectangle(  # type: ignore[attr-defined]
-        (left_x + 2, top_y + 2, left_x + 2 + fill_w, top_y + body_h - 2),
-        fill=fill_color,
-    )
+    draw.rectangle((left_x + 2, top_y + 2, left_x + 2 + fill_w, top_y + body_h - 2), fill=fill_color)  # type: ignore[attr-defined]
 
 
 def _draw_sort_arrow(
@@ -567,20 +452,11 @@ def _draw_sort_arrow(
     descending: bool,
     fill: tuple[int, int, int],
 ) -> None:
-    """用矢量多边形绘制 7×4 像素排序方向三角，避免依赖字体中 ▲/▼ 字形。"""
+    """绘制 5×4 像素排序方向三角。"""
     if descending:
-        points = (
-            (left_x, center_y - 2),
-            (left_x + 6, center_y - 2),
-            (left_x + 3, center_y + 2),
-        )
+        points = ((left_x, center_y - 2), (left_x + 4, center_y - 2), (left_x + 2, center_y + 2))
     else:
-        points = (
-            (left_x, center_y + 2),
-            (left_x + 6, center_y + 2),
-            (left_x + 3, center_y - 2),
-        )
-
+        points = ((left_x, center_y + 2), (left_x + 4, center_y + 2), (left_x + 2, center_y - 2))
     draw.polygon(points, fill=fill)  # type: ignore[attr-defined]
 
 
@@ -594,40 +470,245 @@ def _draw_sort_header_chip(
     descending: bool,
     font: object,
     theme: ThemePalette,
+    is_pixel: bool,
 ) -> None:
-    """绘制持仓页可聚焦排序表头标签，支持激活高亮、方向三角与聚焦选择框。"""
-    pad_x = 4
-    arrow_gap = 3
-    arrow_width = 7
-    text_width = _measure_width(draw, label, font)
-    content_width = text_width + (arrow_gap + arrow_width if is_active else 0)
+    """绘制持仓页轻量可聚焦排序表头标签。"""
+    pad_x = 3
+    arrow_gap = 2
+    arrow_w = 5
+    text_w = measure_width(draw, label, font)
+    content_w = text_w + (arrow_gap + arrow_w if is_active else 0)
 
     if align_right:
         box_right = anchor_x
-        box_left = max(0, box_right - content_width - pad_x * 2)
+        box_left = max(0, box_right - content_w - pad_x * 2)
     else:
         box_left = anchor_x
-        box_right = box_left + content_width + pad_x * 2
+        box_right = box_left + content_w + pad_x * 2
 
     if is_focused:
-        draw.rounded_rectangle(  # type: ignore[attr-defined]
-            (box_left, 25, box_right, 43),
-            radius=3,
-            fill=theme.border_rgb,
+        draw_pill(
+            draw,
+            (box_left, 24, box_right, 39),
+            fill=theme.sel_rgb,
             outline=theme.accent_rgb,
+            is_pixel=is_pixel,
+            radius=2,
         )
 
     text_color = theme.accent_rgb if (is_active or is_focused) else theme.muted_rgb
     text_x = box_left + pad_x
-    _draw_text(draw, (text_x, 27), label, fill=text_color, font=font)
-
+    draw_text(draw, (text_x, 26), label, fill=text_color, font=font, is_pixel=is_pixel)
     if is_active:
-        _draw_sort_arrow(
-            draw=draw,
-            left_x=text_x + text_width + arrow_gap,
-            center_y=34,
-            descending=descending,
-            fill=text_color,
+        _draw_sort_arrow(draw, text_x + text_w + arrow_gap, 31, descending, text_color)
+
+
+def _draw_topbar(
+    draw: object,
+    width: int,
+    snapshot: PortfolioSnapshot,
+    telemetry: DeviceTelemetry,
+    privacy: bool,
+    stale_warn_seconds: float,
+    idle_poll_seconds: float,
+    theme: ThemePalette,
+    fonts: dict[str, object],
+    is_pixel: bool,
+) -> None:
+    """绘制 22px 无厚底块极简顶栏 + 1px 清晰分割线（y=21）。"""
+    draw.line((6, 21, width - 6, 21), fill=theme.border_rgb, width=1)  # type: ignore[attr-defined]
+
+    cursor_x = 6
+    if telemetry.battery_percent is not None:
+        _draw_battery_icon(draw, cursor_x, 6, telemetry.battery_percent, theme)
+        cursor_x += 22
+        batt_str = f"{telemetry.battery_percent}%"
+        draw_text(draw, (cursor_x, 4), batt_str, fill=theme.text_rgb, font=fonts["num_xs"], is_pixel=is_pixel)
+        cursor_x = max(60, cursor_x + measure_width(draw, batt_str, fonts["num_xs"]) + 6)
+
+    # 交易时段圆点/方块指示器 + 中文时段签
+    is_trading = snapshot.session_state in (MarketSessionState.TRADING, MarketSessionState.CALL_AUCTION)
+    dot_col = theme.down_rgb if is_trading else theme.faint_rgb
+    if is_pixel:
+        draw.rectangle((cursor_x, 8, cursor_x + 4, 12), fill=dot_col)  # type: ignore[attr-defined]
+    else:
+        draw.ellipse((cursor_x, 8, cursor_x + 4, 12), fill=dot_col)  # type: ignore[attr-defined]
+    cursor_x += 7
+
+    session_label = session_display_label(snapshot.session_state)
+    draw_text(draw, (cursor_x, 4), session_label, fill=theme.accent_rgb, font=fonts["cjk_xs"], is_pixel=is_pixel)
+    cursor_x += measure_width(draw, session_label, fonts["cjk_xs"]) + 5
+
+    sync_label, is_warn = _sync_badge(snapshot, stale_warn_seconds, idle_poll_seconds)
+    show_sync = is_warn or sync_label in ("待同步", "待录入")
+    if show_sync:
+        draw_text(
+            draw,
+            (cursor_x, 4),
+            sync_label,
+            fill=theme.warn_rgb if is_warn else theme.muted_rgb,
+            font=fonts["cjk_xs"],
+            is_pixel=is_pixel,
+        )
+        cursor_x += measure_width(draw, sync_label, fonts["cjk_xs"]) + 5
+    else:
+        cursor_x = max(cursor_x, 108)
+
+    time_part = snapshot.generated_at[11:16] if len(snapshot.generated_at) >= 16 else "--:--"
+    right_label = f"密 {time_part}" if privacy else time_part
+    right_font = select_font_for_text(right_label, fonts["num_sm"], fonts["cjk_xs"])
+    right_edge_limit = width - 6 - measure_width(draw, right_label, right_font) - 6
+    draw_right_aligned(draw, width - 6, 4, right_label, theme.muted_rgb, right_font, is_pixel=is_pixel)
+
+    # 中段固定等宽系统遥测（自动避让右侧时间）
+    tokens: list[tuple[str, tuple[int, int, int]]] = []
+    if telemetry.cpu_percent is not None:
+        col = theme.warn_rgb if telemetry.cpu_percent >= 85.0 else theme.faint_rgb
+        tokens.append((f"C{_format_fixed_two_digit(telemetry.cpu_percent)}%", col))
+    if telemetry.mem_used_percent is not None:
+        col = theme.warn_rgb if telemetry.mem_used_percent >= 88.0 else theme.faint_rgb
+        tokens.append((f"M{_format_fixed_two_digit(telemetry.mem_used_percent)}%", col))
+    if telemetry.cpu_temp_c is not None:
+        col = theme.warn_rgb if telemetry.cpu_temp_c >= 70.0 else theme.faint_rgb
+        tokens.append((f"{_format_fixed_two_digit(telemetry.cpu_temp_c)}°", col))
+    if telemetry.battery_voltage_v is not None:
+        col = theme.warn_rgb if telemetry.battery_voltage_v <= 3.50 else theme.faint_rgb
+        tokens.append((f"{telemetry.battery_voltage_v:4.2f}V", col))
+
+    for token_text, token_col in tokens:
+        t_font = select_font_for_text(token_text, fonts["num_tiny"], fonts["cjk_tiny"])
+        tw = measure_width(draw, token_text, t_font)
+        if cursor_x + tw > right_edge_limit:
+            break
+        draw_text(draw, (cursor_x, 5), token_text, fill=token_col, font=t_font, is_pixel=is_pixel)
+        cursor_x += tw + 5
+
+
+def _draw_footer(
+    draw: object,
+    width: int,
+    height: int,
+    left_text: str,
+    right_text: str,
+    theme: ThemePalette,
+    fonts: dict[str, object],
+    is_pixel: bool,
+) -> None:
+    """绘制 14px 轻量化底栏（左侧状态，右侧快捷键提示）。"""
+    left_font = select_font_for_text(left_text, fonts["num_tiny"], fonts["cjk_tiny"])
+    right_font = select_font_for_text(right_text, fonts["num_tiny"], fonts["cjk_tiny"])
+    draw_text(draw, (6, height - 13), left_text, fill=theme.faint_rgb, font=left_font, is_pixel=is_pixel)
+    draw_right_aligned(draw, width - 6, height - 13, right_text, theme.faint_rgb, right_font, is_pixel=is_pixel)
+
+
+def _draw_scrollbar(
+    draw: object,
+    width: int,
+    top_y: int,
+    bottom_y: int,
+    total_items: int,
+    visible_items: int,
+    scroll_offset: int,
+    theme: ThemePalette,
+) -> None:
+    """绘制右侧 2px 极细像素滚动指示条。"""
+    if total_items <= visible_items or total_items <= 0:
+        return
+
+    track_h = max(8, bottom_y - top_y)
+    thumb_h = max(8, int(round(track_h * visible_items / float(total_items))))
+    max_off = max(1, total_items - visible_items)
+    thumb_y = top_y + int(round((track_h - thumb_h) * min(max_off, scroll_offset) / float(max_off)))
+    draw.rectangle((width - 3, thumb_y, width - 2, min(bottom_y, thumb_y + thumb_h)), fill=theme.faint_rgb)  # type: ignore[attr-defined]
+
+
+def _draw_pixel_progress_bar(
+    draw: object,
+    box: tuple[int, int, int, int],
+    ratio: Decimal,
+    theme: ThemePalette,
+) -> None:
+    """绘制像素分段式仓位进度条。"""
+    x0, y0, x1, y1 = box
+    clamped = max(0.0, min(1.0, float(ratio)))
+    total_w = max(1, x1 - x0)
+    seg_w = 6
+    gap = 2
+    step = seg_w + gap
+    seg_count = max(1, total_w // step)
+    filled_count = int(round(seg_count * clamped))
+    for idx in range(seg_count):
+        sx0 = x0 + idx * step
+        sx1 = min(x1, sx0 + seg_w - 1)
+        col = theme.accent_rgb if idx < filled_count else theme.border_rgb
+        draw.rectangle((sx0, y0, sx1, y1), fill=col)  # type: ignore[attr-defined]
+
+
+def _render_valuation_2x2_cards(
+    draw: object,
+    item: object,
+    is_etf: bool,
+    theme: ThemePalette,
+    fonts: dict[str, object],
+    is_pixel: bool,
+) -> None:
+    """绘制完整的个股估值与盘口 2×2 轻量信息卡（PE 动/静/TTM、PB、总/流通市值、换手/振幅/涨跌停）。"""
+    pe_dyn = format_valuation(getattr(item, "pe_dynamic", None))
+    pe_sta = format_valuation(getattr(item, "pe_static", None))
+    pe_ttm = format_valuation(getattr(item, "pe_ttm", None))
+    pb_str = format_valuation(getattr(item, "pb", None))
+    tot_mv = format_market_cap_yi(getattr(item, "total_market_cap", None))
+    flt_mv = format_market_cap_yi(getattr(item, "float_market_cap", None))
+    turn_str = format_percent_direct(getattr(item, "turnover_rate", None))
+    amp_str = format_percent_direct(getattr(item, "amplitude", None))
+    amt_str = format_amount_wan(getattr(item, "amount_wan", None))
+    hi_p = getattr(item, "high_price", ZERO)
+    lo_p = getattr(item, "low_price", ZERO)
+    open_p = getattr(item, "open_price", ZERO)
+    prev_p = getattr(item, "prev_close_price", ZERO)
+
+    if is_etf:
+        card1_main = "场内 ETF"
+        card1_sub = "无 PE / PB 指标"
+        card2_main = f"额 {amt_str}"
+        card2_sub = f"总 {tot_mv}"
+    else:
+        card1_main = f"动 {pe_dyn}"
+        card1_sub = f"静{pe_sta} TTM{pe_ttm}"
+        card2_main = f"PB {pb_str}"
+        card2_sub = f"总{tot_mv} 流{flt_mv}"
+
+    hi_str = _format_stock_price(hi_p, is_etf) if hi_p > ZERO else "--"
+    lo_str = _format_stock_price(lo_p, is_etf) if lo_p > ZERO else "--"
+    open_str = _format_stock_price(open_p, is_etf) if open_p > ZERO else "--"
+    prev_str = _format_stock_price(prev_p, is_etf) if prev_p > ZERO else "--"
+
+    cards = (
+        (6, 48, "市盈率 PE (动/静/TTM)", card1_main, card1_sub, theme.text_rgb),
+        (163, 48, "市净率 PB / 市值", card2_main, card2_sub, theme.accent_rgb),
+        (6, 102, "最高 / 最低 / 今开", f"{hi_str} / {lo_str}", f"开{open_str} 昨{prev_str}", theme.text_rgb),
+        (163, 102, "换手率 / 振幅 / 额", f"{turn_str} · {amp_str}", f"成交额 {amt_str}", theme.text_rgb),
+    )
+    for left_x, top_y, label, main_val, sub_val, val_col in cards:
+        draw_pill(
+            draw,
+            (left_x, top_y, left_x + 151, top_y + 49),
+            fill=theme.card_rgb,
+            outline=theme.border_rgb,
+            is_pixel=is_pixel,
+            radius=3,
+        )
+        draw_text(draw, (left_x + 6, top_y + 3), label, fill=theme.muted_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
+        m_font = select_font_for_text(main_val, fonts["num_sm"], fonts["cjk_sm"])
+        draw_text(draw, (left_x + 6, top_y + 17), truncate_display(main_val, 19), fill=val_col, font=m_font, is_pixel=is_pixel)
+        s_font = select_font_for_text(sub_val, fonts["num_tiny"], fonts["cjk_tiny"])
+        draw_text(
+            draw,
+            (left_x + 6, top_y + 34),
+            truncate_display(sub_val, 22),
+            fill=theme.muted_rgb,
+            font=s_font,
+            is_pixel=is_pixel,
         )
 
 
@@ -642,114 +723,95 @@ def render_rgb_frame(
     stale_warn_seconds: float = 20.0,
     idle_poll_seconds: float = 60.0,
     font_path: str = "",
-    visible_rows: int = 3,
+    visible_rows: int = 4,
+    ui_style: str = UiStyle.TERMINAL.value,
+    pixel_font_dir: str = "",
+    chart_snapshot: ChartSnapshot | None = None,
+    sparklines: Mapping[str, SparklineSnapshot] | None = None,
+    cache_stats: MarketCacheStats | None = None,
+    esc_hold_progress: float | None = None,
 ) -> bytes | None:
-    """使用可选 Pillow 将当前视图渲染为 320×170 RGB888 字节帧（供 /dev/fb0 显示）。
-
-    若当前环境未安装 Pillow，安全返回 None，由调用方自动走 TUI 回退路径。
-    """
+    """使用可选 Pillow 将当前视图渲染为 320×170 RGB888 字节帧（支持 terminal / pixel 双风格）。"""
     try:
         from PIL import Image, ImageDraw
     except ImportError:
         return None
 
     theme: ThemePalette = get_theme(color_scheme)
+    is_pixel = ui_style == UiStyle.PIXEL.value
     image = Image.new("RGB", (width, height), theme.bg_rgb)
     draw = ImageDraw.Draw(image)
-    fonts = _load_font_set(font_path)
+    fonts = load_font_set(font_path=font_path, ui_style=ui_style, pixel_font_dir=pixel_font_dir)
     privacy = ui_state.privacy_mode
+    spark_map = sparklines or {}
 
-    # 顶栏（24px，方案 A）：左段电量+时段（仅告警/未就绪时显示同步徽标），中段动态排布系统遥测，右段精确右对齐时间
-    draw.rectangle((0, 0, width - 1, 23), fill=theme.card_rgb)
-    draw.line((0, 23, width - 1, 23), fill=theme.border_rgb, width=1)
-
-    cursor_x = 6
-    if telemetry.battery_percent is not None:
-        _draw_battery_icon(draw, cursor_x, 7, telemetry.battery_percent, theme)
-        cursor_x += 23
-        batt_str = f"{telemetry.battery_percent}%"
-        _draw_text(draw, (cursor_x, 4), batt_str, fill=theme.text_rgb, font=fonts["num_sm"])
-        cursor_x = max(66, cursor_x + _measure_width(draw, batt_str, fonts["num_sm"]) + 6)
-
-    session_label = session_display_label(snapshot.session_state)
-    _draw_text(draw, (cursor_x, 4), session_label, fill=theme.accent_rgb, font=fonts["cjk_xs"])
-    cursor_x += _measure_width(draw, session_label, fonts["cjk_xs"]) + 6
-
-    sync_label, is_warn = _sync_badge(snapshot, stale_warn_seconds, idle_poll_seconds)
-    show_sync_in_topbar = is_warn or sync_label in ("待同步", "待录入")
-    if show_sync_in_topbar:
-        _draw_text(
-            draw,
-            (cursor_x, 4),
-            sync_label,
-            fill=theme.warn_rgb if is_warn else theme.muted_rgb,
-            font=fonts["cjk_xs"],
+    # 走势图表页独占全屏高信息密度布局（不画常规顶栏）
+    if ui_state.active_view == UiView.CHART:
+        render_chart_view(
+            draw=draw,
+            width=width,
+            height=height,
+            snapshot=snapshot,
+            ui_state=ui_state,
+            chart_snapshot=chart_snapshot,
+            theme=theme,
+            fonts=fonts,
+            is_pixel=is_pixel,
         )
-        cursor_x += _measure_width(draw, sync_label, fonts["cjk_xs"]) + 6
-    else:
-        # 正常态将中段硬件遥测锚定在固定 X 起点，避免“午休/交易中”或电量位数变化引起抖动
-        cursor_x = max(cursor_x, 108)
+        if esc_hold_progress is not None:
+            draw_esc_hold_bar(draw, width, height, esc_hold_progress, fonts["cjk_xs"], theme, is_pixel=is_pixel)
+        return image.tobytes()
 
-    time_part = snapshot.generated_at[11:16] if len(snapshot.generated_at) >= 16 else "--:--"
-    right_label = f"密 {time_part}" if privacy else time_part
-    right_font = _select_font_for_text(right_label, fonts["num_sm"], fonts["cjk_xs"])
-    right_text_width = _measure_width(draw, right_label, right_font)
-    right_edge_limit = width - 6 - right_text_width - 6
-    _draw_right_aligned(draw, width - 6, 4, right_label, theme.text_rgb, right_font)
-
-    # 顶栏中段：统一使用 JetBrainsMono-Bold 固定宽度展示 CPU / 内存 / CPU温度 / 电压，绝不抖动或重叠
-    topbar_tokens: list[tuple[str, tuple[int, int, int]]] = []
-    if telemetry.cpu_percent is not None:
-        cpu_color = theme.warn_rgb if telemetry.cpu_percent >= 85.0 else theme.muted_rgb
-        topbar_tokens.append((f"C{_format_fixed_two_digit(telemetry.cpu_percent)}%", cpu_color))
-    if telemetry.mem_used_percent is not None:
-        mem_color = theme.warn_rgb if telemetry.mem_used_percent >= 88.0 else theme.muted_rgb
-        topbar_tokens.append((f"M{_format_fixed_two_digit(telemetry.mem_used_percent)}%", mem_color))
-    if telemetry.cpu_temp_c is not None:
-        temp_color = theme.warn_rgb if telemetry.cpu_temp_c >= 70.0 else theme.muted_rgb
-        topbar_tokens.append((f"{_format_fixed_two_digit(telemetry.cpu_temp_c)}°", temp_color))
-    if telemetry.battery_voltage_v is not None:
-        volt_color = theme.warn_rgb if telemetry.battery_voltage_v <= 3.50 else theme.muted_rgb
-        topbar_tokens.append((f"{telemetry.battery_voltage_v:4.2f}V", volt_color))
-
-    for token_text, token_color in topbar_tokens:
-        token_font = _select_font_for_text(token_text, fonts["num_xs"], fonts["cjk_xs"])
-        token_width = _measure_width(draw, token_text, token_font)
-        if cursor_x + token_width > right_edge_limit:
-            break
-        _draw_text(draw, (cursor_x, 5), token_text, fill=token_color, font=token_font)
-        cursor_x += token_width + 6
+    _draw_topbar(
+        draw=draw,
+        width=width,
+        snapshot=snapshot,
+        telemetry=telemetry,
+        privacy=privacy,
+        stale_warn_seconds=stale_warn_seconds,
+        idle_poll_seconds=idle_poll_seconds,
+        theme=theme,
+        fonts=fonts,
+        is_pixel=is_pixel,
+    )
 
     if ui_state.active_view == UiView.HOME:
         daily_color = direction_rgb(snapshot.daily_pnl, theme)
         hold_color = direction_rgb(snapshot.total_holding_pnl, theme)
+        cum_color = direction_rgb(snapshot.total_cum_pnl, theme)
         daily_amt = format_money(snapshot.daily_pnl, signed=True, privacy_mode=privacy)
-        daily_pct = format_percent(snapshot.daily_pnl_rate, signed=True)
         asset_str = format_money(snapshot.total_asset, privacy_mode=privacy)
 
-        _draw_text(draw, (8, 28), "当日盈亏", fill=theme.muted_rgb, font=fonts["cjk_xs"])
-
+        draw_text(draw, (6, 25), "当日盈亏", fill=theme.muted_rgb, font=fonts["cjk_xs"], is_pixel=is_pixel)
         hero_font = fonts["num_hero"]
-        pct_width = _measure_width(draw, daily_pct, fonts["num_lg"])
-        if _measure_width(draw, daily_amt, hero_font) + pct_width + 24 > width:
+        if measure_width(draw, daily_amt, hero_font) > width - 86:
             hero_font = fonts["num_hero_compact"]
+        draw_text(draw, (6, 40), daily_amt, fill=daily_color, font=hero_font, is_pixel=is_pixel)
 
-        _draw_text(draw, (8, 43), daily_amt, fill=daily_color, font=hero_font)
-        _draw_right_aligned(draw, width - 8, 49, daily_pct, daily_color, fonts["num_lg"])
+        # 右侧高对比实心涨跌幅胶囊
+        draw_change_chip(
+            draw=draw,
+            box=(width - 70, 42, width - 6, 58),
+            change_ratio=snapshot.daily_pnl_rate,
+            theme=theme,
+            font=fonts["num_xs"],
+            is_pixel=is_pixel,
+        )
 
-        _draw_text(draw, (8, 77), "总资产", fill=theme.muted_rgb, font=fonts["cjk_sm"])
-        _draw_text(draw, (58, 76), asset_str, fill=theme.text_rgb, font=fonts["num_lg"])
-        ratio_tag = f"仓 {format_percent(snapshot.position_ratio, False)}"
-        ratio_font = _select_font_for_text(ratio_tag, fonts["num_sm"], fonts["cjk_sm"])
-        _draw_right_aligned(draw, width - 8, 78, ratio_tag, theme.accent_rgb, ratio_font)
+        # 总资产 + 仓位 + 像素分段进度条
+        draw_text(draw, (6, 70), "总资产", fill=theme.muted_rgb, font=fonts["cjk_xs"], is_pixel=is_pixel)
+        draw_text(draw, (48, 69), asset_str, fill=theme.text_rgb, font=fonts["num_md"], is_pixel=is_pixel)
+        ratio_tag = f"仓位 {format_percent(snapshot.position_ratio, False)}"
+        r_font = select_font_for_text(ratio_tag, fonts["num_xs"], fonts["cjk_xs"])
+        draw_right_aligned(draw, width - 6, 70, ratio_tag, theme.accent_rgb, r_font, is_pixel=is_pixel)
 
-        # 底栏三列卡片（y=102..164，宽 100px，字号清晰且中英文自动选字防乱码）
-        card_top = 102
-        card_bottom = height - 5
-        col_width = (width - 20) // 3
-        cum_color = direction_rgb(snapshot.total_cum_pnl, theme)
+        _draw_pixel_progress_bar(draw, (6, 88, width - 6, 92), snapshot.position_ratio, theme)
+        draw_dotted_hline(draw, 6, width - 6, 98, theme.border_rgb, step=3)
+
+        # 底部三列轻分区（无厚卡片外框，仅 1px 竖细分割线）
+        col_w = (width - 12) // 3
         realized_short = _format_card_money(snapshot.total_realized_pnl, signed=True, privacy=privacy)
-        cards = [
+        metrics_3 = (
             (
                 "持仓浮盈",
                 _format_card_money(snapshot.total_holding_pnl, signed=True, privacy=privacy),
@@ -768,229 +830,213 @@ def render_rgb_frame(
                 f"落袋 {realized_short}",
                 theme.text_rgb,
             ),
-        ]
-        for idx, (label, val_main, val_sub, val_color) in enumerate(cards):
-            left = 5 + idx * (col_width + 5)
-            right = left + col_width
-            draw.rounded_rectangle(
-                (left, card_top, right, card_bottom),
-                radius=5,
-                fill=theme.card_rgb,
-                outline=theme.border_rgb,
-            )
-            _draw_text(draw, (left + 6, card_top + 4), label, fill=theme.muted_rgb, font=fonts["cjk_xs"])
-            main_font = _select_font_for_text(val_main, fonts["num_md"], fonts["cjk_md"])
-            if _measure_width(draw, val_main, main_font) > col_width - 10:
-                main_font = _select_font_for_text(val_main, fonts["num_sm"], fonts["cjk_sm"])
-            _draw_text(draw, (left + 6, card_top + 22), val_main, fill=val_color, font=main_font)
-            sub_font = _select_font_for_text(val_sub, fonts["num_sm"], fonts["cjk_xs"])
-            _draw_text(
+        )
+        for idx, (label, val_main, val_sub, val_col) in enumerate(metrics_3):
+            left_x = 6 + idx * col_w
+            if idx > 0:
+                draw.line((left_x - 3, 104, left_x - 3, 148), fill=theme.border_rgb, width=1)  # type: ignore[attr-defined]
+            draw_text(draw, (left_x + 2, 102), label, fill=theme.muted_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
+            m_font = select_font_for_text(val_main, fonts["num_md"], fonts["cjk_sm"])
+            if measure_width(draw, val_main, m_font) > col_w - 6:
+                m_font = select_font_for_text(val_main, fonts["num_xs"], fonts["cjk_xs"])
+            draw_text(draw, (left_x + 2, 117), val_main, fill=val_col, font=m_font, is_pixel=is_pixel)
+            s_font = select_font_for_text(val_sub, fonts["num_tiny"], fonts["cjk_tiny"])
+            draw_text(
                 draw,
-                (left + 6, card_top + 42),
+                (left_x + 2, 136),
                 truncate_display(val_sub, 14),
                 fill=theme.muted_rgb,
-                font=sub_font,
+                font=s_font,
+                is_pixel=is_pixel,
             )
+
+        style_tag = "像素风" if is_pixel else "终端风"
+        _draw_footer(
+            draw,
+            width,
+            height,
+            f"持仓 {len(snapshot.positions)}只 · {style_tag}",
+            "1-4切页  H脱敏  T切风格",
+            theme,
+            fonts,
+            is_pixel,
+        )
 
     elif ui_state.active_view == UiView.POSITIONS:
         ordered = sort_positions(snapshot.positions, ui_state.sort_mode, ui_state.sort_descending)
-        active_col = sort_column_for_mode(ui_state.sort_mode)
-
-        count_text = f"持仓({len(ordered)})"
-        _draw_text(draw, (6, 27), count_text, fill=theme.muted_rgb, font=fonts["cjk_xs"])
-        left_chip_x = 6 + _measure_width(draw, count_text, fonts["cjk_xs"]) + 4
-
-        header_specs = (
-            (SortColumn.MARKET_VALUE, left_chip_x, False),
-            (SortColumn.DAILY, 214, True),
-            (SortColumn.HOLDING, width - 6, True),
-        )
-        for col, anchor_x, align_right in header_specs:
-            _draw_sort_header_chip(
-                draw=draw,
-                anchor_x=anchor_x,
-                align_right=align_right,
-                label=sort_column_label(col, ui_state.sort_mode),
-                is_active=(col == active_col),
-                is_focused=(ui_state.sort_header_focused and col == ui_state.sort_header_column),
-                descending=ui_state.sort_descending,
-                font=fonts["cjk_xs"],
-                theme=theme,
-            )
-
         if not ordered:
-            _draw_text(draw, (24, 78), "暂无持仓，请通过浏览器后台录入", fill=theme.muted_rgb, font=fonts["cjk_md"])
-            url_hint = f"http://{telemetry.lan_ip}:{telemetry.web_port}"
-            _draw_text(draw, (24, 104), url_hint, fill=theme.accent_rgb, font=fonts["num_sm"])
-        else:
+            draw_text(draw, (24, 68), "暂无持仓，请通过浏览器后台录入", fill=theme.muted_rgb, font=fonts["cjk_md"], is_pixel=is_pixel)
+            draw_text(draw, (24, 94), f"http://{telemetry.lan_ip}:{telemetry.web_port}", fill=theme.accent_rgb, font=fonts["num_sm"], is_pixel=is_pixel)
+            _draw_footer(draw, width, height, "持仓(0)", "1-4切页  R刷新", theme, fonts, is_pixel)
+        elif ui_state.positions_sparkline_mode:
+            # 模式 2：迷你分时 Sparkline 高密度视图（一屏 6 只，借鉴 zero-stocks 主屏）
+            spark_rows = 6
+            row_h = 21
+            start_y = 25
             start = ui_state.scroll_offset
-            end = min(len(ordered), start + visible_rows)
+            end = min(len(ordered), start + spark_rows)
             for row_idx, idx in enumerate(range(start, end)):
                 pos = ordered[idx]
-                row_top = 46 + row_idx * 40
-                is_selected = (not ui_state.sort_header_focused) and (idx == ui_state.selected_index)
-                fill_bg = theme.border_rgb if is_selected else theme.card_rgb
-                draw.rounded_rectangle(
-                    (5, row_top, width - 6, row_top + 36),
-                    radius=4,
-                    fill=fill_bg,
-                    outline=theme.accent_rgb if is_selected else theme.border_rgb,
-                )
+                ry = start_y + row_idx * row_h
+                is_sel = idx == ui_state.selected_index
+                if is_sel:
+                    draw_pill(draw, (3, ry, width - 5, ry + row_h - 2), fill=theme.sel_rgb, is_pixel=is_pixel, radius=3)
 
-                # 左列：证券简称 + 常驻仓位占比（市值排序时高亮） + 现价与涨跌幅（按涨跌红绿着色）
-                name_text = truncate_display(pos.name, 9)
-                price_text = _format_stock_price(pos.last_price, pos.security_type == SecurityType.ETF)
-                chg_color = direction_rgb(pos.change_percent, theme)
-                chg_text = format_percent(pos.change_percent, True)
-                weight_color = theme.accent_rgb if ui_state.sort_mode == SortMode.MARKET_VALUE else theme.muted_rgb
-                _draw_text(draw, (9, row_top + 2), name_text, fill=theme.text_rgb, font=fonts["cjk_sm"])
-                weight_x = 9 + _measure_width(draw, name_text, fonts["cjk_sm"]) + 5
-                _draw_text(
-                    draw,
-                    (weight_x, row_top + 3),
-                    format_percent(pos.weight_ratio, False),
-                    fill=weight_color,
-                    font=fonts["num_xs"],
-                )
-                _draw_text(draw, (9, row_top + 19), price_text, fill=chg_color, font=fonts["num_xs"])
-                chg_x = 9 + _measure_width(draw, price_text, fonts["num_xs"]) + 5
-                _draw_text(draw, (chg_x, row_top + 19), chg_text, fill=chg_color, font=fonts["num_xs"])
+                chg_col = direction_rgb(pos.change_percent, theme)
+                draw_text(draw, (7, ry + 3), truncate_display(pos.name, 10), fill=theme.text_rgb, font=fonts["cjk_sm"], is_pixel=is_pixel)
+                draw_sparkline(draw, (96, ry + 3, 156, ry + row_h - 6), spark_map.get(pos.symbol), chg_col, theme)
+                price_str = _format_stock_price(pos.last_price, pos.security_type == SecurityType.ETF)
+                draw_right_aligned(draw, 240, ry + 4, price_str, theme.text_rgb, fonts["num_sm"], is_pixel=is_pixel)
+                draw_change_chip(draw, (246, ry + 2, width - 7, ry + row_h - 4), pos.change_percent, theme, fonts["num_tiny"], is_pixel=is_pixel)
 
-                # 中列：今日盈亏额 + 今日盈亏率
-                day_color = direction_rgb(pos.daily_pnl, theme)
-                day_amt_text = _format_card_money(pos.daily_pnl, signed=True, privacy=privacy)
-                day_amt_font = _select_font_for_text(day_amt_text, fonts["num_sm"], fonts["cjk_sm"])
-                _draw_right_aligned(draw, 210, row_top + 3, day_amt_text, day_color, day_amt_font)
-                _draw_right_aligned(
-                    draw,
-                    210,
-                    row_top + 19,
-                    format_percent(pos.daily_pnl_rate, True),
-                    day_color,
-                    fonts["num_xs"],
-                )
-
-                # 右列：持仓盈亏额 + 持仓盈亏率（移动加权平均成本口径）
-                hold_color = direction_rgb(pos.holding_pnl, theme)
-                hold_amt_text = _format_card_money(pos.holding_pnl, signed=True, privacy=privacy)
-                hold_amt_font = _select_font_for_text(hold_amt_text, fonts["num_sm"], fonts["cjk_sm"])
-                _draw_right_aligned(draw, width - 10, row_top + 3, hold_amt_text, hold_color, hold_amt_font)
-                _draw_right_aligned(
-                    draw,
-                    width - 10,
-                    row_top + 19,
-                    format_percent(pos.holding_pnl_rate, True),
-                    hold_color,
-                    fonts["num_xs"],
-                )
-
-    elif ui_state.active_view == UiView.DETAIL:
-        ordered = sort_positions(snapshot.positions, ui_state.sort_mode, ui_state.sort_descending)
-        if not ordered:
-            _draw_text(draw, (24, 78), "暂无持仓记录", fill=theme.muted_rgb, font=fonts["cjk_md"])
+            _draw_scrollbar(draw, width, start_y, start_y + spark_rows * row_h, len(ordered), spark_rows, start, theme)
+            _draw_footer(draw, width, height, f"持仓分时 ({len(ordered)})", "Ent走势  V账本  W/S选股", theme, fonts, is_pixel)
         else:
-            pos = ordered[min(ui_state.selected_index, len(ordered) - 1)]
-            pnl_color = direction_rgb(pos.holding_pnl, theme)
-            day_color = direction_rgb(pos.daily_pnl, theme)
-            price_text = _format_stock_price(pos.last_price, pos.security_type == SecurityType.ETF)
+            # 模式 1：无厚框 4 行紧凑盈亏账本视图（保留完整 3 列与 O/I/5-9 排序表头）
+            active_col = sort_column_for_mode(ui_state.sort_mode)
+            count_text = f"持仓({len(ordered)})"
+            draw_text(draw, (6, 26), count_text, fill=theme.muted_rgb, font=fonts["cjk_xs"], is_pixel=is_pixel)
+            left_chip_x = 6 + measure_width(draw, count_text, fonts["cjk_xs"]) + 3
 
-            _draw_text(draw, (8, 28), truncate_display(pos.name, 10), fill=theme.text_rgb, font=fonts["cjk_lg"])
-            price_line = f"{price_text} {format_percent(pos.change_percent)}"
-            _draw_right_aligned(draw, width - 8, 30, price_line, day_color, fonts["num_md"])
-
-            cards_2x2 = [
-                (
-                    8,
-                    54,
-                    "持仓均价 / 摊薄保本",
-                    f"{pos.avg_cost_price:.3f}",
-                    f"保本 {pos.diluted_cost_price:.3f}",
-                    theme.text_rgb,
-                ),
-                (
-                    164,
-                    54,
-                    "持仓浮盈",
-                    _format_card_money(pos.holding_pnl, signed=True, privacy=privacy),
-                    format_percent(pos.holding_pnl_rate, True),
-                    pnl_color,
-                ),
-                (
-                    8,
-                    112,
-                    "当日盈亏",
-                    _format_card_money(pos.daily_pnl, signed=True, privacy=privacy),
-                    format_percent(pos.daily_pnl_rate, True),
-                    day_color,
-                ),
-                (
-                    164,
-                    112,
-                    "已实现 / 仓位",
-                    _format_card_money(pos.realized_pnl_cum, signed=True, privacy=privacy),
-                    f"{'****' if privacy else pos.quantity}股 · {format_percent(pos.weight_ratio, False)}",
-                    theme.accent_rgb,
-                ),
-            ]
-            for left_x, top_y, label, main_val, sub_val, val_color in cards_2x2:
-                draw.rounded_rectangle(
-                    (left_x, top_y, left_x + 148, top_y + 52),
-                    radius=5,
-                    fill=theme.card_rgb,
-                    outline=theme.border_rgb,
+            for col, anchor_x, align_right in (
+                (SortColumn.MARKET_VALUE, left_chip_x, False),
+                (SortColumn.DAILY, 214, True),
+                (SortColumn.HOLDING, width - 6, True),
+            ):
+                _draw_sort_header_chip(
+                    draw=draw,
+                    anchor_x=anchor_x,
+                    align_right=align_right,
+                    label=sort_column_label(col, ui_state.sort_mode),
+                    is_active=(col == active_col),
+                    is_focused=(ui_state.sort_header_focused and col == ui_state.sort_header_column),
+                    descending=ui_state.sort_descending,
+                    font=fonts["cjk_xs"],
+                    theme=theme,
+                    is_pixel=is_pixel,
                 )
-                _draw_text(draw, (left_x + 6, top_y + 3), label, fill=theme.muted_rgb, font=fonts["cjk_xs"])
-                val_font = _select_font_for_text(main_val, fonts["num_md"], fonts["cjk_md"])
-                _draw_text(draw, (left_x + 6, top_y + 19), main_val, fill=val_color, font=val_font)
-                sub_font = _select_font_for_text(sub_val, fonts["num_sm"], fonts["cjk_xs"])
-                _draw_text(draw, (left_x + 6, top_y + 36), sub_val, fill=theme.muted_rgb, font=sub_font)
+
+            ledger_rows = max(1, visible_rows)
+            row_h = 28
+            start_y = 41
+            start = ui_state.scroll_offset
+            end = min(len(ordered), start + ledger_rows)
+            for row_idx, idx in enumerate(range(start, end)):
+                pos = ordered[idx]
+                ry = start_y + row_idx * row_h
+                is_sel = (not ui_state.sort_header_focused) and (idx == ui_state.selected_index)
+                if is_sel:
+                    draw_pill(draw, (3, ry, width - 5, ry + row_h - 2), fill=theme.sel_rgb, is_pixel=is_pixel, radius=3)
+                elif row_idx > 0:
+                    draw_dotted_hline(draw, 6, width - 8, ry - 1, theme.border_rgb, step=4)
+
+                # 左列：简称 + 仓位% / 现价 + 涨跌%
+                name_text = truncate_display(pos.name, 10)
+                weight_col = theme.accent_rgb if ui_state.sort_mode == SortMode.MARKET_VALUE else theme.faint_rgb
+                draw_text(draw, (7, ry + 1), name_text, fill=theme.text_rgb, font=fonts["cjk_sm"], is_pixel=is_pixel)
+                wx = 7 + measure_width(draw, name_text, fonts["cjk_sm"]) + 4
+                draw_text(draw, (wx, ry + 2), format_percent(pos.weight_ratio, False), fill=weight_col, font=fonts["num_tiny"], is_pixel=is_pixel)
+
+                chg_col = direction_rgb(pos.change_percent, theme)
+                p_str = _format_stock_price(pos.last_price, pos.security_type == SecurityType.ETF)
+                draw_text(draw, (7, ry + 14), p_str, fill=chg_col, font=fonts["num_tiny"], is_pixel=is_pixel)
+                cx = 7 + measure_width(draw, p_str, fonts["num_tiny"]) + 4
+                draw_text(draw, (cx, ry + 14), format_percent(pos.change_percent, True), fill=chg_col, font=fonts["num_tiny"], is_pixel=is_pixel)
+
+                # 中列：今日盈亏额/率
+                day_col = direction_rgb(pos.daily_pnl, theme)
+                day_amt = _format_card_money(pos.daily_pnl, signed=True, privacy=privacy)
+                d_font = select_font_for_text(day_amt, fonts["num_xs"], fonts["cjk_xs"])
+                draw_right_aligned(draw, 212, ry + 1, day_amt, day_col, d_font, is_pixel=is_pixel)
+                draw_right_aligned(draw, 212, ry + 14, format_percent(pos.daily_pnl_rate, True), day_col, fonts["num_tiny"], is_pixel=is_pixel)
+
+                # 右列：持仓盈亏额/率
+                hold_col = direction_rgb(pos.holding_pnl, theme)
+                hold_amt = _format_card_money(pos.holding_pnl, signed=True, privacy=privacy)
+                h_font = select_font_for_text(hold_amt, fonts["num_xs"], fonts["cjk_xs"])
+                draw_right_aligned(draw, width - 8, ry + 1, hold_amt, hold_col, h_font, is_pixel=is_pixel)
+                draw_right_aligned(draw, width - 8, ry + 14, format_percent(pos.holding_pnl_rate, True), hold_col, fonts["num_tiny"], is_pixel=is_pixel)
+
+            _draw_scrollbar(draw, width, start_y, start_y + ledger_rows * row_h, len(ordered), ledger_rows, start, theme)
+            _draw_footer(draw, width, height, f"排序:{sort_mode_label(ui_state.sort_mode, ui_state.sort_descending)}", "Ent走势  V分时  O排序", theme, fonts, is_pixel)
 
     elif ui_state.active_view == UiView.WATCHLIST:
         groups = snapshot.watchlist_groups
         if not groups:
-            _draw_text(draw, (24, 78), "暂无自选分组，请在 Web 后台添加", fill=theme.muted_rgb, font=fonts["cjk_md"])
+            draw_text(draw, (24, 72), "暂无自选分组，请在 Web 后台添加", fill=theme.muted_rgb, font=fonts["cjk_md"], is_pixel=is_pixel)
         else:
             group_idx = min(ui_state.watchlist_group_index, len(groups) - 1)
             active_group = groups[group_idx]
             header_title = f"自选·{truncate_display(active_group.name, 12)} ({group_idx + 1}/{len(groups)})"
-            _draw_text(draw, (8, 27), header_title, fill=theme.accent_rgb, font=fonts["cjk_xs"])
-            _draw_right_aligned(draw, width - 8, 27, "G切组", theme.muted_rgb, fonts["cjk_xs"])
+            draw_text(draw, (6, 25), header_title, fill=theme.accent_rgb, font=fonts["cjk_xs"], is_pixel=is_pixel)
+            draw_right_aligned(draw, width - 6, 25, f"{len(active_group.items)}只 · G切组", theme.muted_rgb, fonts["cjk_tiny"], is_pixel=is_pixel)
 
             if not active_group.items:
-                _draw_text(draw, (20, 78), "本组暂无自选股，请在后台录入/识图", fill=theme.muted_rgb, font=fonts["cjk_sm"])
-                url_hint = f"http://{telemetry.lan_ip}:{telemetry.web_port}"
-                _draw_text(draw, (20, 104), url_hint, fill=theme.accent_rgb, font=fonts["num_sm"])
+                draw_text(draw, (20, 74), "本组暂无自选股，请在后台录入/识图", fill=theme.muted_rgb, font=fonts["cjk_sm"], is_pixel=is_pixel)
+                draw_text(draw, (20, 98), f"http://{telemetry.lan_ip}:{telemetry.web_port}", fill=theme.accent_rgb, font=fonts["num_sm"], is_pixel=is_pixel)
             else:
+                wl_rows = 5
+                row_h = 22
+                start_y = 41
                 start = ui_state.watchlist_scroll_offset
-                end = min(len(active_group.items), start + visible_rows)
+                end = min(len(active_group.items), start + wl_rows)
                 for row_idx, idx in enumerate(range(start, end)):
                     item = active_group.items[idx]
-                    row_top = 46 + row_idx * 40
-                    is_selected = idx == ui_state.watchlist_selected_index
-                    fill_bg = theme.border_rgb if is_selected else theme.card_rgb
-                    draw.rounded_rectangle(
-                        (5, row_top, width - 6, row_top + 36),
-                        radius=4,
-                        fill=fill_bg,
-                        outline=theme.accent_rgb if is_selected else theme.border_rgb,
-                    )
-                    row_color = direction_rgb(item.change_percent, theme)
-                    price_text = _format_stock_price(item.last_price, item.security_type == SecurityType.ETF)
-                    name_text = truncate_display(item.name, 10)
-                    _draw_text(draw, (10, row_top + 2), name_text, fill=theme.text_rgb, font=fonts["cjk_md"])
-                    sub_code = f"{item.symbol[2:]} {'持' if item.is_held else ''}".strip()
-                    sub_font = _select_font_for_text(sub_code, fonts["num_sm"], fonts["cjk_xs"])
-                    sub_color = theme.accent_rgb if item.is_held else theme.muted_rgb
-                    _draw_text(draw, (10, row_top + 20), sub_code, fill=sub_color, font=sub_font)
-                    _draw_right_aligned(draw, 212, row_top + 9, price_text, theme.text_rgb, fonts["num_md"])
-                    _draw_right_aligned(
-                        draw,
-                        width - 12,
-                        row_top + 9,
-                        format_percent(item.change_percent, True),
-                        row_color,
-                        fonts["num_md"],
-                    )
+                    ry = start_y + row_idx * row_h
+                    is_sel = idx == ui_state.watchlist_selected_index
+                    if is_sel:
+                        draw_pill(draw, (3, ry, width - 5, ry + row_h - 2), fill=theme.sel_rgb, is_pixel=is_pixel, radius=3)
+
+                    chg_col = direction_rgb(item.change_percent, theme)
+                    name_x = 7
+                    if item.is_held:
+                        draw.rectangle((6, ry + 7, 8, ry + 11), fill=theme.accent_rgb)  # type: ignore[attr-defined]
+                        name_x = 11
+                    draw_text(draw, (name_x, ry + 3), truncate_display(item.name, 10), fill=theme.text_rgb, font=fonts["cjk_sm"], is_pixel=is_pixel)
+                    draw_sparkline(draw, (96, ry + 4, 156, ry + row_h - 6), spark_map.get(item.symbol), chg_col, theme)
+                    price_str = _format_stock_price(item.last_price, item.security_type == SecurityType.ETF)
+                    draw_right_aligned(draw, 240, ry + 4, price_str, theme.text_rgb, fonts["num_sm"], is_pixel=is_pixel)
+                    draw_change_chip(draw, (246, ry + 2, width - 7, ry + row_h - 4), item.change_percent, theme, fonts["num_tiny"], is_pixel=is_pixel)
+
+                _draw_scrollbar(draw, width, start_y, start_y + wl_rows * row_h, len(active_group.items), wl_rows, start, theme)
+
+        _draw_footer(draw, width, height, "迷你分时缩略", "Ent走势  G切组  W/S选股", theme, fonts, is_pixel)
+
+    elif ui_state.active_view == UiView.DETAIL:
+        ordered = sort_positions(snapshot.positions, ui_state.sort_mode, ui_state.sort_descending)
+        if not ordered:
+            draw_text(draw, (24, 72), "暂无持仓记录", fill=theme.muted_rgb, font=fonts["cjk_md"], is_pixel=is_pixel)
+        else:
+            pos = ordered[min(ui_state.selected_index, len(ordered) - 1)]
+            is_etf = pos.security_type == SecurityType.ETF
+            pnl_color = direction_rgb(pos.holding_pnl, theme)
+            day_color = direction_rgb(pos.daily_pnl, theme)
+            price_text = _format_stock_price(pos.last_price, is_etf)
+
+            draw_text(draw, (6, 25), truncate_display(pos.name, 10), fill=theme.text_rgb, font=fonts["cjk_md"], is_pixel=is_pixel)
+            page_tag = "账本 1/2" if ui_state.detail_page == 0 else "估值 2/2"
+            px = 6 + measure_width(draw, truncate_display(pos.name, 10), fonts["cjk_md"]) + 6
+            draw_text(draw, (px, 27), page_tag, fill=theme.accent_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
+            draw_right_aligned(draw, width - 6, 26, f"{price_text} {format_percent(pos.change_percent)}", day_color, fonts["num_sm"], is_pixel=is_pixel)
+
+            if ui_state.detail_page == 0:
+                cards_2x2 = (
+                    (6, 48, "持仓均价 / 摊薄保本", f"{pos.avg_cost_price:.3f}", f"保本 {pos.diluted_cost_price:.3f}", theme.text_rgb),
+                    (163, 48, "持仓浮盈", _format_card_money(pos.holding_pnl, True, privacy), format_percent(pos.holding_pnl_rate, True), pnl_color),
+                    (6, 102, "当日盈亏", _format_card_money(pos.daily_pnl, True, privacy), format_percent(pos.daily_pnl_rate, True), day_color),
+                    (163, 102, "已实现 / 仓位", _format_card_money(pos.realized_pnl_cum, True, privacy), f"{'****' if privacy else pos.quantity}股 · {format_percent(pos.weight_ratio, False)}", theme.accent_rgb),
+                )
+                for left_x, top_y, label, main_val, sub_val, val_col in cards_2x2:
+                    draw_pill(draw, (left_x, top_y, left_x + 151, top_y + 49), fill=theme.card_rgb, outline=theme.border_rgb, is_pixel=is_pixel, radius=3)
+                    draw_text(draw, (left_x + 6, top_y + 3), label, fill=theme.muted_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
+                    v_font = select_font_for_text(main_val, fonts["num_md"], fonts["cjk_sm"])
+                    draw_text(draw, (left_x + 6, top_y + 17), main_val, fill=val_col, font=v_font, is_pixel=is_pixel)
+                    s_font = select_font_for_text(sub_val, fonts["num_tiny"], fonts["cjk_tiny"])
+                    draw_text(draw, (left_x + 6, top_y + 34), sub_val, fill=theme.muted_rgb, font=s_font, is_pixel=is_pixel)
+            else:
+                _render_valuation_2x2_cards(draw, pos, is_etf, theme, fonts, is_pixel)
+
+        _draw_footer(draw, width, height, "W/S切账本·估值", "Ent回走势  ESC返回", theme, fonts, is_pixel)
 
     elif ui_state.active_view == UiView.WATCHLIST_DETAIL:
         groups = snapshot.watchlist_groups
@@ -1000,106 +1046,62 @@ def render_rgb_frame(
                 item = active_group.items[min(ui_state.watchlist_selected_index, len(active_group.items) - 1)]
                 row_color = direction_rgb(item.change_percent, theme)
                 is_etf = item.security_type == SecurityType.ETF
-                _draw_text(draw, (8, 28), truncate_display(item.name, 10), fill=theme.text_rgb, font=fonts["cjk_lg"])
-                tag_str = truncate_display(
-                    f"{active_group.name} · {'已持仓' if item.is_held else '仅自选'}",
-                    16,
-                )
-                _draw_right_aligned(draw, width - 8, 30, tag_str, theme.accent_rgb, fonts["cjk_xs"])
+                draw_text(draw, (6, 25), truncate_display(item.name, 10), fill=theme.text_rgb, font=fonts["cjk_md"], is_pixel=is_pixel)
+                price_line = f"{_format_stock_price(item.last_price, is_etf)} {format_percent(item.change_percent, True)}"
+                draw_right_aligned(draw, width - 6, 26, price_line, row_color, fonts["num_sm"], is_pixel=is_pixel)
+                _render_valuation_2x2_cards(draw, item, is_etf, theme, fonts, is_pixel)
 
-                last_str = _format_stock_price(item.last_price, is_etf)
-                prev_str = _format_stock_price(item.prev_close_price, is_etf)
-                open_str = f"开 {_format_stock_price(item.open_price, is_etf)}"
-                high_str = _format_stock_price(item.high_price, is_etf)
-                low_str = f"低 {_format_stock_price(item.low_price, is_etf)}"
-                note_str = truncate_display(item.note or item.security_type.value, 14)
+        _draw_footer(draw, width, height, "基本面估值与盘口", "Ent回走势  ESC返回", theme, fonts, is_pixel)
 
-                cards_2x2 = [
-                    (8, 54, "最新价 / 涨跌幅", last_str, format_percent(item.change_percent, True), row_color),
-                    (164, 54, "昨收 / 今开", prev_str, open_str, theme.text_rgb),
-                    (8, 112, "最高 / 最低", high_str, low_str, theme.text_rgb),
-                    (164, 112, "代码 / 备注", item.symbol, note_str, theme.muted_rgb),
-                ]
-                for left_x, top_y, label, main_val, sub_val, val_color in cards_2x2:
-                    draw.rounded_rectangle(
-                        (left_x, top_y, left_x + 148, top_y + 52),
-                        radius=5,
-                        fill=theme.card_rgb,
-                        outline=theme.border_rgb,
-                    )
-                    _draw_text(draw, (left_x + 6, top_y + 3), label, fill=theme.muted_rgb, font=fonts["cjk_xs"])
-                    val_font = _select_font_for_text(main_val, fonts["num_md"], fonts["cjk_md"])
-                    _draw_text(draw, (left_x + 6, top_y + 19), main_val, fill=val_color, font=val_font)
-                    sub_font = _select_font_for_text(sub_val, fonts["num_sm"], fonts["cjk_xs"])
-                    _draw_text(draw, (left_x + 6, top_y + 36), sub_val, fill=theme.muted_rgb, font=sub_font)
     else:
         counters = metrics.counters
         url_line = f"http://{telemetry.lan_ip}:{telemetry.web_port}"
-        _draw_text(draw, (6, 26), "后台", fill=theme.muted_rgb, font=fonts["cjk_xs"])
-        url_x = 6 + _measure_width(draw, "后台", fonts["cjk_xs"]) + 5
-        _draw_text(draw, (url_x, 27), url_line, fill=theme.accent_rgb, font=fonts["num_xs"])
-        _draw_right_aligned(
-            draw,
-            width - 6,
-            26,
-            f"亮{telemetry.backlight_percent}%",
-            theme.muted_rgb,
-            fonts["cjk_xs"],
-        )
+        draw_text(draw, (6, 24), "后台", fill=theme.muted_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
+        url_x = 6 + measure_width(draw, "后台", fonts["cjk_tiny"]) + 4
+        draw_text(draw, (url_x, 25), url_line, fill=theme.accent_rgb, font=fonts["num_tiny"], is_pixel=is_pixel)
+        style_short = "像素风" if is_pixel else "终端风"
+        draw_right_aligned(draw, width - 6, 24, f"{style_short} 亮{telemetry.backlight_percent}%", theme.muted_rgb, fonts["cjk_tiny"], is_pixel=is_pixel)
 
         if snapshot.last_error:
-            err_line = f"告警:{truncate_display(snapshot.last_error, 34)}"
-            _draw_text(draw, (6, 41), err_line, fill=theme.warn_rgb, font=fonts["cjk_xs"])
+            draw_text(draw, (6, 38), f"告警:{truncate_display(snapshot.last_error, 34)}", fill=theme.warn_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
         else:
             short_latency = "--" if metrics.last_quote_latency_ms is None else f"{metrics.last_quote_latency_ms:.0f}ms"
             stat_line = (
-                f"源:{snapshot.active_source or '-'}  成{counters.get('quote_fetch_ok', 0)}"
-                f"/错{counters.get('quote_fetch_error', 0)}  延:{short_latency}  "
-                f"进程{telemetry.memory_rss_mb:.0f}M"
+                f"源:{snapshot.active_source or '-'} 成{counters.get('quote_fetch_ok', 0)}/"
+                f"错{counters.get('quote_fetch_error', 0)} 延:{short_latency} 进程{telemetry.memory_rss_mb:.0f}M"
             )
-            _draw_text(draw, (6, 41), stat_line, fill=theme.text_rgb, font=fonts["cjk_xs"])
+            draw_text(draw, (6, 38), stat_line, fill=theme.text_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
 
-        hw_line = _format_status_hardware_line(telemetry) or f"RSS:{telemetry.memory_rss_mb:.0f}MB"
-        hw_font = _select_font_for_text(hw_line, fonts["num_xs"], fonts["cjk_xs"])
-        _draw_text(draw, (6, 57), hw_line, fill=theme.muted_rgb, font=hw_font)
+        if cache_stats is not None:
+            hit_total = cache_stats.cache_hit_count + cache_stats.cache_miss_count
+            hit_pct = int(round(cache_stats.cache_hit_count * 100.0 / hit_total)) if hit_total > 0 else 0
+            cache_line = (
+                f"行情库:{cache_stats.db_size_bytes / 1024.0:.0f}KB  "
+                f"K线:{cache_stats.kline_bar_count}  命中:{hit_pct}%"
+            )
+        else:
+            cache_line = _format_status_hardware_line(telemetry) or f"RSS:{telemetry.memory_rss_mb:.0f}MB"
+        c_font = select_font_for_text(cache_line, fonts["num_tiny"], fonts["cjk_tiny"])
+        draw_text(draw, (6, 52), cache_line, fill=theme.muted_rgb, font=c_font, is_pixel=is_pixel)
 
         total_help = len(STATUS_HELP_ITEMS)
         max_offset = max(0, total_help - STATUS_HELP_VISIBLE_ROWS)
         start = max(0, min(max_offset, ui_state.status_scroll_offset))
         end = min(total_help, start + STATUS_HELP_VISIBLE_ROWS)
 
-        _draw_text(draw, (6, 71), "快捷键教程", fill=theme.accent_rgb, font=fonts["cjk_xs"])
-        scroll_hint = f"W/S滚动 {start + 1}-{end}/{total_help}"
-        _draw_right_aligned(draw, width - 6, 71, scroll_hint, theme.muted_rgb, fonts["cjk_xs"])
+        draw_text(draw, (6, 66), "快捷键教程", fill=theme.accent_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
+        draw_right_aligned(draw, width - 6, 66, f"W/S滚动 {start + 1}-{end}/{total_help}", theme.muted_rgb, fonts["cjk_tiny"], is_pixel=is_pixel)
 
-        card_right = width - 11
-        draw.rounded_rectangle(
-            (5, 86, card_right, height - 4),
-            radius=4,
-            fill=theme.card_rgb,
-            outline=theme.border_rgb,
-        )
-
+        draw_pill(draw, (5, 80, width - 9, height - 16), fill=theme.card_rgb, outline=theme.border_rgb, is_pixel=is_pixel, radius=3)
         for row_idx, (key_label, desc_text) in enumerate(STATUS_HELP_ITEMS[start:end]):
-            row_y = 89 + row_idx * 18
-            _draw_text(draw, (10, row_y), key_label, fill=theme.accent_rgb, font=fonts["cjk_xs"])
-            _draw_text(draw, (84, row_y), desc_text, fill=theme.text_rgb, font=fonts["cjk_xs"])
+            row_y = 84 + row_idx * 17
+            draw_text(draw, (9, row_y), key_label, fill=theme.accent_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
+            draw_text(draw, (76, row_y), desc_text, fill=theme.text_rgb, font=fonts["cjk_tiny"], is_pixel=is_pixel)
 
-        track_top = 88
-        track_bottom = height - 6
-        track_height = track_bottom - track_top
-        draw.rectangle((width - 7, track_top, width - 5, track_bottom), fill=theme.border_rgb)
-        if total_help > 0:
-            thumb_height = max(12, int(round(track_height * min(total_help, STATUS_HELP_VISIBLE_ROWS) / total_help)))
-            thumb_offset = (
-                int(round((track_height - thumb_height) * start / max_offset))
-                if max_offset > 0
-                else 0
-            )
-            thumb_top = track_top + thumb_offset
-            draw.rectangle(
-                (width - 7, thumb_top, width - 5, min(track_bottom, thumb_top + thumb_height)),
-                fill=theme.accent_rgb,
-            )
+        _draw_scrollbar(draw, width, 82, height - 18, total_help, STATUS_HELP_VISIBLE_ROWS, start, theme)
+        _draw_footer(draw, width, height, _format_status_hardware_line(telemetry)[:28], "T切风格  B背光", theme, fonts, is_pixel)
+
+    if esc_hold_progress is not None:
+        draw_esc_hold_bar(draw, width, height, esc_hold_progress, fonts["cjk_xs"], theme, is_pixel=is_pixel)
 
     return image.tobytes()

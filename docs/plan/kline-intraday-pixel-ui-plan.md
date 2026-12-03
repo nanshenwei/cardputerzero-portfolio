@@ -361,11 +361,11 @@ CREATE TABLE IF NOT EXISTS kline_meta (
 - [x] **阶段验证**：50/50 单元测试与无套接字 Web API 集成测试全部通过，覆盖盘后零请求命中、主备源切换、估值保活、PIN 校验清空缓存与 Daemon 反序列化往返
 
 ### Phase 5.3：双风格像素主题（`terminal` / `pixel`）+ 320×170 图表渲染器与 UI 交互升级（LCD 端）
-- [ ] `ui/theme.py` & `ui/pixel_font.py`：落地 `terminal` / `pixel` 双主题色板、1-bit 点阵光栅化缓存与 Fusion Pixel 字体加载/回退机制（准备开源字体资源与许可证文件）
-- [ ] `ui/controller.py` & `platform/`：新增 `UiView.CHART`、默认 `Enter` 进走势图再按切详情、`W/S` 图表内切股、`A/D` 切周期、`M` 开关均线与成本线、`V` 持仓列表视图切换、`T` 切视觉风格；升级 `EscHoldTracker` 暴露长按退出进度
-- [ ] `ui/chart_renderer.py` & `ui/renderer.py`：实现 1px 点阵虚线、分时图（现价+黄均价+昨收+量柱+成本线）、K 线图（3px 蜡烛+MA+量柱+右轴现价胶囊）、列表 Sparkline、无边框紧凑列表、估值与财务详情页及底部长按退出进度条
-- [ ] `tools/render_preview.py`：升级导出 `terminal` 与 `pixel` 两套风格的完整 6 视图 2×3 对比预览图，完成 Mac 端逐像素目视审阅
-- [ ] **阶段验证**：全量 UI 状态机单测 + 双风格 RGB 帧/TUI 帧渲染测试 + 2× 预览图目视核对（文字无裁切、无重叠、负 PE 与 ETF `--` 显示正常、脱敏隐藏成本线）
+- [x] `ui/theme.py` & `ui/pixel_font.py`：落地 `terminal` / `pixel` 双主题色板、1-bit 点阵光栅化缓存与 Fusion Pixel 12px/10px 字体加载/回退机制（已纳入 `assets/fonts/` 及 `OFL.txt` 开源许可证）
+- [x] `ui/controller.py` & `platform/`：新增 `UiView.CHART`、默认 `Enter` 进走势图再按切详情、`W/S` 图表内切股、`A/D` 切周期、`M` 开关均线与成本线、`V` 持仓列表视图切换、`T` 切视觉风格；升级 `EscHoldTracker` 暴露长按退出进度
+- [x] `ui/chart_renderer.py` & `ui/renderer.py`：实现 1px 点阵虚线、分时图（现价+黄均价+昨收+量柱+成本线）、K 线图（3px 蜡烛+MA+量柱+右轴现价胶囊）、列表 Sparkline、无边框紧凑列表、估值与财务详情页及底部长按退出进度条
+- [x] `tools/render_preview.py`：升级导出 `terminal` 与 `pixel` 两套风格的完整 6 视图 2×3 对比预览图，完成 Mac 端逐像素目视审阅
+- [x] **阶段验证**：51/51 全量测试（含 Pillow 双风格 RGB 渲染）通过；Mac 端 2× 六宫格预览图目视核对无裁切、无重叠、双风格清晰锐利
 
 ### Phase 5.4：局域网 Web 后台走势图、估值面板与缓存设置（Web 端）
 - [ ] `web/static_page.py`：持仓与自选表接入个股点击打开「走势与估值模态框」；实现高 DPI 原生 Canvas 分时/K 线/均线/成本线/成交量绘图与鼠标/触屏十字光标交互

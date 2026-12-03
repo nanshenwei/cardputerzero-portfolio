@@ -4,6 +4,7 @@
 边界：仅负责依赖注入与主循环生命周期编排，不包含财务或协议实现细节。
 """
 
+from collections.abc import Mapping
 from pathlib import Path
 import argparse
 import signal
@@ -12,7 +13,14 @@ import time
 from typing import Callable
 
 from carputer_stock.config import AppConfig, load_app_config
-from carputer_stock.domain.models import PortfolioSnapshot, RuntimeSettings
+from carputer_stock.domain.models import (
+    ChartPeriod,
+    ChartSnapshot,
+    MarketCacheStats,
+    PortfolioSnapshot,
+    RuntimeSettings,
+    SparklineSnapshot,
+)
 from carputer_stock.infra.chart_provider import EastMoneyChartProvider, TencentChartProvider
 from carputer_stock.infra.market_cache_store import SqliteMarketCacheStore
 from carputer_stock.infra.observability import MetricsRegistry, MetricsSnapshot, configure_logging, get_logger
@@ -117,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _handle_signal)
 
     backend = _create_platform_backend(args.mode, config, args.evdev)
-    controller = UiController(visible_rows=3)
+    controller = UiController(visible_rows=4, watchlist_visible_rows=5, sparkline_visible_rows=6)
     frame_interval = 1.0 / max(1.0, config.ui_fps)
 
     # 前台开屏模式（fb / tui / auto）优先探测常驻后台守护进程，在线时以薄显示客户端附着
@@ -146,6 +154,11 @@ def main(argv: list[str] | None = None) -> int:
                     config=config,
                     refresh_callback=daemon_client.trigger_refresh_now,
                     last_render_key=last_render_key,
+                    chart_reader=daemon_client.get_cached_chart_nonblocking,
+                    chart_requester=daemon_client.request_chart_async,
+                    sparklines_reader=daemon_client.get_sparklines,
+                    cache_stats_reader=daemon_client.get_cache_stats,
+                    settings_updater=daemon_client.update_runtime_settings_async,
                 )
         finally:
             backend.close()
@@ -224,6 +237,11 @@ def main(argv: list[str] | None = None) -> int:
                 config=config,
                 refresh_callback=market_sync.trigger_refresh_now,
                 last_render_key=last_render_key,
+                chart_reader=market_chart.get_cached_chart_nonblocking,
+                chart_requester=market_chart.request_chart_async,
+                sparklines_reader=market_chart.get_sparklines,
+                cache_stats_reader=market_chart.get_cache_stats,
+                settings_updater=lambda patch: portfolio_service.update_runtime_settings(patch),
             )
     finally:
         if backend is not None:
@@ -245,6 +263,11 @@ def _build_render_signature(
     telemetry: DeviceTelemetry,
     metric_snapshot: MetricsSnapshot,
     runtime_settings: RuntimeSettings,
+    ui_style: str,
+    chart_snapshot: ChartSnapshot | None,
+    sparklines: Mapping[str, SparklineSnapshot],
+    cache_stats: MarketCacheStats | None,
+    esc_hold_progress: float | None,
 ) -> tuple[object, ...]:
     """构建轻量脏帧签名，画面输入未变化时跳过 Pillow 渲染与帧缓冲写入。"""
     state = controller.state
@@ -260,6 +283,13 @@ def _build_render_signature(
         state.sort_header_focused,
         state.sort_header_column,
         state.status_scroll_offset,
+        state.chart_source_view,
+        state.chart_period,
+        state.chart_show_ma,
+        state.chart_show_cost_line,
+        state.detail_page,
+        state.positions_sparkline_mode,
+        ui_style,
         state.privacy_mode,
         state.backlight_index,
         state.is_auto_dimmed,
@@ -270,7 +300,9 @@ def _build_render_signature(
         metric_snapshot.last_quote_latency_ms,
         metric_snapshot.avg_quote_latency_ms,
     )
-    return (snapshot, ui_sig, telemetry, metrics_sig, runtime_settings)
+    spark_sig = tuple(sorted((sym, len(sp.points), sp.points[-1][1] if sp.points else None) for sym, sp in sparklines.items()))
+    esc_sig = None if esc_hold_progress is None else int(round(esc_hold_progress * 20))
+    return (snapshot, ui_sig, telemetry, metrics_sig, runtime_settings, chart_snapshot, spark_sig, cache_stats, esc_sig)
 
 
 def _step_ui_loop(
@@ -284,8 +316,14 @@ def _step_ui_loop(
     config: AppConfig,
     refresh_callback: Callable[[], None],
     last_render_key: object,
+    chart_reader: Callable[[str, ChartPeriod], ChartSnapshot | None] | None = None,
+    chart_requester: Callable[[str, ChartPeriod, bool], None] | None = None,
+    sparklines_reader: Callable[[], Mapping[str, SparklineSnapshot]] | None = None,
+    cache_stats_reader: Callable[[], MarketCacheStats | None] | None = None,
+    settings_updater: Callable[[dict[str, object]], object] | None = None,
 ) -> object:
     """执行单轮 UI 事件排空、节电评估与按需脏帧渲染，返回最新渲染签名。"""
+    controller.sync_defaults_from_settings(runtime_settings)
     wait_timeout = 0.0 if last_render_key is None else frame_interval
     now_mono = time.monotonic()
     key_action = backend.read_key_nonblocking(timeout_seconds=wait_timeout)
@@ -303,6 +341,10 @@ def _step_ui_loop(
                 refresh_callback()
             if effect.new_backlight_percent is not None:
                 backend.set_backlight_percent(effect.new_backlight_percent)
+            if effect.request_chart_symbol and effect.request_chart_period is not None and chart_requester is not None:
+                chart_requester(effect.request_chart_symbol, effect.request_chart_period, effect.request_chart_force)
+            if effect.settings_patch and settings_updater is not None:
+                settings_updater(effect.settings_patch)
             if controller.state.should_quit:
                 return last_render_key
 
@@ -321,6 +363,19 @@ def _step_ui_loop(
     if controller.state.is_screen_off:
         return _SCREEN_OFF_RENDER_KEY
 
+    active_chart_snapshot: ChartSnapshot | None = None
+    if controller.state.active_view.value == "CHART":
+        active_sym = controller.active_chart_symbol(snapshot)
+        if active_sym and chart_reader is not None:
+            active_chart_snapshot = chart_reader(active_sym, controller.state.chart_period)
+            if active_chart_snapshot is None and chart_requester is not None:
+                chart_requester(active_sym, controller.state.chart_period, False)
+
+    sparklines = sparklines_reader() if sparklines_reader is not None else {}
+    cache_stats = cache_stats_reader() if cache_stats_reader is not None else None
+    ui_style = controller.resolve_ui_style(runtime_settings, fallback_style=config.ui_style)
+    esc_hold_progress = backend.get_esc_hold_progress()
+
     telemetry = backend.read_telemetry(web_port=web_port)
     render_key = _build_render_signature(
         snapshot=snapshot,
@@ -328,6 +383,11 @@ def _step_ui_loop(
         telemetry=telemetry,
         metric_snapshot=metric_snapshot,
         runtime_settings=runtime_settings,
+        ui_style=ui_style,
+        chart_snapshot=active_chart_snapshot,
+        sparklines=sparklines,
+        cache_stats=cache_stats,
+        esc_hold_progress=esc_hold_progress,
     )
     if render_key == last_render_key:
         return last_render_key
@@ -340,6 +400,11 @@ def _step_ui_loop(
         metric_snapshot=metric_snapshot,
         config=config,
         runtime_settings=runtime_settings,
+        ui_style=ui_style,
+        chart_snapshot=active_chart_snapshot,
+        sparklines=sparklines,
+        cache_stats=cache_stats,
+        esc_hold_progress=esc_hold_progress,
     )
     return render_key
 
@@ -352,6 +417,11 @@ def _present_frame(
     metric_snapshot: MetricsSnapshot,
     config: AppConfig,
     runtime_settings: RuntimeSettings,
+    ui_style: str = "terminal",
+    chart_snapshot: ChartSnapshot | None = None,
+    sparklines: Mapping[str, SparklineSnapshot] | None = None,
+    cache_stats: MarketCacheStats | None = None,
+    esc_hold_progress: float | None = None,
 ) -> None:
     """将当前快照按平台能力渲染到 RGB 帧缓冲或终端。"""
     stale_warn = max(config.stale_warn_seconds, runtime_settings.trading_poll_seconds * 4.0)
@@ -369,6 +439,12 @@ def _present_frame(
             idle_poll_seconds=idle_poll,
             font_path=config.font_path,
             visible_rows=controller.visible_rows,
+            ui_style=ui_style,
+            pixel_font_dir=config.pixel_font_dir,
+            chart_snapshot=chart_snapshot,
+            sparklines=sparklines,
+            cache_stats=cache_stats,
+            esc_hold_progress=esc_hold_progress,
         )
         if rgb_frame is not None:
             backend.present_rgb_frame(rgb_frame, config.display_width, config.display_height)
@@ -383,6 +459,9 @@ def _present_frame(
         stale_warn_seconds=stale_warn,
         idle_poll_seconds=idle_poll,
         visible_rows=controller.visible_rows,
+        chart_snapshot=chart_snapshot,
+        cache_stats=cache_stats,
+        ui_style=ui_style,
     )
     backend.present_tui_frame(tui_frame)
 
