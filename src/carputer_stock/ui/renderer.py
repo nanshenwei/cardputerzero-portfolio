@@ -956,10 +956,13 @@ def render_rgb_frame(
             count_text = f"持仓({len(ordered)})"
             draw_text(draw, (6, 26), count_text, fill=theme.muted_rgb, font=fonts["cjk_xs"], is_pixel=is_pixel)
             left_chip_x = 6 + measure_width(draw, count_text, fonts["cjk_xs"]) + 3
+            daily_right = width - 76 if is_pixel else 212
+            if is_pixel:
+                draw_text(draw, (117, 26), "分时", theme.muted_rgb, fonts["cjk_xs"], is_pixel=True)
 
             for col, anchor_x, align_right in (
                 (SortColumn.MARKET_VALUE, left_chip_x, False),
-                (SortColumn.DAILY, 214, True),
+                (SortColumn.DAILY, daily_right + 2, True),
                 (SortColumn.HOLDING, width - 6, True),
             ):
                 _draw_sort_header_chip(
@@ -1000,10 +1003,11 @@ def render_rgb_frame(
                 weight_col = theme.accent_rgb if ui_state.sort_mode == SortMode.MARKET_VALUE else theme.faint_rgb
                 draw_text(draw, (7, ry + 1), name_text, fill=theme.text_rgb, font=fonts["cjk_sm"], is_pixel=is_pixel)
                 weight_x = 7 + measure_width(draw, name_text, fonts["cjk_sm"]) + 4
+                weight_text = format_percent(pos.weight_ratio, False)
                 draw_text(
                     draw,
                     (weight_x, ry + 2),
-                    format_percent(pos.weight_ratio, False),
+                    weight_text,
                     fill=weight_col,
                     font=fonts["num_tiny"],
                     is_pixel=is_pixel,
@@ -1013,10 +1017,11 @@ def render_rgb_frame(
                 price_str = _format_stock_price(pos.last_price, pos.security_type == SecurityType.ETF)
                 draw_text(draw, (7, ry + 14), price_str, fill=chg_col, font=fonts["num_tiny"], is_pixel=is_pixel)
                 chg_x = 7 + measure_width(draw, price_str, fonts["num_tiny"]) + 4
+                change_text = format_percent(pos.change_percent, True)
                 draw_text(
                     draw,
                     (chg_x, ry + 14),
-                    format_percent(pos.change_percent, True),
+                    change_text,
                     fill=chg_col,
                     font=fonts["num_tiny"],
                     is_pixel=is_pixel,
@@ -1026,16 +1031,33 @@ def render_rgb_frame(
                 day_col = direction_rgb(pos.daily_pnl, theme)
                 day_amt = _format_card_money(pos.daily_pnl, signed=True, privacy=privacy)
                 day_font = select_font_for_text(day_amt, fonts["num_xs"], fonts["cjk_xs"])
-                draw_right_aligned(draw, 212, ry + 1, day_amt, day_col, day_font, is_pixel=is_pixel)
+                day_rate = format_percent(pos.daily_pnl_rate, True)
+                draw_right_aligned(draw, daily_right, ry + 1, day_amt, day_col, day_font, is_pixel=is_pixel)
                 draw_right_aligned(
                     draw,
-                    212,
+                    daily_right,
                     ry + 14,
-                    format_percent(pos.daily_pnl_rate, True),
+                    day_rate,
                     day_col,
                     fonts["num_tiny"],
                     is_pixel=is_pixel,
                 )
+
+                # 像素账本在名称与今日盈亏之间绘图，长数字优先保留可读空间。
+                if is_pixel:
+                    plot_left = max(
+                        108,
+                        weight_x + measure_width(draw, weight_text, fonts["num_tiny"]) + 4,
+                        chg_x + measure_width(draw, change_text, fonts["num_tiny"]) + 4,
+                    )
+                    day_text_width = max(
+                        measure_width(draw, day_amt, day_font),
+                        measure_width(draw, day_rate, fonts["num_tiny"]),
+                    )
+                    plot_right = min(181, daily_right - day_text_width - 4)
+                    if plot_right - plot_left >= 16:
+                        plot_box = (plot_left, ry + 4, plot_right, ry + row_h - 6)
+                        draw_sparkline(draw, plot_box, spark_map.get(pos.symbol), chg_col, theme)
 
                 # 右列：持仓盈亏额/率
                 hold_col = direction_rgb(pos.holding_pnl, theme)
