@@ -516,6 +516,33 @@ function drawSparklineCanvas(canvas, sparkData, changePercent, isPixelTheme) {
   ctx.fill();
 }
 
+/** 在价格区内标线；越界时标方向，固定百分比和手动缩放仍保持原有范围。 */
+function drawChartCost(ctx, data, opts, layout, yMin, yMax, priceToY, decimals) {
+    const cost = Number(data.avg_cost_price);
+    if (!opts.showCost || opts.privacyMode || !Number.isFinite(cost) || cost <= 0) {
+        return "";
+    }
+    const color = "#22d3ee";
+    const above = cost > yMax;
+    const below = cost < yMin;
+    const direction = above ? "↑" : below ? "↓" : "";
+    const label = `成本${direction} ${cost.toFixed(decimals)}`;
+    const lineY = priceToY(cost);
+    if (!above && !below) {
+        const right = layout.padLeft + layout.plotW;
+        drawDashedLine(ctx, layout.padLeft, lineY, right, lineY, color, [5, 3], opts.isPixelTheme);
+    }
+    const left = layout.padLeft + 4;
+    const top = Math.max(layout.mainTop + 1, Math.min(layout.mainBottom - 15, lineY - 15));
+    ctx.fillStyle = "#060910";
+    ctx.fillRect(left, top, ctx.measureText(label).width + 6, 14);
+    ctx.fillStyle = color;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, left + 3, top + 7);
+    return label;
+}
+
 /** 在任意尺寸 Canvas 上渲染分时图（返回 renderMeta 与当前读数摘要）。 */
 function drawIntradayCanvas(ctx, data, layout, opts) {
   const points = (data && data.intraday_points) || [];
@@ -710,20 +737,7 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
     ctx.stroke();
   }
 
-  const avgCost = Number(data.avg_cost_price);
-  const showCostLine =
-    Boolean(opts && opts.showCost) &&
-    !Boolean(opts && opts.privacyMode) &&
-    Number.isFinite(avgCost) &&
-    avgCost > 0;
-  if (showCostLine && avgCost >= yMin && avgCost <= yMax) {
-    const cy = priceToY(avgCost);
-    drawDashedLine(ctx, layout.padLeft, cy, layout.padLeft + layout.plotW, cy, "#22d3ee", [4, 3], isPixel);
-    ctx.fillStyle = "#22d3ee";
-    ctx.textAlign = "left";
-    ctx.textBaseline = "bottom";
-    ctx.fillText(`本 ${avgCost.toFixed(decimals)}`, layout.padLeft + 4, cy - 2);
-  }
+  const costLabel = drawChartCost(ctx, data, opts, layout, yMin, yMax, priceToY, decimals);
   ctx.restore();
 
   const lastY = priceToY(lastPt.price);
@@ -832,7 +846,7 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
   const legendHtml =
     `<span style="color:${lineColor}">—现价</span>` +
     `<span class="leg-ma5">—均价</span>` +
-    (showCostLine ? `<span class="leg-cost">--本 ${avgCost.toFixed(decimals)}</span>` : "");
+    (costLabel ? `<span class="leg-cost">${costLabel}</span>` : "");
 
   return {
     empty: false,
@@ -1054,20 +1068,7 @@ function drawKlineCanvas(ctx, data, layout, opts) {
     drawMaSeries(ma20, "#38bdf8");
   }
 
-  const avgCost = Number(data.avg_cost_price);
-  const showCostLine =
-    Boolean(opts && opts.showCost) &&
-    !Boolean(opts && opts.privacyMode) &&
-    Number.isFinite(avgCost) &&
-    avgCost > 0;
-  if (showCostLine && avgCost >= yMin && avgCost <= yMax) {
-    const cy = priceToY(avgCost);
-    drawDashedLine(ctx, layout.padLeft, cy, layout.padLeft + layout.plotW, cy, "#22d3ee", [4, 3], isPixel);
-    ctx.fillStyle = "#22d3ee";
-    ctx.textAlign = "left";
-    ctx.textBaseline = "bottom";
-    ctx.fillText(`本 ${avgCost.toFixed(decimals)}`, layout.padLeft + 4, cy - 2);
-  }
+  const costLabel = drawChartCost(ctx, data, opts, layout, yMin, yMax, priceToY, decimals);
   ctx.restore();
 
   const lastY = priceToY(lastBar.close);
@@ -1166,8 +1167,8 @@ function drawKlineCanvas(ctx, data, layout, opts) {
     legParts.push(`<span class="leg-ma10">M10 ${fmtOptNum(ma10[activeIdx], decimals)}</span>`);
     legParts.push(`<span class="leg-ma20">M20 ${fmtOptNum(ma20[activeIdx], decimals)}</span>`);
   }
-  if (showCostLine) {
-    legParts.push(`<span class="leg-cost">本 ${avgCost.toFixed(decimals)}</span>`);
+  if (costLabel) {
+    legParts.push(`<span class="leg-cost">${costLabel}</span>`);
   }
 
   return {

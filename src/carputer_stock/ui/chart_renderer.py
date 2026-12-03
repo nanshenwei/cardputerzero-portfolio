@@ -606,19 +606,6 @@ def _draw_intraday_plot(
     if window_start < lunch_slot < window_end:
         draw_dotted_vline(draw, _to_x(lunch_slot), y0, y1, theme.border_rgb, step=4)
 
-    # 可选持仓成本参考虚线（仅当成本落在当前视口范围内）
-    if cost_price is not None and lo_val <= cost_price <= hi_val:
-        cy = _to_y(cost_price)
-        draw_dotted_hline(draw, x0, x1, cy, theme.cost_line_rgb, step=5)
-        draw_text(
-            draw,
-            (x0 + 2, max(y0, cy - 10)),
-            "本",
-            fill=theme.cost_line_rgb,
-            font=fonts["cjk_tiny"],
-            is_pixel=is_pixel,
-        )
-
     # 分时均价黄线（先画）与现价折线（后画置顶）
     avg_coords: list[tuple[int, int]] = []
     price_coords: list[tuple[int, int]] = []
@@ -672,6 +659,10 @@ def _draw_intraday_plot(
         fonts=fonts,
         is_pixel=is_pixel,
     )
+    if cost_price is not None:
+        _draw_cost_overlay(
+            draw, (x0, y0, x1, y1), cost_price, lo_val, hi_val, _to_y, theme, fonts["cjk_tiny"], is_pixel,
+        )
     return span_text
 
 
@@ -728,19 +719,6 @@ def _draw_kline_plot(
     # 3 条横向 1px 虚线网格
     for gy in (y0, (y0 + y1) // 2, y1):
         draw_dotted_hline(draw, x0, x1, gy, theme.border_rgb, step=3)
-
-    # 可选持仓成本参考虚线
-    if cost_price is not None and lo_val <= cost_price <= hi_val:
-        cy = _to_y(cost_price)
-        draw_dotted_hline(draw, x0, x1, cy, theme.cost_line_rgb, step=5)
-        draw_text(
-            draw,
-            (x0 + 2, max(y0, cy - 10)),
-            "本",
-            fill=theme.cost_line_rgb,
-            font=fonts["cjk_tiny"],
-            is_pixel=is_pixel,
-        )
 
     # 蜡烛与量柱（右对齐排布，动态匹配缩放档位宽度）
     max_vol = max((float(bar.volume) for bar in visible), default=0.0)
@@ -816,6 +794,41 @@ def _draw_kline_plot(
         fonts=fonts,
         is_pixel=is_pixel,
     )
+    if cost_price is not None:
+        _draw_cost_overlay(
+            draw, (x0, y0, x1, y1), cost_price, lo_val, hi_val, _to_y, theme, fonts["cjk_tiny"], is_pixel,
+        )
+
+
+def _draw_cost_overlay(
+    draw: object,
+    box: tuple[int, int, int, int],
+    cost: Decimal,
+    low: Decimal,
+    high: Decimal,
+    price_y: Callable[[Decimal], int],
+    theme: ThemePalette,
+    font: object,
+    is_pixel: bool,
+) -> None:
+    """在行情图上层标记持仓成本；越界只显示方向，不改变坐标范围。"""
+    left, top, right, bottom = box
+    if cost > high:
+        label = "成本↑"
+        label_y = top
+    elif cost < low:
+        label = "成本↓"
+        label_y = bottom - 12
+    else:
+        label = "成本"
+        line_y = price_y(cost)
+        draw_dotted_hline(draw, left, right, line_y, theme.cost_line_rgb, step=5)
+        label_y = max(top, min(bottom - 12, line_y - 12))
+
+    label_x = left + 2
+    label_width = measure_width(draw, label, font)
+    draw.rectangle((label_x, label_y, label_x + label_width + 2, label_y + 11), fill=theme.bg_rgb)
+    draw_text(draw, (label_x + 1, label_y), label, fill=theme.cost_line_rgb, font=font, is_pixel=is_pixel)
 
 
 def _draw_right_price_axis(
