@@ -7,9 +7,7 @@ const monitorState = {
     presets: [],
   },
   tileCache: new Map(), // key: "symbol:period" -> chart payload
-  tileMeta: new Map(), // key: tileId -> renderMeta
-  tileHover: new Map(), // key: tileId -> hoverPoint
-  tileViewport: new Map(), // key: tileId -> { visibleBars, panOffset }
+  tileViews: new Map(), // 仅持有当前方案中各画布自己的 ChartView
   tileLocalPeriods: new Map(), // 针对 positions / watchlist_group 模式的临时单格周期覆写
   focusFallback: false,
   reqSeq: 0,
@@ -241,6 +239,7 @@ function renderMonitorWall(fetchCharts) {
   const specs = resolveMonitorTileSpecs(preset);
   if (!specs.length) {
     monitorState.lastLayoutSignature = "EMPTY";
+    monitorState.tileViews.clear();
     const hint =
       preset.source_mode === "custom"
         ? "当前自定义监控墙尚无股票，可在上方输入代码或一键导入持仓 / 自选分组。"
@@ -257,14 +256,25 @@ function renderMonitorWall(fetchCharts) {
 
   if (sig !== monitorState.lastLayoutSignature) {
     monitorState.lastLayoutSignature = sig;
-    monitorState.tileMeta.clear();
-    monitorState.tileHover.clear();
-    monitorState.tileViewport.clear();
-    grid.innerHTML = "";
+    const previous = monitorState.tileViews;
+    monitorState.tileViews = new Map();
+    const reuse = grid.dataset.preset === preset.preset_id;
+    grid.dataset.preset = preset.preset_id;
+    grid.replaceChildren();
 
     specs.forEach((spec, idx) => {
-      const tileId = `monTile_${idx}_${sanitizeSymbolAttr(spec.symbol)}`;
+      // 自动列表按标的复用视图；自定义格的移动和删除按钮还依赖当前槽位。
+      const slot = spec.editable ? idx : "symbol";
+      const tileId = `monTile_${slot}_${sanitizeSymbolAttr(spec.symbol)}`;
+      const existing = reuse ? previous.get(tileId) : null;
+      const previousTile = existing?.canvas.closest(".monitor-tile");
+      if (previousTile?.dataset.period === spec.period && previousTile.dataset.editable === String(spec.editable)) {
+          grid.appendChild(previousTile);
+          monitorState.tileViews.set(tileId, existing);
+          return;
+      }
       const tileEl = document.createElement("div");
+      tileEl.dataset.editable = String(spec.editable);
       tileEl.className = "monitor-tile";
       tileEl.dataset.tileId = tileId;
       tileEl.dataset.symbol = spec.symbol;
@@ -308,7 +318,10 @@ function renderMonitorWall(fetchCharts) {
         `</div>`;
 
       grid.appendChild(tileEl);
-      bindMonitorTileCanvasEvents(tileId, spec.symbol, spec.period);
+      const view = new ChartView(tileEl.querySelector("canvas"), () => {
+          drawSingleMonitorTile(tileId, spec.symbol, spec.period);
+      });
+      monitorState.tileViews.set(tileId, view);
     });
   }
 
@@ -318,132 +331,6 @@ function renderMonitorWall(fetchCharts) {
   if (fetchCharts) {
     fetchMonitorWallCharts(specs, false);
   }
-}
-
-function adjustSingleMonitorTileZoom(tileId, symbol, period, dir) {
-  const meta = monitorState.tileMeta.get(tileId);
-  if (!meta || meta.mode !== "kline" || meta.empty) {
-    return;
-  }
-  const total = Math.max(1, meta.totalBars || 1);
-  const vp = monitorState.tileViewport.get(tileId) || { visibleBars: null, panOffset: 0 };
-  const cur = vp.visibleBars || meta.visibleCount || meta.defaultVisible || 44;
-  let next = Math.round(cur * (dir > 0 ? 0.75 : 1.35));
-  if (next === cur) {
-    next = dir > 0 ? cur - 2 : cur + 2;
-  }
-  const minBars = Math.min(total, 12);
-  next = Math.max(minBars, Math.min(total, next));
-  const maxPan = Math.max(0, total - next);
-  monitorState.tileViewport.set(tileId, {
-    visibleBars: next,
-    panOffset: Math.max(0, Math.min(maxPan, vp.panOffset || 0)),
-  });
-  drawSingleMonitorTile(tileId, symbol, period);
-}
-
-function adjustSingleMonitorTilePan(tileId, symbol, period, stepBars) {
-  const meta = monitorState.tileMeta.get(tileId);
-  if (!meta || meta.mode !== "kline" || meta.empty) {
-    return;
-  }
-  const vp = monitorState.tileViewport.get(tileId) || { visibleBars: null, panOffset: 0 };
-  const maxPan = Math.max(0, meta.maxPan || 0);
-  const nextPan = Math.max(0, Math.min(maxPan, (meta.panOffset || 0) + stepBars));
-  if (nextPan !== vp.panOffset) {
-    monitorState.tileViewport.set(tileId, { visibleBars: vp.visibleBars, panOffset: nextPan });
-    drawSingleMonitorTile(tileId, symbol, period);
-  }
-}
-
-function zoomMonitorKlineWall(dir) {
-  document.querySelectorAll("#monGrid .monitor-tile").forEach((tileEl) => {
-    adjustSingleMonitorTileZoom(tileEl.dataset.tileId, tileEl.dataset.symbol, tileEl.dataset.period, dir);
-  });
-}
-
-function panMonitorKlineWall(dir) {
-  document.querySelectorAll("#monGrid .monitor-tile").forEach((tileEl) => {
-    const tileId = tileEl.dataset.tileId;
-    const meta = monitorState.tileMeta.get(tileId);
-    if (!meta || meta.mode !== "kline" || meta.empty) {
-      return;
-    }
-    const stepBars = Math.max(2, Math.round((meta.visibleCount || 36) * 0.25)) * dir;
-    adjustSingleMonitorTilePan(tileId, tileEl.dataset.symbol, tileEl.dataset.period, stepBars);
-  });
-}
-
-function resetMonitorKlineWall() {
-  document.querySelectorAll("#monGrid canvas").forEach(resetIntradayView);
-  monitorState.tileViewport.clear();
-  redrawAllMonitorTiles();
-}
-
-function bindMonitorTileCanvasEvents(tileId, symbol, period) {
-  const canvas = document.getElementById(`${tileId}_canvas`);
-  if (!canvas) {
-    return;
-  }
-  const onPointer = (clientX, clientY) => {
-    const meta = monitorState.tileMeta.get(tileId);
-    const hit = hitTestChartPointer(canvas, meta, clientX, clientY);
-    const prev = monitorState.tileHover.get(tileId) || null;
-    const snap = typeof chartViewPrefs !== "undefined" ? chartViewPrefs.snapCrosshair : true;
-    const nextState = hit.active ? { active: true, idx: hit.idx, relX: hit.relX, relY: hit.relY } : null;
-    const changed = snap
-      ? (nextState ? nextState.idx : -1) !== (prev ? prev.idx : -1)
-      : !prev !== !nextState ||
-        (prev &&
-          nextState &&
-          (Math.round(prev.relX) !== Math.round(nextState.relX) ||
-            Math.round(prev.relY) !== Math.round(nextState.relY)));
-    if (changed) {
-      monitorState.tileHover.set(tileId, nextState);
-      drawSingleMonitorTile(tileId, symbol, period);
-    }
-  };
-  const onClear = () => {
-    if (monitorState.tileHover.get(tileId)) {
-      monitorState.tileHover.set(tileId, null);
-      drawSingleMonitorTile(tileId, symbol, period);
-    }
-  };
-  canvas.addEventListener("mousemove", (ev) => {
-    if (!canvas.classList.contains("chart-dragging")) {
-      onPointer(ev.clientX, ev.clientY);
-    }
-  });
-  canvas.addEventListener("mouseleave", () => {
-    if (!canvas.classList.contains("chart-dragging")) {
-      onClear();
-    }
-  });
-  const redrawTile = () => drawSingleMonitorTile(tileId, symbol, period);
-  bindChartNavigation(canvas, () => monitorState.tileMeta.get(tileId), (visibleBars, panOffset) => {
-      monitorState.tileViewport.set(tileId, { visibleBars, panOffset });
-      redrawTile();
-  }, redrawTile);
-  canvas.addEventListener(
-    "touchstart",
-    (ev) => {
-      if (ev.touches && ev.touches.length) {
-        onPointer(ev.touches[0].clientX, ev.touches[0].clientY);
-      }
-    },
-    { passive: true },
-  );
-  canvas.addEventListener(
-    "touchmove",
-    (ev) => {
-      if (ev.touches && ev.touches.length) {
-        ev.preventDefault();
-        onPointer(ev.touches[0].clientX, ev.touches[0].clientY);
-      }
-    },
-    { passive: false },
-  );
-  canvas.addEventListener("touchend", onClear);
 }
 
 function updateMonitorTileHeaders() {
@@ -532,32 +419,17 @@ function drawSingleMonitorTile(tileId, symbol, period) {
     return;
   }
   const preset = getActiveMonitorPreset();
-  const hoverState = monitorState.tileHover.get(tileId) || null;
-  const vp = monitorState.tileViewport.get(tileId) || { visibleBars: null, panOffset: 0 };
-  const prefs = typeof chartViewPrefs !== "undefined" ? chartViewPrefs : { yScale: "auto", yZoom: 1, snapCrosshair: true };
-  const meta = drawChartCanvas(canvas, data, {
+  const view = monitorState.tileViews.get(tileId);
+  const meta = view.draw(data, {
+    ...chartViewPrefs.monitor,
     showMa: preset ? preset.show_ma !== false : true,
     showCost: preset ? preset.show_cost_line !== false : true,
     privacyMode,
-    hoverIdx: hoverState ? hoverState.idx : -1,
-    hoverActive: Boolean(hoverState && hoverState.active),
-    hoverX: hoverState ? hoverState.relX : NaN,
-    hoverY: hoverState ? hoverState.relY : NaN,
-    snapCrosshair: prefs.snapCrosshair,
-    yScale: prefs.yScale,
-    yZoom: prefs.yZoom,
-    klineVisibleBars: vp.visibleBars,
-    klinePanOffset: vp.panOffset,
     compact: true,
     isPixelTheme: isWebPixelTheme(),
   });
   if (!meta) {
     return;
-  }
-  monitorState.tileMeta.set(tileId, meta);
-  canvas.classList.toggle("chart-pannable", Boolean(meta.layout));
-  if (meta.mode === "kline" && !meta.empty && vp.panOffset !== meta.panOffset) {
-    monitorState.tileViewport.set(tileId, { visibleBars: vp.visibleBars, panOffset: meta.panOffset });
   }
   if (msgEl) {
     if (meta.empty) {

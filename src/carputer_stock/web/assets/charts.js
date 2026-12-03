@@ -144,6 +144,172 @@ function normalizeYZoomOption(raw) {
   return Math.max(0.25, Math.min(4.0, num));
 }
 
+/** 一个交互画布一个实例；宿主提供重绘回调并持有实例，行情刷新不重建视图。 */
+class ChartView {
+    constructor(canvas, redraw) {
+        this.canvas = canvas;
+        this.redraw = redraw;
+        this.meta = null;
+        this.hover = null;
+        this.visibleBars = null;
+        this.panOffset = 0;
+        this.snapCrosshair = true;
+        bindChartNavigation(this);
+        this.bindCrosshair();
+    }
+
+    draw(data, options) {
+        this.snapCrosshair = options.snapCrosshair !== false;
+        const meta = drawChartCanvas(this.canvas, data, {
+            ...options,
+            hoverIdx: this.hover?.idx ?? -1,
+            hoverActive: Boolean(this.hover),
+            hoverX: this.hover?.relX,
+            hoverY: this.hover?.relY,
+            klineVisibleBars: this.visibleBars,
+            klinePanOffset: this.panOffset,
+        });
+        this.meta = meta;
+        this.canvas.classList.toggle("chart-pannable", Boolean(meta?.layout));
+        if (meta?.mode === "kline") {
+            this.panOffset = meta.panOffset;
+        }
+        return meta;
+    }
+
+    selectSeries(resetZoom = false) {
+        this.hover = null;
+        this.meta = null;
+        this.panOffset = 0;
+        if (resetZoom) {
+            this.visibleBars = null;
+        }
+    }
+
+    setKlineWindow(count, pan) {
+        this.visibleBars = count;
+        this.panOffset = pan;
+        this.redraw();
+    }
+
+    apply(action) {
+        const meta = this.meta;
+        if (action === "reset") {
+            if (meta?.mode === "intraday") {
+                resetIntradayView(this.canvas);
+                this.redraw();
+            } else {
+                this.setKlineWindow(null, 0);
+            }
+            return;
+        }
+        if (meta?.mode !== "kline" || meta.empty) {
+            return;
+        }
+        const count = meta.visibleCount;
+        if (action === "earlier" || action === "later") {
+            const step = Math.max(2, Math.round(count / 4));
+            const next = meta.panOffset + (action === "earlier" ? step : -step);
+            const pan = Math.max(0, Math.min(meta.maxPan, next));
+            if (pan !== meta.panOffset) {
+                this.setKlineWindow(this.visibleBars, pan);
+            }
+        } else if (action === "zoomIn" || action === "zoomOut") {
+            const zoomIn = action === "zoomIn";
+            let next = Math.round(count * (zoomIn ? 0.75 : 1.35));
+            if (next === count) {
+                next += zoomIn ? -2 : 2;
+            }
+            next = Math.max(Math.min(12, meta.totalBars), Math.min(meta.totalBars, next));
+            this.setKlineWindow(next, Math.min(meta.panOffset, meta.totalBars - next));
+        }
+    }
+
+    updateHover(point) {
+        const hit = point && hitTestChartPointer(this.canvas, this.meta, point.clientX, point.clientY);
+        const next = hit?.active ? hit : null;
+        const previous = this.hover;
+        this.hover = next;
+        // 吸附模式按数据点重绘，自由模式按画布像素重绘。
+        const indexChanged = previous?.idx !== next?.idx;
+        const moved = previous && next && (Math.round(previous.relX) !== Math.round(next.relX)
+            || Math.round(previous.relY) !== Math.round(next.relY));
+        if (indexChanged || (!this.snapCrosshair && moved)) {
+            this.redraw();
+        }
+    }
+
+    bindCrosshair() {
+        const canvas = this.canvas;
+        canvas.addEventListener("mousemove", event => {
+            if (!canvas.classList.contains("chart-dragging")) {
+                this.updateHover(event);
+            }
+        });
+        canvas.addEventListener("mouseleave", () => {
+            if (!canvas.classList.contains("chart-dragging")) {
+                this.updateHover(null);
+            }
+        });
+        // targetTouches 排除其他画布上的手指，抬起后仍跟踪本画布剩下的触点。
+        const trackTouch = event => this.updateHover(event.targetTouches[0]);
+        canvas.addEventListener("touchstart", trackTouch, { passive: true });
+        canvas.addEventListener("touchmove", event => {
+            if (event.targetTouches.length) {
+                event.preventDefault();
+                trackTouch(event);
+            }
+        }, { passive: false });
+        canvas.addEventListener("touchend", trackTouch);
+        canvas.addEventListener("touchcancel", () => this.updateHover(null));
+    }
+}
+
+/** 工具栏和快捷键共用动作；页面只决定作用于一个画布还是整面监控墙。 */
+function chartShortcut(event, modal) {
+    const key = event.key.toLowerCase();
+    if (event.shiftKey) {
+        const arrows = { arrowleft: "earlier", a: "earlier", arrowright: "later", d: "later",
+            arrowup: "zoomIn", w: "zoomIn", arrowdown: "zoomOut", s: "zoomOut" };
+        if (arrows[key]) {
+            return arrows[key];
+        }
+    }
+    if (key === "0") {
+        return "reset";
+    }
+    if (modal && ["+", "=", "-", "_"].includes(key)) {
+        return key === "+" || key === "=" ? "zoomIn" : "zoomOut";
+    }
+    return null;
+}
+
+function mountKlineToolbar(group, dispatch) {
+    const template = document.getElementById("klineToolbarTemplate");
+    group.replaceChildren(template.content.cloneNode(true));
+    group.addEventListener("click", event => {
+        const button = event.target.closest("[data-chart-action]");
+        if (button) {
+            dispatch(button.dataset.chartAction);
+        }
+    });
+}
+
+function syncKlineToolbar(group, view) {
+    const meta = view.meta;
+    const show = meta?.mode === "kline" && !meta.empty;
+    group.style.display = show ? "inline-flex" : "none";
+    if (!show) {
+        return;
+    }
+    const reset = group.querySelector('[data-chart-action="reset"]');
+    const panned = meta.panOffset > 0;
+    const custom = view.visibleBars !== null && meta.visibleCount !== meta.defaultVisible;
+    reset.style.display = panned || custom ? "" : "none";
+    reset.classList.toggle("active", panned);
+    reset.textContent = panned ? `${meta.visibleCount}根 -${meta.panOffset} 复位` : `${meta.visibleCount}根 复位`;
+}
+
 // 每个画布独立保留分时视野，服务端轮询重绘时继续使用当前视野。
 const intradayViews = new WeakMap();
 const WHEEL_ZOOM_RATIO = 1.02;
@@ -246,7 +412,10 @@ function bindChartDrag(canvas, getMeta, setKlineWindow, redraw) {
 }
 
 /** 时间轴只调横轴，分时主区联动两轴，K 线纵轴始终由可见蜡烛和均线决定。 */
-function bindChartNavigation(canvas, getMeta, setKlineWindow, redraw) {
+function bindChartNavigation(chart) {
+    const { canvas, redraw } = chart;
+    const getMeta = () => chart.meta;
+    const setKlineWindow = (count, pan) => chart.setKlineWindow(count, pan);
     bindChartDrag(canvas, getMeta, setKlineWindow, redraw);
     let barRemainder = 0;
     canvas.addEventListener("wheel", (event) => {
@@ -317,12 +486,7 @@ function bindChartNavigation(canvas, getMeta, setKlineWindow, redraw) {
             return;
         }
         barRemainder = 0;
-        if (meta.mode === "kline") {
-            setKlineWindow(null, 0);
-        } else {
-            resetIntradayView(canvas);
-            redraw();
-        }
+        chart.apply("reset");
     });
 }
 

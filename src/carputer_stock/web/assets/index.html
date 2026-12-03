@@ -206,10 +206,14 @@
             <div class="chart-view-bar">
               <div class="chart-view-group" data-y-controls="inspector">
                 <span class="sub">纵轴</span>
-                <button class="yscale-btn active" type="button" data-yscale="auto" onclick="setChartYScale('auto')" title="纵轴自适应当前波动范围">自适应</button>
-                <button class="yscale-btn" type="button" data-yscale="5" onclick="setChartYScale('5')" title="固定 ±5% 纵轴范围">±5%</button>
-                <button class="yscale-btn" type="button" data-yscale="10" onclick="setChartYScale('10')" title="主板涨跌停全览（-10% ~ +10%）">全览±10%</button>
-                <button class="yscale-btn" type="button" data-yscale="20" onclick="setChartYScale('20')" title="创业板/科创板全览（-20% ~ +20%）">±20%</button>
+                <button class="yscale-btn active" type="button" data-yscale="auto"
+                    onclick="setChartYScale('auto', this)" title="纵轴自适应当前波动范围">自适应</button>
+                <button class="yscale-btn" type="button" data-yscale="5"
+                    onclick="setChartYScale('5', this)" title="固定 ±5% 纵轴范围">±5%</button>
+                <button class="yscale-btn" type="button" data-yscale="10"
+                    onclick="setChartYScale('10', this)" title="主板涨跌停全览（-10% ~ +10%）">全览±10%</button>
+                <button class="yscale-btn" type="button" data-yscale="20"
+                    onclick="setChartYScale('20', this)" title="创业板/科创板全览（-20% ~ +20%）">±20%</button>
                 <button class="yscale-btn" type="button" onclick="stepChartYZoom(-1, this)"
                     title="拉远纵轴视野（也支持在价格轴滚轮微调）">−</button>
                 <button class="yscale-btn" type="button" onclick="stepChartYZoom(1, this)"
@@ -217,14 +221,10 @@
                 <span class="yzoom-badge" data-yzoom-badge style="display:none;">1.0x</span>
               </div>
               <div class="chart-view-group">
-                <span id="inspKlineRangeGroup" class="chart-view-group" style="display:none;">
-                  <button class="yscale-btn" type="button" onclick="panKlineViewport('inspector', 1)" title="向左平移看更早历史 K 线（亦可拖拽或 Shift+←/A）">◀</button>
-                  <button class="yscale-btn" type="button" onclick="panKlineViewport('inspector', -1)" title="向右平移回到最新（亦可拖拽或 Shift+→/D）">▶</button>
-                  <button class="yscale-btn" type="button" onclick="zoomKlineViewport('inspector', -1)" title="缩小 K 线视野显示更多根（Ctrl+滚轮 / Shift+↓/S）">K−</button>
-                  <button class="yscale-btn" type="button" onclick="zoomKlineViewport('inspector', 1)" title="放大 K 线细节显示更少根（Ctrl+滚轮 / Shift+↑/W）">K+</button>
-                  <button id="inspKlineResetBtn" class="yscale-btn" type="button" style="display:none;" onclick="resetKlineViewport('inspector')" title="复位默认 K 线根数并回到最新（快捷键 0）">回最新</button>
-                </span>
-                <button class="snap-btn active" type="button" data-snap-btn onclick="toggleChartSnap()" title="开启时十字光标吸附曲线价格；关闭后可自由上下移动查看任意价位对应涨跌幅">吸附:开</button>
+                <span id="inspKlineRangeGroup" class="chart-view-group"
+                    data-kline-toolbar="inspector" style="display:none;"></span>
+                <button class="snap-btn active" type="button" data-snap-btn="inspector"
+                    onclick="toggleChartSnap(this)" title="开启时十字光标吸附曲线价格；关闭后可自由上下移动查看任意价位对应涨跌幅">吸附:开</button>
               </div>
             </div>
 
@@ -304,25 +304,23 @@
             <div class="chart-view-group">
               <span class="chart-view-group" data-y-controls="monitor">
                 <span class="sub">分时纵轴</span>
-                <button class="yscale-btn active" type="button" data-yscale="auto" onclick="setChartYScale('auto')"
+                <button class="yscale-btn active" type="button" data-yscale="auto"
+                    onclick="setChartYScale('auto', this)"
                     title="纵轴自适应">自适应</button>
-                <button class="yscale-btn" type="button" data-yscale="5" onclick="setChartYScale('5')"
+                <button class="yscale-btn" type="button" data-yscale="5" onclick="setChartYScale('5', this)"
                     title="全墙统一 ±5% 纵轴">±5%</button>
-                <button class="yscale-btn" type="button" data-yscale="10" onclick="setChartYScale('10')"
+                <button class="yscale-btn" type="button" data-yscale="10" onclick="setChartYScale('10', this)"
                     title="全墙统一 ±10% 全览，直观对比涨跌强弱">±10%</button>
-                <button class="yscale-btn" type="button" data-yscale="20" onclick="setChartYScale('20')"
+                <button class="yscale-btn" type="button" data-yscale="20" onclick="setChartYScale('20', this)"
                     title="全墙统一 ±20% 全览">±20%</button>
                 <button class="yscale-btn" type="button" onclick="stepChartYZoom(-1, this)" title="拉远纵轴">−</button>
                 <button class="yscale-btn" type="button" onclick="stepChartYZoom(1, this)" title="放大纵轴">+</button>
                 <span class="yzoom-badge" data-yzoom-badge style="display:none;">1.0x</span>
               </span>
               <span class="muted">|</span>
-              <button class="yscale-btn" type="button" onclick="panMonitorKlineWall(1)" title="全部 K 线格向左平移看历史（单格亦可直接拖拽 / Shift+←）">◀</button>
-              <button class="yscale-btn" type="button" onclick="panMonitorKlineWall(-1)" title="全部 K 线格向右平移（Shift+→）">▶</button>
-              <button class="yscale-btn" type="button" onclick="zoomMonitorKlineWall(-1)" title="缩小 K 线视野显示更多根（Ctrl+滚轮 / Shift+↓）">K−</button>
-              <button class="yscale-btn" type="button" onclick="zoomMonitorKlineWall(1)" title="放大 K 线细节（Ctrl+滚轮 / Shift+↑）">K+</button>
-              <button class="yscale-btn" type="button" onclick="resetMonitorKlineWall()" title="全部监控格 K 线复位回最新（快捷键 0）">复位</button>
-              <button class="snap-btn active" type="button" data-snap-btn onclick="toggleChartSnap()" title="切换鼠标吸附（关闭可自由查看任意价位与涨跌幅）">吸附:开</button>
+              <span class="chart-view-group" data-kline-toolbar="monitor" aria-label="全墙图表操作"></span>
+              <button class="snap-btn active" type="button" data-snap-btn="monitor"
+                  onclick="toggleChartSnap(this)" title="切换鼠标吸附（关闭可自由查看任意价位与涨跌幅）">吸附:开</button>
             </div>
             <button class="ghost xs" type="button" onclick="refreshMonitorWall(true)">刷新全墙</button>
             <button id="monFullscreenBtn" class="primary" type="button"
@@ -827,25 +825,22 @@
       <div class="chart-view-bar">
         <div class="chart-view-group" data-y-controls="modal">
           <span class="sub">纵轴范围</span>
-          <button class="yscale-btn active" type="button" data-yscale="auto" onclick="setChartYScale('auto')">自适应</button>
-          <button class="yscale-btn" type="button" data-yscale="5" onclick="setChartYScale('5')">±5%</button>
-          <button class="yscale-btn" type="button" data-yscale="10" onclick="setChartYScale('10')">全览 ±10%</button>
-          <button class="yscale-btn" type="button" data-yscale="20" onclick="setChartYScale('20')">±20%</button>
+          <button class="yscale-btn active" type="button" data-yscale="auto"
+              onclick="setChartYScale('auto', this)">自适应</button>
+          <button class="yscale-btn" type="button" data-yscale="5" onclick="setChartYScale('5', this)">±5%</button>
+          <button class="yscale-btn" type="button" data-yscale="10"
+              onclick="setChartYScale('10', this)">全览 ±10%</button>
+          <button class="yscale-btn" type="button" data-yscale="20" onclick="setChartYScale('20', this)">±20%</button>
           <button class="yscale-btn" type="button" onclick="stepChartYZoom(-1, this)"
               title="拉远纵轴视野（右侧价格轴滚轮亦可微调）">−</button>
           <button class="yscale-btn" type="button" onclick="stepChartYZoom(1, this)" title="放大纵轴细节（双击图表复位）">+</button>
           <span class="yzoom-badge" data-yzoom-badge style="display:none;">1.0x</span>
         </div>
         <div class="chart-view-group">
-          <span id="modalKlineRangeGroup" class="chart-view-group" style="display:none;">
-            <span class="sub">K线窗口</span>
-            <button class="yscale-btn" type="button" onclick="panKlineViewport('modal', 1)" title="左移历史 K 线（拖拽或 Shift+←/A）">◀</button>
-            <button class="yscale-btn" type="button" onclick="panKlineViewport('modal', -1)" title="右移回最新（拖拽或 Shift+→/D）">▶</button>
-            <button class="yscale-btn" type="button" onclick="zoomKlineViewport('modal', -1)" title="缩小视野显示更多根 K 线（滚轮 / Shift+↓/S）">K−</button>
-            <button class="yscale-btn" type="button" onclick="zoomKlineViewport('modal', 1)" title="放大细节显示更少根 K 线（滚轮 / Shift+↑/W）">K+</button>
-            <button id="modalKlineResetBtn" class="yscale-btn" type="button" style="display:none;" onclick="resetKlineViewport('modal')" title="复位默认 K 线根数并回最新（快捷键 0）">回最新</button>
-          </span>
-          <button class="snap-btn active" type="button" data-snap-btn onclick="toggleChartSnap()" title="开启时吸附曲线价格；关闭后可自由上下移动查看任意价位对应的涨跌幅">吸附:开</button>
+          <span id="modalKlineRangeGroup" class="chart-view-group"
+              data-kline-toolbar="modal" style="display:none;"></span>
+          <button class="snap-btn active" type="button" data-snap-btn="modal"
+              onclick="toggleChartSnap(this)" title="开启时吸附曲线价格；关闭后可自由上下移动查看任意价位对应的涨跌幅">吸附:开</button>
         </div>
       </div>
 
@@ -866,6 +861,13 @@
     </div>
   </div>
 
+  <template id="klineToolbarTemplate">
+    <button class="yscale-btn" type="button" data-chart-action="earlier" title="平移查看更早的 K 线（Shift+←/A）">◀</button>
+    <button class="yscale-btn" type="button" data-chart-action="later" title="平移回到较新的 K 线（Shift+→/D）">▶</button>
+    <button class="yscale-btn" type="button" data-chart-action="zoomOut" title="显示更多 K 线（Shift+↓/S）">K−</button>
+    <button class="yscale-btn" type="button" data-chart-action="zoomIn" title="放大 K 线细节（Shift+↑/W）">K+</button>
+    <button class="yscale-btn" type="button" data-chart-action="reset" title="恢复默认视野（0）">复位</button>
+  </template>
   <script src="/assets/charts.js"></script>
   <script src="/assets/monitor.js"></script>
   <script src="/assets/panels.js"></script>
