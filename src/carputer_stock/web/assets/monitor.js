@@ -8,7 +8,8 @@ const monitorState = {
   },
   tileCache: new Map(), // key: "symbol:period" -> chart payload
   tileMeta: new Map(), // key: tileId -> renderMeta
-  tileHover: new Map(), // key: tileId -> hoverIdx
+  tileHover: new Map(), // key: tileId -> hoverPoint
+  tileViewport: new Map(), // key: tileId -> { visibleBars, panOffset }
   tileLocalPeriods: new Map(), // 针对 positions / watchlist_group 模式的临时单格周期覆写
   fullscreen: false,
   reqSeq: 0,
@@ -258,6 +259,7 @@ function renderMonitorWall(fetchCharts) {
     monitorState.lastLayoutSignature = sig;
     monitorState.tileMeta.clear();
     monitorState.tileHover.clear();
+    monitorState.tileViewport.clear();
     grid.innerHTML = "";
 
     specs.forEach((spec, idx) => {
@@ -318,31 +320,183 @@ function renderMonitorWall(fetchCharts) {
   }
 }
 
+function adjustSingleMonitorTileZoom(tileId, symbol, period, dir) {
+  const meta = monitorState.tileMeta.get(tileId);
+  if (!meta || meta.mode !== "kline" || meta.empty) {
+    return;
+  }
+  const total = Math.max(1, meta.totalBars || 1);
+  const vp = monitorState.tileViewport.get(tileId) || { visibleBars: null, panOffset: 0 };
+  const cur = vp.visibleBars || meta.visibleCount || meta.defaultVisible || 44;
+  let next = Math.round(cur * (dir > 0 ? 0.75 : 1.35));
+  if (next === cur) {
+    next = dir > 0 ? cur - 2 : cur + 2;
+  }
+  const minBars = Math.min(total, 12);
+  next = Math.max(minBars, Math.min(total, next));
+  const maxPan = Math.max(0, total - next);
+  monitorState.tileViewport.set(tileId, {
+    visibleBars: next,
+    panOffset: Math.max(0, Math.min(maxPan, vp.panOffset || 0)),
+  });
+  drawSingleMonitorTile(tileId, symbol, period);
+}
+
+function adjustSingleMonitorTilePan(tileId, symbol, period, stepBars) {
+  const meta = monitorState.tileMeta.get(tileId);
+  if (!meta || meta.mode !== "kline" || meta.empty) {
+    return;
+  }
+  const vp = monitorState.tileViewport.get(tileId) || { visibleBars: null, panOffset: 0 };
+  const maxPan = Math.max(0, meta.maxPan || 0);
+  const nextPan = Math.max(0, Math.min(maxPan, (meta.panOffset || 0) + stepBars));
+  if (nextPan !== vp.panOffset) {
+    monitorState.tileViewport.set(tileId, { visibleBars: vp.visibleBars, panOffset: nextPan });
+    drawSingleMonitorTile(tileId, symbol, period);
+  }
+}
+
+function zoomMonitorKlineWall(dir) {
+  document.querySelectorAll("#monGrid .monitor-tile").forEach((tileEl) => {
+    adjustSingleMonitorTileZoom(tileEl.dataset.tileId, tileEl.dataset.symbol, tileEl.dataset.period, dir);
+  });
+}
+
+function panMonitorKlineWall(dir) {
+  document.querySelectorAll("#monGrid .monitor-tile").forEach((tileEl) => {
+    const tileId = tileEl.dataset.tileId;
+    const meta = monitorState.tileMeta.get(tileId);
+    if (!meta || meta.mode !== "kline" || meta.empty) {
+      return;
+    }
+    const stepBars = Math.max(2, Math.round((meta.visibleCount || 36) * 0.25)) * dir;
+    adjustSingleMonitorTilePan(tileId, tileEl.dataset.symbol, tileEl.dataset.period, stepBars);
+  });
+}
+
+function resetMonitorKlineWall() {
+  monitorState.tileViewport.clear();
+  redrawAllMonitorTiles();
+}
+
 function bindMonitorTileCanvasEvents(tileId, symbol, period) {
   const canvas = document.getElementById(`${tileId}_canvas`);
   if (!canvas) {
     return;
   }
-  const onPointer = (clientX) => {
+  let dragging = false;
+  let dragStartX = 0;
+  let dragStartPan = 0;
+
+  const onPointer = (clientX, clientY) => {
     const meta = monitorState.tileMeta.get(tileId);
-    const nextIdx = hitTestChartX(canvas, meta, clientX);
-    if (nextIdx !== (monitorState.tileHover.get(tileId) ?? -1)) {
-      monitorState.tileHover.set(tileId, nextIdx);
+    const hit = hitTestChartPointer(canvas, meta, clientX, clientY);
+    const prev = monitorState.tileHover.get(tileId) || null;
+    const snap = typeof chartViewPrefs !== "undefined" ? chartViewPrefs.snapCrosshair : true;
+    const nextState = hit.active ? { active: true, idx: hit.idx, relX: hit.relX, relY: hit.relY } : null;
+    const changed = snap
+      ? (nextState ? nextState.idx : -1) !== (prev ? prev.idx : -1)
+      : !prev !== !nextState ||
+        (prev &&
+          nextState &&
+          (Math.round(prev.relX) !== Math.round(nextState.relX) ||
+            Math.round(prev.relY) !== Math.round(nextState.relY)));
+    if (changed) {
+      monitorState.tileHover.set(tileId, nextState);
       drawSingleMonitorTile(tileId, symbol, period);
     }
   };
-  canvas.addEventListener("mousemove", (ev) => onPointer(ev.clientX));
-  canvas.addEventListener("mouseleave", () => {
-    if ((monitorState.tileHover.get(tileId) ?? -1) !== -1) {
-      monitorState.tileHover.set(tileId, -1);
+  const onClear = () => {
+    if (monitorState.tileHover.get(tileId)) {
+      monitorState.tileHover.set(tileId, null);
       drawSingleMonitorTile(tileId, symbol, period);
     }
+  };
+  canvas.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0) {
+      return;
+    }
+    const meta = monitorState.tileMeta.get(tileId);
+    if (!meta || meta.mode !== "kline" || meta.empty) {
+      return;
+    }
+    dragging = true;
+    dragStartX = ev.clientX;
+    dragStartPan = meta.panOffset || 0;
+    canvas.classList.add("kline-dragging");
+  });
+  window.addEventListener("mousemove", (ev) => {
+    if (!dragging) {
+      return;
+    }
+    const meta = monitorState.tileMeta.get(tileId);
+    if (!meta || meta.mode !== "kline" || meta.empty) {
+      return;
+    }
+    const stepPx = Math.max(meta.step || 4, 2);
+    const deltaBars = Math.round((ev.clientX - dragStartX) / stepPx);
+    const maxPan = Math.max(0, meta.maxPan || 0);
+    const nextPan = Math.max(0, Math.min(maxPan, dragStartPan + deltaBars));
+    const vp = monitorState.tileViewport.get(tileId) || { visibleBars: null, panOffset: 0 };
+    if (nextPan !== vp.panOffset) {
+      monitorState.tileViewport.set(tileId, { visibleBars: vp.visibleBars, panOffset: nextPan });
+      drawSingleMonitorTile(tileId, symbol, period);
+    }
+  });
+  window.addEventListener("mouseup", () => {
+    if (dragging) {
+      dragging = false;
+      canvas.classList.remove("kline-dragging");
+    }
+  });
+
+  canvas.addEventListener("mousemove", (ev) => {
+    if (!dragging) {
+      onPointer(ev.clientX, ev.clientY);
+    }
+  });
+  canvas.addEventListener("mouseleave", () => {
+    if (!dragging) {
+      onClear();
+    }
+  });
+  canvas.addEventListener(
+    "wheel",
+    (ev) => {
+      const meta = monitorState.tileMeta.get(tileId);
+      const hit = hitTestChartPointer(canvas, meta, ev.clientX, ev.clientY);
+      if ((ev.shiftKey || hit.inRightAxis) && typeof stepChartYZoom === "function") {
+        ev.preventDefault();
+        stepChartYZoom(ev.deltaY < 0 ? 1 : -1);
+        return;
+      }
+      if (meta && meta.mode === "kline" && !meta.empty) {
+        if (Math.abs(ev.deltaX) > Math.abs(ev.deltaY) && Math.abs(ev.deltaX) >= 4) {
+          ev.preventDefault();
+          const stepBars = Math.max(1, Math.round(Math.abs(ev.deltaX) / Math.max(meta.step || 5, 4)));
+          adjustSingleMonitorTilePan(tileId, symbol, period, ev.deltaX < 0 ? stepBars : -stepBars);
+          return;
+        }
+        if (ev.ctrlKey || ev.metaKey) {
+          ev.preventDefault();
+          adjustSingleMonitorTileZoom(tileId, symbol, period, ev.deltaY < 0 ? 1 : -1);
+        }
+      }
+    },
+    { passive: false },
+  );
+  canvas.addEventListener("dblclick", () => {
+    if (typeof resetChartYZoom === "function") {
+      resetChartYZoom();
+    }
+    monitorState.tileViewport.delete(tileId);
+    drawSingleMonitorTile(tileId, symbol, period);
   });
   canvas.addEventListener(
     "touchstart",
     (ev) => {
       if (ev.touches && ev.touches.length) {
-        onPointer(ev.touches[0].clientX);
+        onPointer(ev.touches[0].clientX, ev.touches[0].clientY);
       }
     },
     { passive: true },
@@ -352,15 +506,12 @@ function bindMonitorTileCanvasEvents(tileId, symbol, period) {
     (ev) => {
       if (ev.touches && ev.touches.length) {
         ev.preventDefault();
-        onPointer(ev.touches[0].clientX);
+        onPointer(ev.touches[0].clientX, ev.touches[0].clientY);
       }
     },
     { passive: false },
   );
-  canvas.addEventListener("touchend", () => {
-    monitorState.tileHover.set(tileId, -1);
-    drawSingleMonitorTile(tileId, symbol, period);
-  });
+  canvas.addEventListener("touchend", onClear);
 }
 
 function updateMonitorTileHeaders() {
@@ -449,12 +600,22 @@ function drawSingleMonitorTile(tileId, symbol, period) {
     return;
   }
   const preset = getActiveMonitorPreset();
-  const hoverIdx = monitorState.tileHover.get(tileId) ?? -1;
+  const hoverState = monitorState.tileHover.get(tileId) || null;
+  const vp = monitorState.tileViewport.get(tileId) || { visibleBars: null, panOffset: 0 };
+  const prefs = typeof chartViewPrefs !== "undefined" ? chartViewPrefs : { yScale: "auto", yZoom: 1, snapCrosshair: true };
   const meta = drawChartCanvas(canvas, data, {
     showMa: preset ? preset.show_ma !== false : true,
     showCost: preset ? preset.show_cost_line !== false : true,
     privacyMode,
-    hoverIdx,
+    hoverIdx: hoverState ? hoverState.idx : -1,
+    hoverActive: Boolean(hoverState && hoverState.active),
+    hoverX: hoverState ? hoverState.relX : NaN,
+    hoverY: hoverState ? hoverState.relY : NaN,
+    snapCrosshair: prefs.snapCrosshair,
+    yScale: prefs.yScale,
+    yZoom: prefs.yZoom,
+    klineVisibleBars: vp.visibleBars,
+    klinePanOffset: vp.panOffset,
     compact: true,
     isPixelTheme: isWebPixelTheme(),
   });
@@ -462,6 +623,10 @@ function drawSingleMonitorTile(tileId, symbol, period) {
     return;
   }
   monitorState.tileMeta.set(tileId, meta);
+  canvas.classList.toggle("kline-pannable", meta.mode === "kline" && !meta.empty);
+  if (meta.mode === "kline" && !meta.empty && vp.panOffset !== meta.panOffset) {
+    monitorState.tileViewport.set(tileId, { visibleBars: vp.visibleBars, panOffset: meta.panOffset });
+  }
   if (msgEl) {
     if (meta.empty) {
       msgEl.textContent = meta.emptyMessage || "暂无走势数据";

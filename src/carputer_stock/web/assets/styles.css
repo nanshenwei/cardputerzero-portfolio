@@ -1063,6 +1063,95 @@ th.sortable.active {
   font-weight: 700;
 }
 
+.chart-view-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.chart-view-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+}
+
+.yscale-btn,
+.snap-btn {
+  background: var(--card-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 2px 7px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+
+.yscale-btn:hover,
+.snap-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.yscale-btn.active,
+.snap-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.snap-btn.free-mode {
+  background: rgba(250, 204, 21, 0.14);
+  border-color: #facc15;
+  color: #fde047;
+  font-weight: 700;
+}
+
+.yzoom-badge {
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: var(--accent);
+  padding: 0 3px;
+  min-width: 28px;
+  text-align: center;
+}
+
+[data-web-theme="pixel"] .yscale-btn,
+[data-web-theme="pixel"] .snap-btn {
+  font-family: "FusionPixel10", "FusionPixel12", monospace;
+  font-size: 10px;
+  border: 2px solid var(--border-strong);
+  box-shadow: 2px 2px 0 #000000;
+  font-weight: 400;
+}
+
+[data-web-theme="pixel"] .yscale-btn.active,
+[data-web-theme="pixel"] .snap-btn.active {
+  background: var(--accent);
+  border-color: #a5f3fc;
+  color: #031524;
+  font-weight: 400;
+}
+
+[data-web-theme="pixel"] .snap-btn.free-mode {
+  background: #ffe135;
+  border-color: #fff3a1;
+  color: #161100;
+  font-weight: 400;
+}
+
+.chart-canvas.kline-pannable {
+  cursor: grab;
+}
+
+.chart-canvas.kline-dragging {
+  cursor: grabbing;
+}
+
 .crosshair-bar {
   display: flex;
   flex-wrap: wrap;

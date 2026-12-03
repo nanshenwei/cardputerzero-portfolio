@@ -186,18 +186,41 @@
             <div class="pill-row" style="justify-content:space-between;margin-bottom:6px;">
               <div id="inspPeriodBtns" class="period-group">
                 <button class="period-btn active" type="button" data-period="intraday" onclick="switchInspectorPeriod('intraday')">分时</button>
+                <button class="period-btn" type="button" data-period="1D" onclick="switchInspectorPeriod('1D')">日K</button>
+                <button class="period-btn" type="button" data-period="1W" onclick="switchInspectorPeriod('1W')">周K</button>
+                <button class="period-btn" type="button" data-period="1M" onclick="switchInspectorPeriod('1M')">月K</button>
                 <button class="period-btn" type="button" data-period="5m" onclick="switchInspectorPeriod('5m')">5m</button>
                 <button class="period-btn" type="button" data-period="15m" onclick="switchInspectorPeriod('15m')">15m</button>
                 <button class="period-btn" type="button" data-period="30m" onclick="switchInspectorPeriod('30m')">30m</button>
                 <button class="period-btn" type="button" data-period="60m" onclick="switchInspectorPeriod('60m')">60m</button>
-                <button class="period-btn" type="button" data-period="1D" onclick="switchInspectorPeriod('1D')">日K</button>
-                <button class="period-btn" type="button" data-period="1W" onclick="switchInspectorPeriod('1W')">周K</button>
-                <button class="period-btn" type="button" data-period="1M" onclick="switchInspectorPeriod('1M')">月K</button>
               </div>
               <div style="display:flex;gap:4px;align-items:center;">
                 <label class="chk-pill" style="padding:2px 6px;font-size:11px;"><input id="inspToggleMa" type="checkbox" checked onchange="onInspectorOptChanged()" />MA</label>
                 <label id="inspCostWrap" class="chk-pill" style="padding:2px 6px;font-size:11px;"><input id="inspToggleCost" type="checkbox" checked onchange="onInspectorOptChanged()" />成本</label>
                 <button class="ghost xs" type="button" onclick="refreshInspectorChart(true)">刷新</button>
+              </div>
+            </div>
+
+            <div class="chart-view-bar">
+              <div class="chart-view-group">
+                <span class="sub">纵轴</span>
+                <button class="yscale-btn active" type="button" data-yscale="auto" onclick="setChartYScale('auto')" title="纵轴自适应当前波动范围">自适应</button>
+                <button class="yscale-btn" type="button" data-yscale="5" onclick="setChartYScale('5')" title="固定 ±5% 纵轴范围">±5%</button>
+                <button class="yscale-btn" type="button" data-yscale="10" onclick="setChartYScale('10')" title="主板涨跌停全览（-10% ~ +10%）">全览±10%</button>
+                <button class="yscale-btn" type="button" data-yscale="20" onclick="setChartYScale('20')" title="创业板/科创板全览（-20% ~ +20%）">±20%</button>
+                <button class="yscale-btn" type="button" onclick="stepChartYZoom(-1)" title="拉远纵轴视野（也支持在价格轴滚轮或 Shift+滚轮缩放）">−</button>
+                <button class="yscale-btn" type="button" onclick="stepChartYZoom(1)" title="放大纵轴细节（双击图表复位）">+</button>
+                <span class="yzoom-badge" data-yzoom-badge style="display:none;">1.0x</span>
+              </div>
+              <div class="chart-view-group">
+                <span id="inspKlineRangeGroup" class="chart-view-group" style="display:none;">
+                  <button class="yscale-btn" type="button" onclick="panKlineViewport('inspector', 1)" title="向左平移看更早历史 K 线（亦可拖拽或 Shift+←/A）">◀</button>
+                  <button class="yscale-btn" type="button" onclick="panKlineViewport('inspector', -1)" title="向右平移回到最新（亦可拖拽或 Shift+→/D）">▶</button>
+                  <button class="yscale-btn" type="button" onclick="zoomKlineViewport('inspector', -1)" title="缩小 K 线视野显示更多根（Ctrl+滚轮 / Shift+↓/S）">K−</button>
+                  <button class="yscale-btn" type="button" onclick="zoomKlineViewport('inspector', 1)" title="放大 K 线细节显示更少根（Ctrl+滚轮 / Shift+↑/W）">K+</button>
+                  <button id="inspKlineResetBtn" class="yscale-btn" type="button" style="display:none;" onclick="resetKlineViewport('inspector')" title="复位默认 K 线根数并回到最新（快捷键 0）">回最新</button>
+                </span>
+                <button class="snap-btn active" type="button" data-snap-btn onclick="toggleChartSnap()" title="开启时十字光标吸附曲线价格；关闭后可自由上下移动查看任意价位对应涨跌幅">吸附:开</button>
               </div>
             </div>
 
@@ -264,16 +287,32 @@
           <div class="monitor-toolbar-group">
             <div id="monPeriodBtns" class="period-group">
               <button class="period-btn" type="button" data-period="intraday" onclick="setMonitorGlobalPeriod('intraday')">分时</button>
+              <button class="period-btn" type="button" data-period="1D" onclick="setMonitorGlobalPeriod('1D')">日K</button>
+              <button class="period-btn" type="button" data-period="1W" onclick="setMonitorGlobalPeriod('1W')">周K</button>
+              <button class="period-btn" type="button" data-period="1M" onclick="setMonitorGlobalPeriod('1M')">月K</button>
               <button class="period-btn" type="button" data-period="5m" onclick="setMonitorGlobalPeriod('5m')">5m</button>
               <button class="period-btn" type="button" data-period="15m" onclick="setMonitorGlobalPeriod('15m')">15m</button>
               <button class="period-btn" type="button" data-period="30m" onclick="setMonitorGlobalPeriod('30m')">30m</button>
               <button class="period-btn" type="button" data-period="60m" onclick="setMonitorGlobalPeriod('60m')">60m</button>
-              <button class="period-btn" type="button" data-period="1D" onclick="setMonitorGlobalPeriod('1D')">日K</button>
-              <button class="period-btn" type="button" data-period="1W" onclick="setMonitorGlobalPeriod('1W')">周K</button>
-              <button class="period-btn" type="button" data-period="1M" onclick="setMonitorGlobalPeriod('1M')">月K</button>
             </div>
             <label class="chk-pill" style="padding:3px 7px;font-size:11px;"><input id="monToggleMa" type="checkbox" checked onchange="onMonitorFlagChanged()" />MA</label>
             <label class="chk-pill" style="padding:3px 7px;font-size:11px;"><input id="monToggleCost" type="checkbox" checked onchange="onMonitorFlagChanged()" />成本线</label>
+            <div class="chart-view-group">
+              <button class="yscale-btn active" type="button" data-yscale="auto" onclick="setChartYScale('auto')" title="纵轴自适应">自适应</button>
+              <button class="yscale-btn" type="button" data-yscale="5" onclick="setChartYScale('5')" title="全墙统一 ±5% 纵轴">±5%</button>
+              <button class="yscale-btn" type="button" data-yscale="10" onclick="setChartYScale('10')" title="全墙统一 ±10% 全览，直观对比涨跌强弱">±10%</button>
+              <button class="yscale-btn" type="button" data-yscale="20" onclick="setChartYScale('20')" title="全墙统一 ±20% 全览">±20%</button>
+              <button class="yscale-btn" type="button" onclick="stepChartYZoom(-1)" title="拉远纵轴">−</button>
+              <button class="yscale-btn" type="button" onclick="stepChartYZoom(1)" title="放大纵轴">+</button>
+              <span class="yzoom-badge" data-yzoom-badge style="display:none;">1.0x</span>
+              <span class="muted">|</span>
+              <button class="yscale-btn" type="button" onclick="panMonitorKlineWall(1)" title="全部 K 线格向左平移看历史（单格亦可直接拖拽 / Shift+←）">◀</button>
+              <button class="yscale-btn" type="button" onclick="panMonitorKlineWall(-1)" title="全部 K 线格向右平移（Shift+→）">▶</button>
+              <button class="yscale-btn" type="button" onclick="zoomMonitorKlineWall(-1)" title="缩小 K 线视野显示更多根（Ctrl+滚轮 / Shift+↓）">K−</button>
+              <button class="yscale-btn" type="button" onclick="zoomMonitorKlineWall(1)" title="放大 K 线细节（Ctrl+滚轮 / Shift+↑）">K+</button>
+              <button class="yscale-btn" type="button" onclick="resetMonitorKlineWall()" title="全部监控格 K 线复位回最新（快捷键 0）">复位</button>
+              <button class="snap-btn active" type="button" data-snap-btn onclick="toggleChartSnap()" title="切换鼠标吸附（关闭可自由查看任意价位与涨跌幅）">吸附:开</button>
+            </div>
             <button class="ghost xs" type="button" onclick="refreshMonitorWall(true)">刷新全墙</button>
             <button id="monFullscreenBtn" class="primary" type="button" onclick="toggleMonitorFullscreen()">全屏盯盘</button>
           </div>
@@ -637,13 +676,13 @@
               <label class="field">走势图默认周期
                 <select id="sChartDefaultPeriod">
                   <option value="intraday">分时走势</option>
+                  <option value="1D">日 K 线</option>
+                  <option value="1W">周 K 线</option>
+                  <option value="1M">月 K 线</option>
                   <option value="5m">5分钟 K 线</option>
                   <option value="15m">15分钟 K 线</option>
                   <option value="30m">30分钟 K 线</option>
                   <option value="60m">60分钟 K 线</option>
-                  <option value="1D">日 K 线</option>
-                  <option value="1W">周 K 线</option>
-                  <option value="1M">月 K 线</option>
                 </select>
               </label>
               <label class="field">K 线默认显示均线（MA5/10/20）
@@ -756,18 +795,42 @@
       <div class="pill-row" style="justify-content:space-between;margin:8px 0;">
         <div id="chartPeriodBtns" class="period-group">
           <button class="period-btn" type="button" data-period="intraday" onclick="switchChartPeriod('intraday')">分时</button>
+          <button class="period-btn" type="button" data-period="1D" onclick="switchChartPeriod('1D')">日K</button>
+          <button class="period-btn" type="button" data-period="1W" onclick="switchChartPeriod('1W')">周K</button>
+          <button class="period-btn" type="button" data-period="1M" onclick="switchChartPeriod('1M')">月K</button>
           <button class="period-btn" type="button" data-period="5m" onclick="switchChartPeriod('5m')">5m</button>
           <button class="period-btn" type="button" data-period="15m" onclick="switchChartPeriod('15m')">15m</button>
           <button class="period-btn" type="button" data-period="30m" onclick="switchChartPeriod('30m')">30m</button>
           <button class="period-btn" type="button" data-period="60m" onclick="switchChartPeriod('60m')">60m</button>
-          <button class="period-btn" type="button" data-period="1D" onclick="switchChartPeriod('1D')">日K</button>
-          <button class="period-btn" type="button" data-period="1W" onclick="switchChartPeriod('1W')">周K</button>
-          <button class="period-btn" type="button" data-period="1M" onclick="switchChartPeriod('1M')">月K</button>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <label class="chk-pill"><input id="chartToggleMa" type="checkbox" checked onchange="onChartOptChanged()" />MA均线</label>
           <label id="chartCostWrap" class="chk-pill"><input id="chartToggleCost" type="checkbox" checked onchange="onChartOptChanged()" />持仓成本线</label>
           <button class="ghost" type="button" onclick="refreshActiveChart(true)">强制刷新</button>
+        </div>
+      </div>
+
+      <div class="chart-view-bar">
+        <div class="chart-view-group">
+          <span class="sub">纵轴范围</span>
+          <button class="yscale-btn active" type="button" data-yscale="auto" onclick="setChartYScale('auto')">自适应</button>
+          <button class="yscale-btn" type="button" data-yscale="5" onclick="setChartYScale('5')">±5%</button>
+          <button class="yscale-btn" type="button" data-yscale="10" onclick="setChartYScale('10')">全览 ±10%</button>
+          <button class="yscale-btn" type="button" data-yscale="20" onclick="setChartYScale('20')">±20%</button>
+          <button class="yscale-btn" type="button" onclick="stepChartYZoom(-1)" title="拉远纵轴视野（右侧价格轴滚轮或 Shift+滚轮亦可缩放）">−</button>
+          <button class="yscale-btn" type="button" onclick="stepChartYZoom(1)" title="放大纵轴细节（双击图表复位）">+</button>
+          <span class="yzoom-badge" data-yzoom-badge style="display:none;">1.0x</span>
+        </div>
+        <div class="chart-view-group">
+          <span id="modalKlineRangeGroup" class="chart-view-group" style="display:none;">
+            <span class="sub">K线窗口</span>
+            <button class="yscale-btn" type="button" onclick="panKlineViewport('modal', 1)" title="左移历史 K 线（拖拽或 Shift+←/A）">◀</button>
+            <button class="yscale-btn" type="button" onclick="panKlineViewport('modal', -1)" title="右移回最新（拖拽或 Shift+→/D）">▶</button>
+            <button class="yscale-btn" type="button" onclick="zoomKlineViewport('modal', -1)" title="缩小视野显示更多根 K 线（滚轮 / Shift+↓/S）">K−</button>
+            <button class="yscale-btn" type="button" onclick="zoomKlineViewport('modal', 1)" title="放大细节显示更少根 K 线（滚轮 / Shift+↑/W）">K+</button>
+            <button id="modalKlineResetBtn" class="yscale-btn" type="button" style="display:none;" onclick="resetKlineViewport('modal')" title="复位默认 K 线根数并回最新（快捷键 0）">回最新</button>
+          </span>
+          <button class="snap-btn active" type="button" data-snap-btn onclick="toggleChartSnap()" title="开启时吸附曲线价格；关闭后可自由上下移动查看任意价位对应的涨跌幅">吸附:开</button>
         </div>
       </div>
 
@@ -783,7 +846,7 @@
 
       <div class="card-head" style="margin-top:8px;margin-bottom:0;">
         <span id="chartSourceFoot" class="sub">数据源：--</span>
-        <span class="sub">快捷键：ESC 关闭 · ←/→ 切换周期</span>
+        <span class="sub">ESC关闭 · ←/→切周期 · 拖拽或Shift+←/→平移K线 · 滚轮/Shift+↑/↓缩放K线 · 右轴滚轮缩纵轴 · 0/双击复位</span>
       </div>
     </div>
   </div>

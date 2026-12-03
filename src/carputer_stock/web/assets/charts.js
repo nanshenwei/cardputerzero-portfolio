@@ -1,15 +1,15 @@
 /* carputerStock 原生高 DPI Canvas 图表引擎（列表行内迷你分时 + 监控墙走势格 + 详情大图） */
 
-const CHART_PERIODS = ["intraday", "5m", "15m", "30m", "60m", "1D", "1W", "1M"];
+const CHART_PERIODS = ["intraday", "1D", "1W", "1M", "5m", "15m", "30m", "60m"];
 const PERIOD_LABELS = {
   intraday: "分时",
+  "1D": "日K",
+  "1W": "周K",
+  "1M": "月K",
   "5m": "5m",
   "15m": "15m",
   "30m": "30m",
   "60m": "60m",
-  "1D": "日K",
-  "1W": "周K",
-  "1M": "月K",
 };
 
 function escapeHtml(raw) {
@@ -121,6 +121,27 @@ function minuteToSlot(hhmm) {
     return 120 + (mins - pmStart);
   }
   return 240;
+}
+
+function slotToMinute(slot) {
+  const s = Math.max(0, Math.min(240, Math.round(Number(slot) || 0)));
+  const totalMins = s <= 120 ? 9 * 60 + 30 + s : 13 * 60 + (s - 120);
+  const hh = String(Math.floor(totalMins / 60)).padStart(2, "0");
+  const mm = String(totalMins % 60).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function normalizeYScaleOption(raw) {
+  const clean = String(raw || "auto").trim();
+  return ["auto", "5", "10", "20"].includes(clean) ? clean : "auto";
+}
+
+function normalizeYZoomOption(raw) {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) {
+    return 1;
+  }
+  return Math.max(0.25, Math.min(4.0, num));
 }
 
 function buildValuationCardsHtml(data) {
@@ -268,6 +289,29 @@ function drawRightPricePill(ctx, x, y, width, maxH, text, bgColor, textColor, is
   ctx.restore();
 }
 
+function drawLeftPctPill(ctx, x, y, maxH, text, bgColor, textColor, isPixel) {
+  const h = 15;
+  const top = Math.max(2, Math.min(maxH - h - 2, Math.round(y - h / 2)));
+  const rx = Math.round(x);
+  ctx.save();
+  ctx.font = isPixel
+    ? '10px "FusionPixel10", ui-monospace, monospace'
+    : "bold 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+  const measured = ctx.measureText(text).width || text.length * 6.5;
+  const width = Math.max(46, Math.ceil(measured) + 8);
+  if (isPixel) {
+    ctx.fillStyle = "#000000";
+    ctx.fillRect(rx + 2, top + 2, width, h);
+  }
+  ctx.fillStyle = bgColor;
+  ctx.fillRect(rx, top, width, h);
+  ctx.fillStyle = textColor || "#062236";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, rx + 4, top + h / 2 + 0.5);
+  ctx.restore();
+}
+
 /** 绘制表格行内嵌 96x26 迷你当日分时曲线（Sparkline）。 */
 function drawSparklineCanvas(canvas, sparkData, changePercent, isPixelTheme) {
   if (!canvas) {
@@ -400,20 +444,41 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
     return { minute: pt.minute, price, avg, vol, slot };
   });
 
-  const halfSpan = Math.max(maxDiff * 1.08, prevClose * 0.005, 0.01);
+  const yScale = normalizeYScaleOption(opts && opts.yScale);
+  const yZoom = normalizeYZoomOption(opts && opts.yZoom);
+  let baseHalf;
+  if (yScale === "5") {
+    baseHalf = prevClose * 0.05;
+  } else if (yScale === "10") {
+    baseHalf = prevClose * 0.1;
+  } else if (yScale === "20") {
+    baseHalf = prevClose * 0.2;
+  } else {
+    baseHalf = Math.max(maxDiff * 1.08, prevClose * 0.005, 0.01);
+  }
+  const halfSpan = Math.max(baseHalf / yZoom, prevClose * 0.002, 0.005);
   const yMax = prevClose + halfSpan;
-  const yMin = prevClose - halfSpan;
+  const yMin = Math.max(0.0001, prevClose - halfSpan);
   const yRange = Math.max(yMax - yMin, 0.0001);
   const priceToY = (p) => layout.mainTop + ((yMax - p) / yRange) * layout.mainH;
   const slotToX = (s) => layout.padLeft + (s / 240) * layout.plotW;
 
   const isPixel = Boolean(opts && opts.isPixelTheme);
   const compact = Boolean(opts && opts.compact);
-  const gridLevels = [
-    { p: yMax, color: "#1c283d", pctColor: "#ef4444" },
-    { p: prevClose, color: "#475569", pctColor: "#8ea0b8" },
-    { p: yMin, color: "#1c283d", pctColor: "#22c55e" },
-  ];
+  const showFiveLevels = !compact && (yScale === "10" || yScale === "20" || halfSpan / Math.max(prevClose, 0.0001) >= 0.075);
+  const gridLevels = showFiveLevels
+    ? [
+        { p: yMax, color: "#1c283d", pctColor: "#ef4444", edge: "top" },
+        { p: prevClose + halfSpan * 0.5, color: "#162033", pctColor: "#f87171", edge: "mid" },
+        { p: prevClose, color: "#475569", pctColor: "#8ea0b8", edge: "zero" },
+        { p: Math.max(0.0001, prevClose - halfSpan * 0.5), color: "#162033", pctColor: "#4ade80", edge: "mid" },
+        { p: yMin, color: "#1c283d", pctColor: "#22c55e", edge: "bottom" },
+      ]
+    : [
+        { p: yMax, color: "#1c283d", pctColor: "#ef4444", edge: "top" },
+        { p: prevClose, color: "#475569", pctColor: "#8ea0b8", edge: "zero" },
+        { p: yMin, color: "#1c283d", pctColor: "#22c55e", edge: "bottom" },
+      ];
 
   ctx.font = isPixel
     ? '10px "FusionPixel10", ui-monospace, monospace'
@@ -427,13 +492,14 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
     ctx.fillText(lv.p.toFixed(decimals), layout.w - 3, gy);
-    if (!compact || lv.p !== prevClose) {
+    if (!compact || lv.edge !== "zero") {
       const pct = prevClose > 0 ? ((lv.p - prevClose) / prevClose) * 100 : 0;
+      const offsetY = lv.edge === "top" ? 7 : lv.edge === "bottom" ? -7 : 0;
       ctx.textAlign = "left";
       ctx.fillText(
         (pct > 0 ? "+" : "") + pct.toFixed(2) + "%",
         layout.padLeft + 3,
-        gy - (lv.p === yMin ? 7 : -7),
+        gy + offsetY,
       );
     }
   });
@@ -475,6 +541,10 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
   const lastPt = parsed[parsed.length - 1];
   const isUp = lastPt.price >= prevClose;
   const lineColor = isUp ? (isPixel ? "#ff2e4c" : "#f87171") : (isPixel ? "#00e676" : "#4ade80");
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(layout.padLeft, layout.mainTop, layout.plotW, layout.mainH);
+  ctx.clip();
   if (isPixel) {
     // 真·零抗锯齿 Bresenham 像素折线（现价 2px 硬块 + 均价 1px 黄色硬块）
     const avgCoords = parsed.map((pt) => [slotToX(pt.slot), priceToY(pt.avg)]);
@@ -552,12 +622,17 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
     ctx.textBaseline = "bottom";
     ctx.fillText(`本 ${avgCost.toFixed(decimals)}`, layout.padLeft + 4, cy - 2);
   }
+  ctx.restore();
 
   const lastY = priceToY(lastPt.price);
+  const clampedLastY = Math.max(layout.mainTop, Math.min(layout.mainBottom, lastY));
+  if (lastY >= layout.mainTop && lastY <= layout.mainBottom) {
+    drawDashedLine(ctx, layout.padLeft, lastY, layout.padLeft + layout.plotW, lastY, "#475569", [2, 4], isPixel);
+  }
   drawRightPricePill(
     ctx,
     layout.padLeft + layout.plotW + 2,
-    lastY,
+    clampedLastY,
     layout.padRight - 3,
     layout.h,
     lastPt.price.toFixed(decimals),
@@ -566,46 +641,92 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
     isPixel,
   );
 
+  const snap = opts ? opts.snapCrosshair !== false : true;
   const hoverIdx = opts && typeof opts.hoverIdx === "number" ? opts.hoverIdx : -1;
+  const hasFreeHover =
+    !snap &&
+    Boolean(opts && opts.hoverActive) &&
+    Number.isFinite(opts && opts.hoverX) &&
+    Number.isFinite(opts && opts.hoverY);
   const activeIdx = hoverIdx >= 0 && hoverIdx < parsed.length ? hoverIdx : parsed.length - 1;
   const activePt = parsed[activeIdx];
-  if (hoverIdx >= 0 && hoverIdx < parsed.length) {
-    const hx = slotToX(activePt.slot);
-    const hy = priceToY(activePt.price);
-    drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#94a3b8", [3, 3], isPixel);
-    drawDashedLine(ctx, layout.padLeft, hy, layout.padLeft + layout.plotW, hy, "#94a3b8", [3, 3], isPixel);
-    if (isPixel) {
-      ctx.fillStyle = "#000000";
-      ctx.fillRect(Math.round(hx) - 3, Math.round(hy) - 3, 7, 7);
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(Math.round(hx) - 2, Math.round(hy) - 2, 5, 5);
-    } else {
-      ctx.fillStyle = "#ffffff";
-      ctx.beginPath();
-      ctx.arc(hx, hy, 2.8, 0, Math.PI * 2);
-      ctx.fill();
-    }
+  let readoutHtml;
+
+  if (hasFreeHover) {
+    const hx = Math.max(layout.padLeft, Math.min(layout.padLeft + layout.plotW, opts.hoverX));
+    const hy = Math.max(layout.mainTop, Math.min(layout.mainBottom, opts.hoverY));
+    const cursorPrice = yMax - ((hy - layout.mainTop) / Math.max(layout.mainH, 1)) * yRange;
+    const cursorPct = prevClose > 0 ? ((cursorPrice - prevClose) / prevClose) * 100 : 0;
+    const cursorTime = slotToMinute(((hx - layout.padLeft) / Math.max(layout.plotW, 1)) * 240);
+    const curSign = cursorPct > 0 ? "+" : "";
+    const curCls = cursorPct > 0 ? "up" : cursorPct < 0 ? "down" : "";
+    const pctText = `${curSign}${cursorPct.toFixed(2)}%`;
+
+    drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#facc15", [3, 3], isPixel);
+    drawDashedLine(ctx, layout.padLeft, hy, layout.padLeft + layout.plotW, hy, "#facc15", [3, 3], isPixel);
     drawRightPricePill(
       ctx,
       layout.padLeft + layout.plotW + 2,
       hy,
       layout.padRight - 3,
       layout.h,
-      activePt.price.toFixed(decimals),
-      "#38bdf8",
-      "#062236",
+      cursorPrice.toFixed(decimals),
+      "#facc15",
+      "#161100",
       isPixel,
     );
-  }
+    drawLeftPctPill(ctx, layout.padLeft + 2, hy, layout.h, pctText, "#facc15", "#161100", isPixel);
 
-  const pctVal = prevClose > 0 ? ((activePt.price - prevClose) / prevClose) * 100 : 0;
-  const pctSign = pctVal > 0 ? "+" : "";
-  const pctCls = pctVal > 0 ? "up" : pctVal < 0 ? "down" : "";
-  const readoutHtml =
-    `${escapeHtml(activePt.minute)} · ` +
-    `<strong class="${pctCls}">${activePt.price.toFixed(decimals)} (${pctSign}${pctVal.toFixed(2)}%)</strong> · ` +
-    `均 <span class="leg-ma5">${activePt.avg.toFixed(decimals)}</span> · ` +
-    `量 ${fmtChartVol(activePt.vol)}`;
+    const nearCurve =
+      hoverIdx >= 0 &&
+      hoverIdx < parsed.length &&
+      Math.abs(slotToX(activePt.slot) - hx) <= Math.max(10, layout.plotW / 24);
+    const curveHint = nearCurve ? ` · 线 ${activePt.price.toFixed(decimals)}` : "";
+    readoutHtml =
+      `自由 ${escapeHtml(cursorTime)} · ` +
+      `<strong class="${curCls}">${cursorPrice.toFixed(decimals)} (${pctText})</strong>${curveHint}`;
+  } else {
+    if (hoverIdx >= 0 && hoverIdx < parsed.length) {
+      const hx = slotToX(activePt.slot);
+      const rawHy = priceToY(activePt.price);
+      const hy = Math.max(layout.mainTop, Math.min(layout.mainBottom, rawHy));
+      drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#94a3b8", [3, 3], isPixel);
+      if (rawHy >= layout.mainTop && rawHy <= layout.mainBottom) {
+        drawDashedLine(ctx, layout.padLeft, hy, layout.padLeft + layout.plotW, hy, "#94a3b8", [3, 3], isPixel);
+        if (isPixel) {
+          ctx.fillStyle = "#000000";
+          ctx.fillRect(Math.round(hx) - 3, Math.round(hy) - 3, 7, 7);
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(Math.round(hx) - 2, Math.round(hy) - 2, 5, 5);
+        } else {
+          ctx.fillStyle = "#ffffff";
+          ctx.beginPath();
+          ctx.arc(hx, hy, 2.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      drawRightPricePill(
+        ctx,
+        layout.padLeft + layout.plotW + 2,
+        hy,
+        layout.padRight - 3,
+        layout.h,
+        activePt.price.toFixed(decimals),
+        "#38bdf8",
+        "#062236",
+        isPixel,
+      );
+    }
+
+    const pctVal = prevClose > 0 ? ((activePt.price - prevClose) / prevClose) * 100 : 0;
+    const pctSign = pctVal > 0 ? "+" : "";
+    const pctCls = pctVal > 0 ? "up" : pctVal < 0 ? "down" : "";
+    readoutHtml =
+      `${escapeHtml(activePt.minute)} · ` +
+      `<strong class="${pctCls}">${activePt.price.toFixed(decimals)} (${pctSign}${pctVal.toFixed(2)}%)</strong> · ` +
+      `均 <span class="leg-ma5">${activePt.avg.toFixed(decimals)}</span> · ` +
+      `量 ${fmtChartVol(activePt.vol)}`;
+  }
   const legendHtml =
     `<span style="color:${lineColor}">—现价</span>` +
     `<span class="leg-ma5">—均价</span>` +
@@ -636,9 +757,19 @@ function drawKlineCanvas(ctx, data, layout, opts) {
 
   const compact = Boolean(opts && opts.compact);
   const showMa = opts ? opts.showMa !== false : true;
-  const maxVisible = compact ? (layout.plotW < 260 ? 36 : 52) : (layout.plotW < 420 ? 55 : 92);
-  const startIdx = Math.max(0, rawBars.length - maxVisible);
-  const bars = rawBars.slice(startIdx).map((b) => ({
+  const totalBars = rawBars.length;
+  const defaultVisible = compact ? (layout.plotW < 260 ? 36 : 52) : (layout.plotW < 420 ? 55 : 92);
+  const reqVisible = opts && Number.isFinite(opts.klineVisibleBars) && opts.klineVisibleBars > 0
+    ? Math.round(opts.klineVisibleBars)
+    : defaultVisible;
+  const minVisible = Math.min(totalBars, 12);
+  const maxVisible = Math.max(minVisible, Math.min(totalBars, reqVisible));
+  const maxPan = Math.max(0, totalBars - maxVisible);
+  const rawPan = opts && Number.isFinite(opts.klinePanOffset) ? Math.round(opts.klinePanOffset) : 0;
+  const panOffset = Math.max(0, Math.min(maxPan, rawPan));
+  const endIdx = Math.max(0, totalBars - panOffset);
+  const startIdx = Math.max(0, endIdx - maxVisible);
+  const bars = rawBars.slice(startIdx, endIdx).map((b) => ({
     time: b.bar_time,
     open: Number(b.open),
     high: Number(b.high),
@@ -649,7 +780,7 @@ function drawKlineCanvas(ctx, data, layout, opts) {
   const maObj = (data && data.ma) || {};
   const sliceMa = (arr) =>
     Array.isArray(arr)
-      ? arr.slice(startIdx).map((v) => (v === null || v === undefined ? null : Number(v)))
+      ? arr.slice(startIdx, endIdx).map((v) => (v === null || v === undefined ? null : Number(v)))
       : [];
   const ma5 = sliceMa(maObj.ma5);
   const ma10 = sliceMa(maObj.ma10);
@@ -675,15 +806,31 @@ function drawKlineCanvas(ctx, data, layout, opts) {
     return { empty: true, emptyMessage: "K 线价格数据异常", readoutHtml: "--", legendHtml: "" };
   }
 
-  const rawRange = Math.max(yMax - yMin, yMax * 0.01, 0.01);
-  yMax += rawRange * 0.06;
-  yMin = Math.max(0, yMin - rawRange * 0.06);
+  const lastBar = bars[bars.length - 1];
+  const refClose = lastBar.close;
+  const yScale = normalizeYScaleOption(opts && opts.yScale);
+  const yZoom = normalizeYZoomOption(opts && opts.yZoom);
+
+  if (yScale === "5" || yScale === "10" || yScale === "20") {
+    const pctSpan = Math.max((Number(yScale) / 100) / yZoom, 0.005);
+    yMax = refClose * (1 + pctSpan);
+    yMin = Math.max(0.0001, refClose * (1 - pctSpan));
+  } else {
+    const rawRange = Math.max(yMax - yMin, yMax * 0.01, 0.01);
+    const autoMax = yMax + rawRange * 0.06;
+    const autoMin = Math.max(0, yMin - rawRange * 0.06);
+    const mid = (autoMax + autoMin) / 2;
+    const autoHalf = Math.max((autoMax - autoMin) / 2, mid * 0.005, 0.005);
+    const halfSpan = Math.max(autoHalf / yZoom, mid * 0.002, 0.005);
+    yMax = mid + halfSpan;
+    yMin = Math.max(0.0001, mid - halfSpan);
+  }
   const yRange = Math.max(yMax - yMin, 0.0001);
   const priceToY = (p) => layout.mainTop + ((yMax - p) / yRange) * layout.mainH;
 
   const count = bars.length;
   const step = layout.plotW / Math.max(count, 1);
-  const candleW = Math.max(2, Math.min(11, Math.floor(step * 0.66)));
+  const candleW = Math.max(1, Math.min(18, Math.floor(step * 0.68)));
   const barCenterX = (i) => layout.padLeft + (i + 0.5) * step;
 
   const isPixel = Boolean(opts && opts.isPixelTheme);
@@ -693,16 +840,45 @@ function drawKlineCanvas(ctx, data, layout, opts) {
       ? "10px ui-monospace, SFMono-Regular, Menlo, monospace"
       : "11px ui-monospace, SFMono-Regular, Menlo, monospace";
   const midPrice = (yMax + yMin) / 2;
-  [yMax, midPrice, yMin].forEach((lv) => {
-    const gy = priceToY(lv);
-    drawDashedLine(ctx, layout.padLeft, gy, layout.padLeft + layout.plotW, gy, "#1c283d", [2, 3], isPixel);
-    ctx.fillStyle = "#8ea0b8";
+  const isPctScale = yScale === "5" || yScale === "10" || yScale === "20";
+  const kGridLevels = isPctScale && !compact
+    ? [
+        { p: yMax, color: "#1c283d", pctColor: "#ef4444", edge: "top" },
+        { p: (yMax + refClose) / 2, color: "#162033", pctColor: "#f87171", edge: "mid" },
+        { p: refClose, color: "#475569", pctColor: "#8ea0b8", edge: "zero" },
+        { p: Math.max(0.0001, (yMin + refClose) / 2), color: "#162033", pctColor: "#4ade80", edge: "mid" },
+        { p: yMin, color: "#1c283d", pctColor: "#22c55e", edge: "bottom" },
+      ]
+    : [
+        { p: yMax, color: "#1c283d", pctColor: isPctScale ? "#ef4444" : "#8ea0b8", edge: "top" },
+        { p: isPctScale ? refClose : midPrice, color: isPctScale ? "#475569" : "#1c283d", pctColor: "#8ea0b8", edge: "zero" },
+        { p: yMin, color: "#1c283d", pctColor: isPctScale ? "#22c55e" : "#8ea0b8", edge: "bottom" },
+      ];
+  kGridLevels.forEach((lv) => {
+    const gy = priceToY(lv.p);
+    drawDashedLine(ctx, layout.padLeft, gy, layout.padLeft + layout.plotW, gy, lv.color, [2, 3], isPixel);
+    ctx.fillStyle = lv.pctColor;
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
-    ctx.fillText(lv.toFixed(decimals), layout.w - 3, gy);
+    ctx.fillText(lv.p.toFixed(decimals), layout.w - 3, gy);
+    if (isPctScale && (!compact || lv.edge !== "zero")) {
+      const pct = refClose > 0 ? ((lv.p - refClose) / refClose) * 100 : 0;
+      const offsetY = lv.edge === "top" ? 7 : lv.edge === "bottom" ? -7 : 0;
+      ctx.textAlign = "left";
+      ctx.fillText((pct > 0 ? "+" : "") + pct.toFixed(2) + "%", layout.padLeft + 3, gy + offsetY);
+    }
   });
 
   drawDashedLine(ctx, layout.padLeft, layout.volTop - 3, layout.padLeft + layout.plotW, layout.volTop - 3, "#1c283d", [2, 2], isPixel);
+  if (totalBars > count) {
+    const trackY = Math.round(layout.volTop - 5);
+    const thumbX = Math.round(layout.padLeft + (layout.plotW * startIdx) / totalBars);
+    const thumbW = Math.max(10, Math.round((layout.plotW * count) / totalBars));
+    ctx.fillStyle = "rgba(30, 41, 59, 0.9)";
+    ctx.fillRect(layout.padLeft, trackY, layout.plotW, 2);
+    ctx.fillStyle = panOffset > 0 ? "#facc15" : "#38bdf8";
+    ctx.fillRect(thumbX, trackY, Math.min(layout.padLeft + layout.plotW - thumbX, thumbW), 2);
+  }
   const tickIndices = compact
     ? [...new Set([0, count - 1])]
     : [...new Set([0, Math.floor(count / 3), Math.floor((count * 2) / 3), count - 1])];
@@ -718,6 +894,21 @@ function drawKlineCanvas(ctx, data, layout, opts) {
 
   const upCol = isPixel ? "#ff2e4c" : "#ef4444";
   const dnCol = isPixel ? "#00e676" : "#22c55e";
+
+  // 成交量柱绘制在独立副图区
+  bars.forEach((b, idx) => {
+    const cx = barCenterX(idx);
+    const isUp = b.close >= b.open;
+    const vh = Math.max(1, Math.round((b.vol / maxVol) * layout.volH));
+    ctx.fillStyle = isUp ? "rgba(239, 68, 68, 0.52)" : "rgba(34, 197, 94, 0.52)";
+    ctx.fillRect(Math.round(cx - candleW / 2), Math.round(layout.volBottom - vh), candleW, vh);
+  });
+
+  // 裁剪主图区域，防止纵轴放大/固定比例时蜡烛与均线越界遮挡副图
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(layout.padLeft, layout.mainTop, layout.plotW, layout.mainH);
+  ctx.clip();
 
   bars.forEach((b, idx) => {
     const cx = barCenterX(idx);
@@ -744,10 +935,6 @@ function drawKlineCanvas(ctx, data, layout, opts) {
     const bodyH = Math.max(1, Math.abs(yClose - yOpen));
     ctx.fillStyle = color;
     ctx.fillRect(Math.round(cx - candleW / 2), Math.round(bodyTop), candleW, Math.round(bodyH));
-
-    const vh = Math.max(1, Math.round((b.vol / maxVol) * layout.volH));
-    ctx.fillStyle = isUp ? "rgba(239, 68, 68, 0.52)" : "rgba(34, 197, 94, 0.52)";
-    ctx.fillRect(Math.round(cx - candleW / 2), Math.round(layout.volBottom - vh), candleW, vh);
   });
 
   if (showMa) {
@@ -808,14 +995,17 @@ function drawKlineCanvas(ctx, data, layout, opts) {
     ctx.textBaseline = "bottom";
     ctx.fillText(`本 ${avgCost.toFixed(decimals)}`, layout.padLeft + 4, cy - 2);
   }
+  ctx.restore();
 
-  const lastBar = bars[bars.length - 1];
   const lastY = priceToY(lastBar.close);
-  drawDashedLine(ctx, layout.padLeft, lastY, layout.padLeft + layout.plotW, lastY, "#475569", [2, 4], isPixel);
+  const clampedLastY = Math.max(layout.mainTop, Math.min(layout.mainBottom, lastY));
+  if (lastY >= layout.mainTop && lastY <= layout.mainBottom) {
+    drawDashedLine(ctx, layout.padLeft, lastY, layout.padLeft + layout.plotW, lastY, "#475569", [2, 4], isPixel);
+  }
   drawRightPricePill(
     ctx,
     layout.padLeft + layout.plotW + 2,
-    lastY,
+    clampedLastY,
     layout.padRight - 3,
     layout.h,
     lastBar.close.toFixed(decimals),
@@ -824,39 +1014,78 @@ function drawKlineCanvas(ctx, data, layout, opts) {
     isPixel,
   );
 
+  const snap = opts ? opts.snapCrosshair !== false : true;
   const hoverIdx = opts && typeof opts.hoverIdx === "number" ? opts.hoverIdx : -1;
+  const hasFreeHover =
+    !snap &&
+    Boolean(opts && opts.hoverActive) &&
+    Number.isFinite(opts && opts.hoverX) &&
+    Number.isFinite(opts && opts.hoverY);
   const activeIdx = hoverIdx >= 0 && hoverIdx < bars.length ? hoverIdx : bars.length - 1;
   const activeBar = bars[activeIdx];
-  if (hoverIdx >= 0 && hoverIdx < bars.length) {
-    const hx = barCenterX(activeIdx);
-    const hy = priceToY(activeBar.close);
-    drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#94a3b8", [3, 3], isPixel);
-    drawDashedLine(ctx, layout.padLeft, hy, layout.padLeft + layout.plotW, hy, "#94a3b8", [3, 3], isPixel);
+  const shortTime = compact && String(activeBar.time).length > 10 ? String(activeBar.time).slice(5, 16) : activeBar.time;
+  let readoutHtml;
+
+  if (hasFreeHover) {
+    const hx = Math.max(layout.padLeft, Math.min(layout.padLeft + layout.plotW, opts.hoverX));
+    const hy = Math.max(layout.mainTop, Math.min(layout.mainBottom, opts.hoverY));
+    const cursorPrice = yMax - ((hy - layout.mainTop) / Math.max(layout.mainH, 1)) * yRange;
+    const cursorPct = refClose > 0 ? ((cursorPrice - refClose) / refClose) * 100 : 0;
+    const curSign = cursorPct > 0 ? "+" : "";
+    const curCls = cursorPct > 0 ? "up" : cursorPct < 0 ? "down" : "";
+    const pctText = `${curSign}${cursorPct.toFixed(2)}%`;
+
+    drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#facc15", [3, 3], isPixel);
+    drawDashedLine(ctx, layout.padLeft, hy, layout.padLeft + layout.plotW, hy, "#facc15", [3, 3], isPixel);
     drawRightPricePill(
       ctx,
       layout.padLeft + layout.plotW + 2,
       hy,
       layout.padRight - 3,
       layout.h,
-      activeBar.close.toFixed(decimals),
-      "#38bdf8",
-      "#062236",
+      cursorPrice.toFixed(decimals),
+      "#facc15",
+      "#161100",
       isPixel,
     );
-  }
+    drawLeftPctPill(ctx, layout.padLeft + 2, hy, layout.h, pctText, "#facc15", "#161100", isPixel);
+    readoutHtml =
+      `自由 <strong class="${curCls}">${cursorPrice.toFixed(decimals)} (${pctText} 较现价)</strong>` +
+      ` · ${escapeHtml(shortTime)} 收${activeBar.close.toFixed(decimals)}`;
+  } else {
+    if (hoverIdx >= 0 && hoverIdx < bars.length) {
+      const hx = barCenterX(activeIdx);
+      const rawHy = priceToY(activeBar.close);
+      const hy = Math.max(layout.mainTop, Math.min(layout.mainBottom, rawHy));
+      drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#94a3b8", [3, 3], isPixel);
+      if (rawHy >= layout.mainTop && rawHy <= layout.mainBottom) {
+        drawDashedLine(ctx, layout.padLeft, hy, layout.padLeft + layout.plotW, hy, "#94a3b8", [3, 3], isPixel);
+      }
+      drawRightPricePill(
+        ctx,
+        layout.padLeft + layout.plotW + 2,
+        hy,
+        layout.padRight - 3,
+        layout.h,
+        activeBar.close.toFixed(decimals),
+        "#38bdf8",
+        "#062236",
+        isPixel,
+      );
+    }
 
-  const prevRef = activeIdx > 0 ? bars[activeIdx - 1].close : activeBar.open;
-  const chgPct = prevRef > 0 ? ((activeBar.close - prevRef) / prevRef) * 100 : 0;
-  const chgSign = chgPct > 0 ? "+" : "";
-  const chgCls = chgPct > 0 ? "up" : chgPct < 0 ? "down" : "";
-  const shortTime = compact && String(activeBar.time).length > 10 ? String(activeBar.time).slice(5, 16) : activeBar.time;
-  const readoutHtml =
-    `<strong>${escapeHtml(shortTime)}</strong> ` +
-    `开${activeBar.open.toFixed(decimals)} ` +
-    `高<span class="up">${activeBar.high.toFixed(decimals)}</span> ` +
-    `低<span class="down">${activeBar.low.toFixed(decimals)}</span> ` +
-    `收<strong class="${chgCls}">${activeBar.close.toFixed(decimals)}(${chgSign}${chgPct.toFixed(2)}%)</strong> ` +
-    `量${fmtChartVol(activeBar.vol)}`;
+    const prevRef = activeIdx > 0 ? bars[activeIdx - 1].close : activeBar.open;
+    const chgPct = prevRef > 0 ? ((activeBar.close - prevRef) / prevRef) * 100 : 0;
+    const chgSign = chgPct > 0 ? "+" : "";
+    const chgCls = chgPct > 0 ? "up" : chgPct < 0 ? "down" : "";
+    readoutHtml =
+      `<strong>${escapeHtml(shortTime)}</strong> ` +
+      `开${activeBar.open.toFixed(decimals)} ` +
+      `高<span class="up">${activeBar.high.toFixed(decimals)}</span> ` +
+      `低<span class="down">${activeBar.low.toFixed(decimals)}</span> ` +
+      `收<strong class="${chgCls}">${activeBar.close.toFixed(decimals)}(${chgSign}${chgPct.toFixed(2)}%)</strong> ` +
+      `量${fmtChartVol(activeBar.vol)}`;
+  }
 
   const legParts = [];
   if (showMa) {
@@ -874,6 +1103,13 @@ function drawKlineCanvas(ctx, data, layout, opts) {
     layout,
     count,
     step,
+    totalBars,
+    defaultVisible,
+    visibleCount: count,
+    startIdx,
+    endIdx,
+    panOffset,
+    maxPan,
     readoutHtml,
     legendHtml: legParts.join(""),
   };
@@ -963,4 +1199,19 @@ function hitTestChartX(canvas, renderMeta, clientX) {
     return Math.max(0, Math.min(renderMeta.count - 1, rawIdx));
   }
   return -1;
+}
+
+/** 计算指针在图表 Canvas 内的完整命中信息（支持吸附点与自由坐标双模式）。 */
+function hitTestChartPointer(canvas, renderMeta, clientX, clientY) {
+  if (!canvas || !renderMeta || renderMeta.empty || !renderMeta.layout) {
+    return { active: false, idx: -1, relX: NaN, relY: NaN, inRightAxis: false };
+  }
+  const rect = canvas.getBoundingClientRect();
+  const relX = clientX - rect.left;
+  const relY = clientY - rect.top;
+  const layout = renderMeta.layout;
+  const idx = hitTestChartX(canvas, renderMeta, clientX);
+  const inRightAxis = relX >= layout.padLeft + layout.plotW;
+  const active = relX >= 0 && relX <= layout.w && relY >= 0 && relY <= layout.h;
+  return { active, idx, relX, relY, inRightAxis };
 }

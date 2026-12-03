@@ -9,6 +9,25 @@ let posSort = { key: "weight_ratio", type: "num", dir: -1 };
 let wlSort = { key: "change_percent", type: "num", dir: -1 };
 let clearedSort = { key: "last_sell_date", type: "text", dir: -1 };
 
+const CHART_PREFS_STORAGE_KEY = "carputerStock.chartViewPrefs";
+const chartViewPrefs = (() => {
+  const defaults = { yScale: "auto", yZoom: 1, snapCrosshair: true };
+  try {
+    const raw = window.localStorage && window.localStorage.getItem(CHART_PREFS_STORAGE_KEY);
+    if (!raw) {
+      return defaults;
+    }
+    const parsed = JSON.parse(raw);
+    return {
+      yScale: normalizeYScaleOption(parsed && parsed.yScale),
+      yZoom: normalizeYZoomOption(parsed && parsed.yZoom),
+      snapCrosshair: parsed && typeof parsed.snapCrosshair === "boolean" ? parsed.snapCrosshair : true,
+    };
+  } catch (err) {
+    return defaults;
+  }
+})();
+
 const inspectorState = {
   symbol: "",
   period: "intraday",
@@ -16,6 +35,9 @@ const inspectorState = {
   showCost: true,
   data: null,
   hoverIdx: -1,
+  hoverPoint: null,
+  klineVisibleBars: null,
+  klinePanOffset: 0,
   renderMeta: null,
   reqSeq: 0,
   hasInit: false,
@@ -29,9 +51,181 @@ const modalChartState = {
   showCost: true,
   data: null,
   hoverIdx: -1,
+  hoverPoint: null,
+  klineVisibleBars: null,
+  klinePanOffset: 0,
   renderMeta: null,
   reqSeq: 0,
 };
+
+function saveChartViewPrefs() {
+  try {
+    if (window.localStorage) {
+      window.localStorage.setItem(CHART_PREFS_STORAGE_KEY, JSON.stringify(chartViewPrefs));
+    }
+  } catch (err) {
+    // 忽略无痕模式等存储限制
+  }
+}
+
+function redrawActiveCharts() {
+  if (inspectorState.data) {
+    drawInspectorChart();
+  }
+  if (modalChartState.open && modalChartState.data) {
+    drawModalChart();
+  }
+  if (activeWorkspace === "monitor") {
+    redrawAllMonitorTiles();
+  }
+}
+
+function syncChartViewControls() {
+  document.querySelectorAll("[data-yscale]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.yscale === chartViewPrefs.yScale);
+  });
+  const isZoomed = Math.abs(chartViewPrefs.yZoom - 1) > 0.03;
+  const zoomText = `${chartViewPrefs.yZoom.toFixed(1)}x`;
+  document.querySelectorAll("[data-yzoom-badge]").forEach((el) => {
+    el.textContent = zoomText;
+    el.style.display = isZoomed ? "inline-block" : "none";
+  });
+  document.querySelectorAll("[data-snap-btn]").forEach((btn) => {
+    const snap = chartViewPrefs.snapCrosshair;
+    btn.textContent = snap ? "吸附:开" : "吸附:关(自由)";
+    btn.classList.toggle("active", snap);
+    btn.classList.toggle("free-mode", !snap);
+  });
+}
+
+function setChartYScale(scale) {
+  chartViewPrefs.yScale = normalizeYScaleOption(scale);
+  chartViewPrefs.yZoom = 1;
+  saveChartViewPrefs();
+  syncChartViewControls();
+  redrawActiveCharts();
+}
+
+function stepChartYZoom(dir) {
+  const factor = dir > 0 ? 1.25 : 0.8;
+  let next = normalizeYZoomOption(chartViewPrefs.yZoom * factor);
+  if (Math.abs(next - 1) < 0.08) {
+    next = 1;
+  }
+  chartViewPrefs.yZoom = Number(next.toFixed(2));
+  saveChartViewPrefs();
+  syncChartViewControls();
+  redrawActiveCharts();
+}
+
+function resetChartYZoom() {
+  if (Math.abs(chartViewPrefs.yZoom - 1) <= 0.01) {
+    return;
+  }
+  chartViewPrefs.yZoom = 1;
+  saveChartViewPrefs();
+  syncChartViewControls();
+  redrawActiveCharts();
+}
+
+function toggleChartSnap() {
+  chartViewPrefs.snapCrosshair = !chartViewPrefs.snapCrosshair;
+  saveChartViewPrefs();
+  syncChartViewControls();
+  redrawActiveCharts();
+}
+
+function resolveKlineTarget(targetName) {
+  if (targetName === "modal") {
+    return {
+      state: modalChartState,
+      groupId: "modalKlineRangeGroup",
+      resetBtnId: "modalKlineResetBtn",
+      canvasId: "stockChartCanvas",
+      redraw: drawModalChart,
+    };
+  }
+  return {
+    state: inspectorState,
+    groupId: "inspKlineRangeGroup",
+    resetBtnId: "inspKlineResetBtn",
+    canvasId: "inspectorChartCanvas",
+    redraw: drawInspectorChart,
+  };
+}
+
+function syncKlineRangeControls(targetName) {
+  const ctx = resolveKlineTarget(targetName);
+  const meta = ctx.state.renderMeta;
+  const isKline = Boolean(meta && meta.mode === "kline" && !meta.empty);
+  const groupEl = document.getElementById(ctx.groupId);
+  if (groupEl) {
+    groupEl.style.display = isKline ? "inline-flex" : "none";
+  }
+  const canvasEl = document.getElementById(ctx.canvasId);
+  if (canvasEl) {
+    canvasEl.classList.toggle("kline-pannable", isKline);
+  }
+  const resetBtn = document.getElementById(ctx.resetBtnId);
+  if (resetBtn && isKline) {
+    const customBars = ctx.state.klineVisibleBars !== null && meta.visibleCount !== meta.defaultVisible;
+    const isPanned = meta.panOffset > 0;
+    if (customBars || isPanned) {
+      resetBtn.textContent = isPanned ? `${meta.visibleCount}根 -${meta.panOffset} 复位` : `${meta.visibleCount}根 复位`;
+      resetBtn.style.display = "inline-block";
+      resetBtn.classList.toggle("active", isPanned);
+    } else {
+      resetBtn.style.display = "none";
+    }
+  } else if (resetBtn) {
+    resetBtn.style.display = "none";
+  }
+}
+
+function zoomKlineViewport(targetName, dir) {
+  const ctx = resolveKlineTarget(targetName);
+  const meta = ctx.state.renderMeta;
+  if (!meta || meta.mode !== "kline" || meta.empty) {
+    return;
+  }
+  const total = Math.max(1, meta.totalBars || 1);
+  const cur = ctx.state.klineVisibleBars || meta.visibleCount || meta.defaultVisible || 60;
+  const factor = dir > 0 ? 0.75 : 1.35;
+  let next = Math.round(cur * factor);
+  if (next === cur) {
+    next = dir > 0 ? cur - 2 : cur + 2;
+  }
+  const minBars = Math.min(total, 12);
+  next = Math.max(minBars, Math.min(total, next));
+  ctx.state.klineVisibleBars = next;
+  const maxPan = Math.max(0, total - next);
+  ctx.state.klinePanOffset = Math.max(0, Math.min(maxPan, ctx.state.klinePanOffset || 0));
+  ctx.redraw();
+}
+
+function panKlineViewport(targetName, dirOrBars, explicitBars) {
+  const ctx = resolveKlineTarget(targetName);
+  const meta = ctx.state.renderMeta;
+  if (!meta || meta.mode !== "kline" || meta.empty) {
+    return;
+  }
+  const step = explicitBars ? dirOrBars : Math.round(Math.max(2, (meta.visibleCount || 40) * 0.25)) * dirOrBars;
+  const maxPan = Math.max(0, meta.maxPan || 0);
+  const nextPan = Math.max(0, Math.min(maxPan, (meta.panOffset || 0) + step));
+  if (nextPan !== ctx.state.klinePanOffset) {
+    ctx.state.klinePanOffset = nextPan;
+    ctx.redraw();
+  }
+}
+
+function resetKlineViewport(targetName) {
+  const ctx = resolveKlineTarget(targetName);
+  ctx.state.klineVisibleBars = null;
+  ctx.state.klinePanOffset = 0;
+  if (ctx.state.data) {
+    ctx.redraw();
+  }
+}
 
 function authHeaders() {
   const pinEl = document.getElementById("pinInput");
@@ -309,6 +503,8 @@ function selectInspectorSymbol(symbol) {
   }
   inspectorState.symbol = sym;
   inspectorState.hoverIdx = -1;
+  inspectorState.hoverPoint = null;
+  inspectorState.klinePanOffset = 0;
   syncInspectorPeriodBtns();
   renderPositionsView();
   renderWatchlistView();
@@ -321,6 +517,8 @@ function switchInspectorPeriod(period) {
   }
   inspectorState.period = period;
   inspectorState.hoverIdx = -1;
+  inspectorState.hoverPoint = null;
+  inspectorState.klinePanOffset = 0;
   syncInspectorPeriodBtns();
   if (inspectorState.symbol) {
     refreshInspectorChart(false);
@@ -427,11 +625,20 @@ function drawInspectorChart() {
   if (!canvas || !inspectorState.data) {
     return;
   }
+  const hp = inspectorState.hoverPoint;
   const meta = drawChartCanvas(canvas, inspectorState.data, {
     showMa: inspectorState.showMa,
     showCost: inspectorState.showCost,
     privacyMode,
     hoverIdx: inspectorState.hoverIdx,
+    hoverActive: Boolean(hp && hp.active),
+    hoverX: hp ? hp.relX : NaN,
+    hoverY: hp ? hp.relY : NaN,
+    snapCrosshair: chartViewPrefs.snapCrosshair,
+    yScale: chartViewPrefs.yScale,
+    yZoom: chartViewPrefs.yZoom,
+    klineVisibleBars: inspectorState.klineVisibleBars,
+    klinePanOffset: inspectorState.klinePanOffset,
     compact: false,
     isPixelTheme: isWebPixelTheme(),
   });
@@ -439,6 +646,10 @@ function drawInspectorChart() {
     return;
   }
   inspectorState.renderMeta = meta;
+  if (meta.mode === "kline" && !meta.empty) {
+    inspectorState.klinePanOffset = meta.panOffset;
+  }
+  syncKlineRangeControls("inspector");
   setInspectorOverlay(meta.empty ? meta.emptyMessage : "");
   document.getElementById("inspReadout").innerHTML = meta.readoutHtml || "--";
   document.getElementById("inspLegend").innerHTML = meta.legendHtml || "";
@@ -466,6 +677,7 @@ async function refreshInspectorChart(forceRefresh) {
     }
     inspectorState.data = data;
     inspectorState.hoverIdx = -1;
+    inspectorState.hoverPoint = null;
     renderInspectorMeta(data);
     drawInspectorChart();
   } catch (err) {
@@ -525,6 +737,9 @@ function openChartModal(symbol, periodOverride) {
   modalChartState.showMa = rs.chart_show_ma !== false;
   modalChartState.showCost = rs.chart_show_cost_line !== false;
   modalChartState.hoverIdx = -1;
+  modalChartState.hoverPoint = null;
+  modalChartState.klineVisibleBars = null;
+  modalChartState.klinePanOffset = 0;
   modalChartState.data = null;
 
   document.getElementById("chartToggleMa").checked = modalChartState.showMa;
@@ -539,6 +754,7 @@ function openChartModal(symbol, periodOverride) {
 function closeChartModal() {
   modalChartState.open = false;
   modalChartState.hoverIdx = -1;
+  modalChartState.hoverPoint = null;
   document.getElementById("chartModalBackdrop").classList.remove("open");
   document.body.style.overflow = "";
 }
@@ -555,6 +771,8 @@ function switchChartPeriod(period) {
   }
   modalChartState.period = period;
   modalChartState.hoverIdx = -1;
+  modalChartState.hoverPoint = null;
+  modalChartState.klinePanOffset = 0;
   syncModalPeriodBtns();
   refreshActiveChart(false);
 }
@@ -576,11 +794,20 @@ function drawModalChart() {
   if (!canvas || !modalChartState.data) {
     return;
   }
+  const hp = modalChartState.hoverPoint;
   const meta = drawChartCanvas(canvas, modalChartState.data, {
     showMa: modalChartState.showMa,
     showCost: modalChartState.showCost,
     privacyMode,
     hoverIdx: modalChartState.hoverIdx,
+    hoverActive: Boolean(hp && hp.active),
+    hoverX: hp ? hp.relX : NaN,
+    hoverY: hp ? hp.relY : NaN,
+    snapCrosshair: chartViewPrefs.snapCrosshair,
+    yScale: chartViewPrefs.yScale,
+    yZoom: chartViewPrefs.yZoom,
+    klineVisibleBars: modalChartState.klineVisibleBars,
+    klinePanOffset: modalChartState.klinePanOffset,
     compact: false,
     isPixelTheme: isWebPixelTheme(),
   });
@@ -588,6 +815,10 @@ function drawModalChart() {
     return;
   }
   modalChartState.renderMeta = meta;
+  if (meta.mode === "kline" && !meta.empty) {
+    modalChartState.klinePanOffset = meta.panOffset;
+  }
+  syncKlineRangeControls("modal");
   setModalOverlay(meta.empty ? meta.emptyMessage : "");
   document.getElementById("chartReadout").innerHTML = meta.readoutHtml || "--";
   document.getElementById("chartLegend").innerHTML = meta.legendHtml || "";
@@ -834,28 +1065,109 @@ async function triggerRefresh() {
   }, 600);
 }
 
-function bindCanvasCrosshair(canvasId, getMeta, setHoverIdx, redrawFn) {
+function bindCanvasCrosshair(canvasId, targetName, getMeta, setHoverState, redrawFn) {
   const canvas = document.getElementById(canvasId);
   if (!canvas) {
     return;
   }
-  const onX = (clientX) => {
-    const nextIdx = hitTestChartX(canvas, getMeta(), clientX);
-    if (setHoverIdx(nextIdx)) {
+  const isModal = targetName === "modal";
+  let dragging = false;
+  let dragStartX = 0;
+  let dragStartPan = 0;
+
+  const onPointer = (clientX, clientY) => {
+    const hit = hitTestChartPointer(canvas, getMeta(), clientX, clientY);
+    if (setHoverState(hit)) {
       redrawFn();
     }
   };
-  canvas.addEventListener("mousemove", (ev) => onX(ev.clientX));
-  canvas.addEventListener("mouseleave", () => {
-    if (setHoverIdx(-1)) {
+  const onClear = () => {
+    if (setHoverState({ active: false, idx: -1, relX: NaN, relY: NaN, inRightAxis: false })) {
       redrawFn();
     }
+  };
+  canvas.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0) {
+      return;
+    }
+    const meta = getMeta();
+    if (!meta || meta.mode !== "kline" || meta.empty) {
+      return;
+    }
+    dragging = true;
+    dragStartX = ev.clientX;
+    dragStartPan = meta.panOffset || 0;
+    canvas.classList.add("kline-dragging");
+  });
+  window.addEventListener("mousemove", (ev) => {
+    if (!dragging) {
+      return;
+    }
+    const meta = getMeta();
+    if (!meta || meta.mode !== "kline" || meta.empty) {
+      return;
+    }
+    const stepPx = Math.max(meta.step || 4, 2);
+    const deltaBars = Math.round((ev.clientX - dragStartX) / stepPx);
+    const maxPan = Math.max(0, meta.maxPan || 0);
+    const nextPan = Math.max(0, Math.min(maxPan, dragStartPan + deltaBars));
+    const ctx = resolveKlineTarget(targetName);
+    if (nextPan !== ctx.state.klinePanOffset) {
+      ctx.state.klinePanOffset = nextPan;
+      ctx.redraw();
+    }
+  });
+  window.addEventListener("mouseup", () => {
+    if (dragging) {
+      dragging = false;
+      canvas.classList.remove("kline-dragging");
+    }
+  });
+
+  canvas.addEventListener("mousemove", (ev) => {
+    if (!dragging) {
+      onPointer(ev.clientX, ev.clientY);
+    }
+  });
+  canvas.addEventListener("mouseleave", () => {
+    if (!dragging) {
+      onClear();
+    }
+  });
+  canvas.addEventListener(
+    "wheel",
+    (ev) => {
+      const meta = getMeta();
+      const hit = hitTestChartPointer(canvas, meta, ev.clientX, ev.clientY);
+      if (ev.shiftKey || hit.inRightAxis) {
+        ev.preventDefault();
+        stepChartYZoom(ev.deltaY < 0 ? 1 : -1);
+        return;
+      }
+      if (meta && meta.mode === "kline" && !meta.empty) {
+        if (Math.abs(ev.deltaX) > Math.abs(ev.deltaY) && Math.abs(ev.deltaX) >= 4) {
+          ev.preventDefault();
+          const stepBars = Math.max(1, Math.round(Math.abs(ev.deltaX) / Math.max(meta.step || 6, 4)));
+          panKlineViewport(targetName, ev.deltaX < 0 ? stepBars : -stepBars, true);
+          return;
+        }
+        if (ev.ctrlKey || ev.metaKey || isModal) {
+          ev.preventDefault();
+          zoomKlineViewport(targetName, ev.deltaY < 0 ? 1 : -1);
+        }
+      }
+    },
+    { passive: false },
+  );
+  canvas.addEventListener("dblclick", () => {
+    resetChartYZoom();
+    resetKlineViewport(targetName);
   });
   canvas.addEventListener(
     "touchstart",
     (ev) => {
       if (ev.touches && ev.touches.length) {
-        onX(ev.touches[0].clientX);
+        onPointer(ev.touches[0].clientX, ev.touches[0].clientY);
       }
     },
     { passive: true },
@@ -865,42 +1177,50 @@ function bindCanvasCrosshair(canvasId, getMeta, setHoverIdx, redrawFn) {
     (ev) => {
       if (ev.touches && ev.touches.length) {
         ev.preventDefault();
-        onX(ev.touches[0].clientX);
+        onPointer(ev.touches[0].clientX, ev.touches[0].clientY);
       }
     },
     { passive: false },
   );
-  canvas.addEventListener("touchend", () => {
-    if (setHoverIdx(-1)) {
-      redrawFn();
-    }
-  });
+  canvas.addEventListener("touchend", onClear);
+}
+
+function updateHoverTarget(targetState, hit) {
+  const nextActive = Boolean(hit && hit.active);
+  const nextIdx = nextActive ? hit.idx : -1;
+  const prevPt = targetState.hoverPoint;
+  const prevActive = Boolean(prevPt && prevPt.active);
+  const prevIdx = targetState.hoverIdx;
+
+  targetState.hoverIdx = nextIdx;
+  targetState.hoverPoint = nextActive ? { active: true, relX: hit.relX, relY: hit.relY } : null;
+
+  if (chartViewPrefs.snapCrosshair) {
+    return nextIdx !== prevIdx || prevActive !== nextActive;
+  }
+  if (!nextActive && !prevActive) {
+    return false;
+  }
+  if (!nextActive || !prevActive) {
+    return true;
+  }
+  return Math.round(prevPt.relX) !== Math.round(hit.relX) || Math.round(prevPt.relY) !== Math.round(hit.relY);
 }
 
 function initGlobalInteractions() {
   bindCanvasCrosshair(
     "inspectorChartCanvas",
+    "inspector",
     () => inspectorState.renderMeta,
-    (idx) => {
-      if (idx !== inspectorState.hoverIdx) {
-        inspectorState.hoverIdx = idx;
-        return true;
-      }
-      return false;
-    },
+    (hit) => updateHoverTarget(inspectorState, hit),
     drawInspectorChart,
   );
 
   bindCanvasCrosshair(
     "stockChartCanvas",
+    "modal",
     () => modalChartState.renderMeta,
-    (idx) => {
-      if (idx !== modalChartState.hoverIdx) {
-        modalChartState.hoverIdx = idx;
-        return true;
-      }
-      return false;
-    },
+    (hit) => updateHoverTarget(modalChartState, hit),
     drawModalChart,
   );
 
@@ -919,10 +1239,42 @@ function initGlobalInteractions() {
   document.addEventListener("keydown", (ev) => {
     const tag = ev.target && ev.target.tagName ? ev.target.tagName.toUpperCase() : "";
     const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    const keyLower = String(ev.key || "").toLowerCase();
 
     if (modalChartState.open) {
       if (ev.key === "Escape") {
         closeChartModal();
+        return;
+      }
+      if (ev.shiftKey) {
+        if (ev.key === "ArrowLeft" || keyLower === "a") {
+          ev.preventDefault();
+          panKlineViewport("modal", 1);
+          return;
+        }
+        if (ev.key === "ArrowRight" || keyLower === "d") {
+          ev.preventDefault();
+          panKlineViewport("modal", -1);
+          return;
+        }
+        if (ev.key === "ArrowUp" || keyLower === "w") {
+          ev.preventDefault();
+          zoomKlineViewport("modal", 1);
+          return;
+        }
+        if (ev.key === "ArrowDown" || keyLower === "s") {
+          ev.preventDefault();
+          zoomKlineViewport("modal", -1);
+          return;
+        }
+      }
+      if (ev.key === "+" || ev.key === "=") {
+        zoomKlineViewport("modal", 1);
+      } else if (ev.key === "-" || ev.key === "_") {
+        zoomKlineViewport("modal", -1);
+      } else if (ev.key === "0") {
+        resetChartYZoom();
+        resetKlineViewport("modal");
       } else if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
         const curIdx = CHART_PERIODS.indexOf(modalChartState.period);
         if (curIdx >= 0) {
@@ -943,6 +1295,41 @@ function initGlobalInteractions() {
       return;
     }
 
+    // 统一 K 线组合键（与 CardputerZero 一致：Shift+←/→/A/D 平移，Shift+↑/↓/W/S 缩放，0 复位）
+    if (ev.shiftKey && (activeWorkspace === "dashboard" || activeWorkspace === "watchlist" || activeWorkspace === "monitor")) {
+      const isMonitor = activeWorkspace === "monitor";
+      if (ev.key === "ArrowLeft" || keyLower === "a") {
+        ev.preventDefault();
+        if (isMonitor) { panMonitorKlineWall(1); } else { panKlineViewport("inspector", 1); }
+        return;
+      }
+      if (ev.key === "ArrowRight" || keyLower === "d") {
+        ev.preventDefault();
+        if (isMonitor) { panMonitorKlineWall(-1); } else { panKlineViewport("inspector", -1); }
+        return;
+      }
+      if (ev.key === "ArrowUp" || keyLower === "w") {
+        ev.preventDefault();
+        if (isMonitor) { zoomMonitorKlineWall(1); } else { zoomKlineViewport("inspector", 1); }
+        return;
+      }
+      if (ev.key === "ArrowDown" || keyLower === "s") {
+        ev.preventDefault();
+        if (isMonitor) { zoomMonitorKlineWall(-1); } else { zoomKlineViewport("inspector", -1); }
+        return;
+      }
+    }
+
+    if (ev.key === "0") {
+      resetChartYZoom();
+      if (activeWorkspace === "monitor") {
+        resetMonitorKlineWall();
+      } else {
+        resetKlineViewport("inspector");
+      }
+      return;
+    }
+
     const wsShortcuts = {
       1: "dashboard",
       2: "monitor",
@@ -960,6 +1347,7 @@ function initGlobalInteractions() {
 }
 
 // 启动初始化
+syncChartViewControls();
 initOcrPasteAndDrop();
 initGlobalInteractions();
 loadHealth();
