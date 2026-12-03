@@ -221,7 +221,6 @@ body {
 }
 
 [data-web-theme="pixel"] .hud-ratio-bar {
-  width: 72px;
   height: 12px;
   background: #04070d;
   border: 2px solid var(--border-strong);
@@ -496,7 +495,7 @@ table,
 }
 
 .hud-ratio-bar {
-  width: 56px;
+  width: clamp(96px, 10vw, 160px);
   height: 5px;
   background: var(--border);
   border-radius: var(--radius-sm);
