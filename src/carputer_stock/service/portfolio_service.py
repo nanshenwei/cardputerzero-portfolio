@@ -69,6 +69,18 @@ SnapshotListener = Callable[[PortfolioSnapshot], None]
 LedgerStoreLike = LedgerStore | SqliteLedgerStore
 
 
+def _match_execution_time(recorded: list[str], clock: str) -> str | None:
+    """优先匹配实际时刻；分钟精度可匹配同分钟秒值，未知时刻沿用日期/价量查重。"""
+    if clock in recorded:
+        return clock
+    for candidate in recorded:
+        if clock[:5] == candidate[:5] and min(len(clock), len(candidate)) == 5:
+            return candidate
+    if "" in recorded:
+        return ""
+    return recorded[0] if not clock and recorded else None
+
+
 def _merge_quote_valuations(previous: Quote | None, incoming: Quote) -> Quote:
     """切备源（如新浪）缺失估值字段时保留同交易日已有有效估值，价格与涨跌始终用最新源。"""
     if previous is None:
@@ -133,6 +145,7 @@ class PortfolioService:
         self._monotonic = monotonic_clock
 
         self._lock = threading.RLock()
+        self._trade_revision = 0
         self._ledger: PortfolioLedger = self._store.load()
         self._quotes: dict[str, Quote] = {}
         self._sync_health: SyncHealthState = SyncHealthState.INIT
@@ -203,6 +216,18 @@ class PortfolioService:
         with self._lock:
             return self._quotes.get(symbol)
 
+    def get_trade_revision(self) -> int:
+        """流水写入或替换后递增，供图表缓存判断是否需要重新查询成交。"""
+        with self._lock:
+            return self._trade_revision
+
+    def get_chart_trades(self, symbol: str, first_day: str, last_day: str) -> list[TradeRecord]:
+        """读取一只证券在图表覆盖日期内的实际成交，包括已经清仓的标的。"""
+        with self._lock:
+            if first_day == last_day == self._ledger.trading_date:
+                return [trade for trade in self._ledger.intraday_trades if trade.symbol == symbol]
+            return self._store.get_chart_trades(self._ledger, symbol, first_day, last_day)
+
     def get_position_avg_cost(self, raw_symbol: str) -> Decimal | None:
         """若当前持有该标的，返回其移动加权平均成本价；未持仓返回 None。"""
         try:
@@ -269,6 +294,7 @@ class PortfolioService:
         name: str = "",
         security_type_str: str = "",
         fee_override_raw: object | None = None,
+        execution_time: str = "",
     ) -> Result[TradeRecord]:
         """记录一笔买入或卖出成交并原子落盘，随后刷新快照。"""
         try:
@@ -311,11 +337,13 @@ class PortfolioService:
                     name=resolved_name,
                     security_type=sec_type,
                     fee_override=fee_override,
+                    execution_time=execution_time,
                 )
             except ValueError as exc:
                 return Result.failure("TRADE_REJECTED", str(exc))
 
             self._store.commit_trade(updated_ledger, trade)
+            self._trade_revision += 1
             self._ledger = updated_ledger
             self._cached_snapshot = self._rebuild_snapshot_locked()
             snapshot = self._cached_snapshot
@@ -485,6 +513,7 @@ class PortfolioService:
 
         with self._lock:
             hot_ledger = self._store.replace_from_ledger(imported_ledger)
+            self._trade_revision += 1
             self._ledger = hot_ledger
             self._cached_snapshot = self._rebuild_snapshot_locked()
             snapshot = self._cached_snapshot
@@ -518,6 +547,7 @@ class PortfolioService:
             except (OSError, ValueError) as exc:
                 return Result.failure("INVALID_DB_BACKUP", str(exc))
 
+            self._trade_revision += 1
             self._ledger = hot_ledger
             self._cached_snapshot = self._rebuild_snapshot_locked()
             snapshot = self._cached_snapshot
@@ -718,6 +748,7 @@ class PortfolioService:
                 new_transfers=new_transfers,
                 replace_all_history=reset_ledger,
             )
+            self._trade_revision += 1
             self._ledger = updated_ledger
             self._cached_snapshot = self._rebuild_snapshot_locked()
             snapshot = self._cached_snapshot
@@ -1005,6 +1036,7 @@ class PortfolioService:
         else:
             self._store.save(updated_ledger)
         if advanced_day:
+            self._trade_revision += 1
             self._quotes.clear()
         self._ledger = updated_ledger
         self._cached_snapshot = self._rebuild_snapshot_locked()
@@ -1016,6 +1048,7 @@ class PortfolioService:
         zero_positions = [deepcopy(pos) for pos in self._ledger.positions if pos.quantity <= 0]
         did_rollover = rollover_trading_day_if_needed(self._ledger, self._quotes, now_dt)
         if did_rollover:
+            self._trade_revision += 1
             if zero_positions:
                 try:
                     self._store.archive_cleared_positions(zero_positions, prev_trading_date)
@@ -1054,12 +1087,11 @@ class PortfolioService:
             raw_date = str(entry.get("trade_date", "")).strip() or today_str
             query_dates.add(raw_date)
 
-        trade_counts, transfer_counts = self._store.count_existing_signatures(self._ledger, query_dates)
-        annotated: list[dict[str, object]] = []
+        trade_times, transfer_counts = self._store.get_existing_signatures(self._ledger, query_dates)
+        annotated = [dict(entry) for entry in entries]
         duplicate_count = 0
-
-        for entry in entries:
-            item = dict(entry)
+        # 先匹配精确到秒的记录，再匹配仅到分钟和日期的记录，避免模糊项抢占精确匹配。
+        for item in sorted(annotated, key=lambda row: len(str(row.get("execution_time") or "")), reverse=True):
             action = str(item.get("action", "")).strip().upper()
             entry_date = str(item.get("trade_date", "")).strip() or today_str
             is_dup = False
@@ -1071,8 +1103,11 @@ class PortfolioService:
                     qty = abs(int(Decimal(str(item.get("quantity", 0)).strip())))
                     price = to_decimal(item.get("price", "0"), "price")
                     sig = make_trade_signature(entry_date, norm_sym, action, qty, price)
-                    if trade_counts.get(sig, 0) > 0:
-                        trade_counts[sig] -= 1
+                    times = trade_times.get(sig, [])
+                    clock = str(item.get("execution_time") or "")
+                    match = _match_execution_time(times, clock)
+                    if match is not None:
+                        times.remove(match)
                         is_dup = True
                         reason = "账本中已有相同日期/代码/价量成交"
                 except (ValueError, ArithmeticError):
@@ -1093,7 +1128,6 @@ class PortfolioService:
             if is_dup:
                 item["selected"] = False
                 duplicate_count += 1
-            annotated.append(item)
 
         return annotated, duplicate_count
 

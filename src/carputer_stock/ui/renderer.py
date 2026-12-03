@@ -927,7 +927,10 @@ def render_rgb_frame(
                     font=fonts["cjk_sm"],
                     is_pixel=is_pixel,
                 )
-                draw_sparkline(draw, (96, ry + 3, 156, ry + row_h - 6), spark_map.get(pos.symbol), chg_col, theme)
+                draw_sparkline(
+                    draw, (96, ry + 3, 156, ry + row_h - 6), spark_map.get(pos.symbol), chg_col, theme,
+                    trade_font=None if privacy else fonts["cjk_tiny"],
+                )
                 price_str = _format_stock_price(pos.last_price, pos.security_type == SecurityType.ETF)
                 draw_right_aligned(draw, 240, ry + 4, price_str, theme.text_rgb, fonts["num_sm"], is_pixel=is_pixel)
                 draw_change_chip(
@@ -1057,7 +1060,10 @@ def render_rgb_frame(
                     plot_right = min(181, daily_right - day_text_width - 4)
                     if plot_right - plot_left >= 16:
                         plot_box = (plot_left, ry + 4, plot_right, ry + row_h - 6)
-                        draw_sparkline(draw, plot_box, spark_map.get(pos.symbol), chg_col, theme)
+                        draw_sparkline(
+                            draw, plot_box, spark_map.get(pos.symbol), chg_col, theme,
+                            trade_font=None if privacy else fonts["cjk_tiny"],
+                        )
 
                 # 右列：持仓盈亏额/率
                 hold_col = direction_rgb(pos.holding_pnl, theme)
@@ -1162,7 +1168,10 @@ def render_rgb_frame(
                         font=fonts["cjk_sm"],
                         is_pixel=is_pixel,
                     )
-                    draw_sparkline(draw, (96, ry + 4, 156, ry + row_h - 6), spark_map.get(item.symbol), chg_col, theme)
+                    draw_sparkline(
+                        draw, (96, ry + 4, 156, ry + row_h - 6), spark_map.get(item.symbol), chg_col, theme,
+                        trade_font=None if privacy else fonts["cjk_tiny"],
+                    )
                     price_str = _format_stock_price(item.last_price, item.security_type == SecurityType.ETF)
                     draw_right_aligned(draw, 240, ry + 4, price_str, theme.text_rgb, fonts["num_sm"], is_pixel=is_pixel)
                     draw_change_chip(

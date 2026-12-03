@@ -240,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
                 last_render_key=last_render_key,
                 chart_reader=market_chart.get_cached_chart_nonblocking,
                 chart_requester=market_chart.request_chart_async,
-                sparklines_reader=market_chart.get_sparklines,
+                sparklines_reader=market_chart.get_cached_sparklines_nonblocking,
                 cache_stats_reader=market_chart.get_cache_stats,
                 settings_updater=lambda patch: portfolio_service.update_runtime_settings(patch),
             )
@@ -306,7 +306,7 @@ def _build_render_signature(
     )
     spark_sig = tuple(
         sorted(
-            (sym, len(sp.points), sp.points[-1][1] if sp.points else None)
+            (sym, len(sp.points), sp.points[-1][1] if sp.points else None, sp.trade_markers)
             for sym, sp in sparklines.items()
         )
     )
@@ -327,7 +327,7 @@ def _step_ui_loop(
     last_render_key: object,
     chart_reader: Callable[[str, ChartPeriod], ChartSnapshot | None] | None = None,
     chart_requester: Callable[[str, ChartPeriod, bool], None] | None = None,
-    sparklines_reader: Callable[[], Mapping[str, SparklineSnapshot]] | None = None,
+    sparklines_reader: Callable[[tuple[str, ...]], Mapping[str, SparklineSnapshot]] | None = None,
     cache_stats_reader: Callable[[], MarketCacheStats | None] | None = None,
     settings_updater: Callable[[dict[str, object]], object] | None = None,
 ) -> object:
@@ -397,7 +397,7 @@ def _step_ui_loop(
             if chart_requester is not None and (active_chart_snapshot is None or refresh_intraday):
                 chart_requester(active_sym, controller.state.chart_period, False)
 
-    sparklines = sparklines_reader() if sparklines_reader is not None else {}
+    sparklines = sparklines_reader(controller.visible_sparkline_symbols(snapshot)) if sparklines_reader else {}
     cache_stats = cache_stats_reader() if cache_stats_reader is not None else None
     ui_style = controller.resolve_ui_style(runtime_settings, fallback_style=config.ui_style)
     esc_hold_progress = backend.get_esc_hold_progress()

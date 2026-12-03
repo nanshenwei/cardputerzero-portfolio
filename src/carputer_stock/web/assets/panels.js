@@ -114,7 +114,7 @@ function redrawVisibleSparklines() {
     const sym = canvas.dataset.symbol;
     const chg = canvas.dataset.chg;
     if (sym) {
-      drawSparklineCanvas(canvas, latestSparklines[sym], chg, isPixel);
+        drawSparklineCanvas(canvas, latestSparklines[sym], chg, isPixel, privacyMode);
     }
   });
 }
@@ -158,7 +158,9 @@ function renderPositionsView() {
       `<td><button class="sym-btn" type="button" onclick="selectInspectorSymbol('${safeSym}')">` +
       `<strong>${escapeHtml(p.name)}</strong>` +
       `<div class="sub">${escapeHtml(p.symbol)} · ${escapeHtml(p.security_type)}</div></button></td>` +
-      `<td><canvas class="spark-canvas" data-symbol="${safeSym}" data-chg="${escapeHtml(p.change_percent)}" title="点击放大查看详细走势" onclick="event.stopPropagation();openChartModal('${safeSym}')"></canvas></td>` +
+        `<td><canvas class="spark-canvas" data-symbol="${safeSym}"` +
+        ` data-chg="${escapeHtml(p.change_percent)}"` +
+        ` onclick="onSparkClick(event,this)"></canvas></td>` +
       `<td style="font-weight:700;">${Number(p.last_price).toFixed(decimals)}</td>` +
       `<td><span class="chg-chip ${chgChipCls}">${fmtPct(p.change_percent, true)}</span></td>` +
       `<td>${valCellHtml}</td>` +
@@ -371,7 +373,9 @@ function renderWatchlistView() {
       `<td><button class="sym-btn" type="button" onclick="selectInspectorSymbol('${safeSym}')">` +
       `<strong>${escapeHtml(item.name)}</strong>` +
       `<div class="sub">${escapeHtml(item.symbol)} · ${escapeHtml(item.security_type)}</div></button></td>` +
-      `<td><canvas class="spark-canvas" data-symbol="${safeSym}" data-chg="${escapeHtml(item.change_percent)}" onclick="event.stopPropagation();openChartModal('${safeSym}')"></canvas></td>` +
+        `<td><canvas class="spark-canvas" data-symbol="${safeSym}"` +
+        ` data-chg="${escapeHtml(item.change_percent)}"` +
+        ` onclick="onSparkClick(event,this)"></canvas></td>` +
       `<td style="text-align:left;"><div class="grp-tags">${tagsHtml}</div></td>` +
       `<td>${item.is_held ? '<span class="badge accent">已持仓</span>' : '<span class="badge">自选</span>'}</td>` +
       `<td style="font-weight:700;">${Number(item.last_price).toFixed(decimals)}</td>` +
@@ -564,6 +568,7 @@ async function submitTrade() {
     quantity: parseInt(document.getElementById("tQty").value, 10),
     fee_override: document.getElementById("tFee").value.trim(),
     name: document.getElementById("tName").value.trim(),
+    execution_time: document.getElementById("tExecutionTime").value,
   };
   const res = await fetch("/api/trades", {
     method: "POST",
@@ -577,6 +582,7 @@ async function submitTrade() {
   }
   setMsg("tradeMsg", `已记录 ${data.trade.side} ${data.trade.symbol} ${data.trade.quantity}股，费用 ¥${data.trade.fee_total}`, false);
   document.getElementById("tFee").value = "";
+    document.getElementById("tExecutionTime").value = "";
   loadSnapshot();
   loadActivityLog(1);
   loadClearedPositions();
@@ -818,6 +824,18 @@ function renderTradesDraft(draft) {
       `<td>${escapeHtml(e.trade_date || "-")}</td><td>${escapeHtml(e.action)}</td><td>${statusHtml}</td>` +
       `<td>${escapeHtml(e.symbol || "-")}</td><td>${escapeHtml(e.name || "-")}</td>` +
       `<td>${escapeHtml(e.quantity || "-")}</td><td>${escapeHtml(e.price || "-")}</td><td>${detailVal}</td>`;
+    if (e.action === "BUY" || e.action === "SELL") {
+        const clock = document.createElement("input");
+        clock.type = "time";
+        clock.step = "1";
+        clock.value = e.execution_time || "";
+        clock.title = "实际成交时间（未知请留空）";
+        clock.setAttribute("aria-label", clock.title);
+        clock.addEventListener("input", () => {
+            e.execution_time = clock.value;
+        });
+        tr.cells[1].append(document.createElement("br"), clock);
+    }
     tbody.appendChild(tr);
   });
 }

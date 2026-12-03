@@ -383,6 +383,22 @@ class UiController:
 
         return fallback_style if fallback_style in (UiStyle.TERMINAL.value, UiStyle.PIXEL.value) else "terminal"
 
+    def visible_sparkline_symbols(self, snapshot: PortfolioSnapshot) -> tuple[str, ...]:
+        """返回当前列表页可见行，供后台按需加载分时缩略图。"""
+        state = self._state
+        if state.active_view == UiView.POSITIONS:
+            ordered = sort_positions(snapshot.positions, state.sort_mode, state.sort_descending)
+            count = self._sparkline_visible_rows if state.positions_sparkline_mode else self._visible_rows
+            rows = ordered[state.scroll_offset:state.scroll_offset + count]
+        elif state.active_view == UiView.WATCHLIST and snapshot.watchlist_groups:
+            index = min(state.watchlist_group_index, len(snapshot.watchlist_groups) - 1)
+            group = snapshot.watchlist_groups[index]
+            start = state.watchlist_scroll_offset
+            rows = group.items[start:start + self._watchlist_visible_rows]
+        else:
+            return ()
+        return tuple(item.symbol for item in rows)
+
     def active_chart_symbol(self, snapshot: PortfolioSnapshot) -> str | None:
         """返回当前走势图表页或详情页聚焦的标准证券代码。"""
         if self._state.chart_source_view == UiView.WATCHLIST:

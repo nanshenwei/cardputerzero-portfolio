@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from carputer_stock.domain.calculator import compute_portfolio_snapshot
 from carputer_stock.domain.indicators import (
@@ -579,6 +580,13 @@ class TestMarketChartServiceAndWebApi(unittest.TestCase):
             snap2 = chart_service.get_chart("sh600519", ChartPeriod.INTRADAY)
             self.assertTrue(snap2.cache_hit)
             self.assertEqual(backup.intraday_calls, 1)
+
+            # 屏幕帧消费带成交标记的缓存；静态输入下没有逐帧账本查询或重新分组。
+            with patch.object(portfolio, "get_chart_trades", side_effect=AssertionError("UI 重读账本")):
+                first_spark = chart_service.get_sparklines(["sh600519"])["sh600519"]
+                next_spark = chart_service.get_cached_sparklines_nonblocking()["sh600519"]
+                self.assertIs(first_spark, next_spark)
+                self.assertEqual(first_spark.trade_markers, snap2.trade_markers)
 
             # 日K 首次拉取与二次零请求命中
             d1_first = chart_service.get_chart("sh600519", ChartPeriod.D1)

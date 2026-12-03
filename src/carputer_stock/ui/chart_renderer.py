@@ -22,6 +22,8 @@ from carputer_stock.domain.models import (
     CHART_PERIOD_ORDER,
     ChartPeriod,
     ChartSnapshot,
+    ChartTradeMarker,
+    TradeSide,
     PortfolioSnapshot,
     PositionSnapshot,
     SparklineSnapshot,
@@ -162,6 +164,7 @@ def draw_sparkline(
     sparkline: SparklineSnapshot | None,
     line_color: tuple[int, int, int],
     theme: ThemePalette,
+    trade_font: object | None = None,
 ) -> None:
     """绘制列表行 54×14px 迷你分时折线（含 1px 昨收点阵基准线，盘中按 240 槽留白）。"""
     x0, y0, x1, y1 = box
@@ -197,6 +200,26 @@ def draw_sparkline(
 
     if len(coords) >= 2:
         draw.line(coords, fill=line_color, width=1)  # type: ignore[attr-defined]
+
+    if trade_font is None:
+        return
+    summary_sides = set()
+    for group in sparkline.trade_markers:
+        if not group.anchor:
+            summary_sides.add(group.side)
+            continue
+        slot = minute_hhmm_to_slot(group.anchor)
+        if slot is None:
+            continue
+        px = x0 + round(slot * box_w / A_SHARE_INTRADAY_MAX_SLOT)
+        py = max(y0 + 2, min(y1 - 2, _to_y(group.average_price)))
+        buy = group.side == TradeSide.BUY
+        base = py + 2 if buy else py - 2
+        draw.polygon([(px, py), (px - 2, base), (px + 2, base)], fill=theme.up_rgb if buy else theme.down_rgb)
+    if summary_sides:
+        label = "日" + "".join(glyph for side, glyph in ((TradeSide.BUY, "B"), (TradeSide.SELL, "S"))
+                              if side in summary_sides)
+        draw.text((x0, y0), label, fill=theme.text_rgb, font=trade_font, anchor="lt")
 
 
 def draw_esc_hold_bar(
@@ -360,6 +383,7 @@ def render_chart_view(
                 draw=draw,
                 width=width,
                 chart=chart_snapshot,
+                show_trades=not privacy,
                 is_etf=is_etf,
                 viewport=ui_state.intraday_viewport,
                 show_ma=ui_state.chart_show_ma,
@@ -383,6 +407,7 @@ def render_chart_view(
                 draw=draw,
                 width=width,
                 chart=chart_snapshot,
+                show_trades=not privacy,
                 zoom_level=ui_state.chart_kline_zoom_level,
                 pan_offset=clamped_pan,
                 is_etf=is_etf,
@@ -534,6 +559,37 @@ def _draw_intraday_grid(
     return left, ticks
 
 
+def _draw_trade_summary(
+    draw: object, x: int, y: int, groups: list[ChartTradeMarker], theme: ThemePalette, font: object, is_pixel: bool,
+) -> int:
+    """无可定位时间的成交放在独立摘要行，按方向显示股数，不挤进时间轴。"""
+    days = {group.fills[0].day for group in groups}
+    day_label = next(iter(days))[5:] if len(days) == 1 else f"{len(days)}日"
+    parts = [f"{day_label} 汇总"]
+    for side, label in ((TradeSide.BUY, "买"), (TradeSide.SELL, "卖")):
+        quantity = sum(group.quantity for group in groups if group.side == side)
+        if quantity:
+            parts.append(f"{label}{quantity}股")
+    draw_text(draw, (x, y), " ".join(parts), theme.muted_rgb, font, is_pixel=is_pixel)
+    return y + 13
+
+
+def _draw_trade_badge(
+    draw: object, x: int, y: int, group: ChartTradeMarker, box: tuple[int, int, int, int],
+    theme: ThemePalette, font: object, is_pixel: bool, edge: str = "",
+) -> None:
+    """将 B/S 标签约束在可见绘图区内，分时图越界价格附方向。"""
+    left, top, right, bottom = box
+    buy = group.side == TradeSide.BUY
+    label = ("B" if buy else "S") + edge
+    half_width = measure_width(draw, label, font) // 2 + 1
+    cx = max(left + half_width, min(right - half_width, x))
+    cy = max(top + 5, min(bottom - 5, y + (6 if buy else -6)))
+    bounds = (cx - half_width, cy - 5, cx + half_width, cy + 5)
+    draw_pill(draw, bounds, fill=theme.up_rgb if buy else theme.down_rgb, is_pixel=is_pixel, radius=1)
+    draw_centered_text(draw, bounds, label, theme.bg_rgb, font, is_pixel=is_pixel)
+
+
 def _draw_intraday_plot(
     draw: object,
     width: int,
@@ -545,6 +601,7 @@ def _draw_intraday_plot(
     fonts: dict[str, object],
     is_pixel: bool,
     viewport: IntradayViewport = IntradayViewport(),
+    show_trades: bool = True,
 ) -> str:
     """按可见交易时段绘制价格、均价、完整历史算出的 MA 与量柱，返回窗口时间标签。"""
     x0, y0, x1, y1 = _CHART_BOX
@@ -588,6 +645,10 @@ def _draw_intraday_plot(
     else:
         lo_val, hi_val = compute_symmetric_price_bounds(price_vals, prev_close)
     span = float(hi_val - lo_val) or 1.0
+    markers = chart.trade_markers if show_trades else ()
+    summaries = [marker for marker in markers if not marker.anchor]
+    if summaries:
+        y0 = _draw_trade_summary(draw, x0, y0, summaries, theme, fonts["cjk_tiny"], is_pixel)
     chart_h = max(1, y1 - y0)
 
     def _to_y(val: Decimal) -> int:
@@ -663,6 +724,13 @@ def _draw_intraday_plot(
         _draw_cost_overlay(
             draw, (x0, y0, x1, y1), cost_price, lo_val, hi_val, _to_y, theme, fonts["cjk_tiny"], is_pixel,
         )
+    for marker in markers:
+        slot = minute_hhmm_to_slot(marker.anchor)
+        if slot is not None and window_start <= slot <= window_end:
+            price = marker.average_price
+            edge = "↑" if price > hi_val else "↓" if price < lo_val else ""
+            _draw_trade_badge(draw, _to_x(slot), _to_y(price), marker, (x0, y0, x1, y1),
+                              theme, fonts["num_tiny"], is_pixel, edge)
     return span_text
 
 
@@ -678,6 +746,7 @@ def _draw_kline_plot(
     theme: ThemePalette,
     fonts: dict[str, object],
     is_pixel: bool,
+    show_trades: bool = True,
 ) -> None:
     """绘制多档缩放与可平移窗口 K 线、MA5/10/20、半亮度成交量柱、历史滑块与右侧价格轴。"""
     x0, y0, x1, y1 = _CHART_BOX
@@ -709,6 +778,11 @@ def _draw_kline_plot(
         lo_val = max(ZERO, lo_val - pad)
 
     span = float(hi_val - lo_val) or 1.0
+    markers = chart.trade_markers if show_trades else ()
+    visible_days = {bar.bar_time[:10] for bar in visible}
+    summaries = [marker for marker in markers if not marker.anchor and marker.fills[0].day in visible_days]
+    if summaries:
+        y0 = _draw_trade_summary(draw, x0, y0, summaries, theme, fonts["cjk_tiny"], is_pixel)
     chart_h = max(1, y1 - y0)
 
     def _to_y(val: Decimal) -> int:
@@ -798,6 +872,14 @@ def _draw_kline_plot(
         _draw_cost_overlay(
             draw, (x0, y0, x1, y1), cost_price, lo_val, hi_val, _to_y, theme, fonts["cjk_tiny"], is_pixel,
         )
+    if markers:
+        candles = {bar.bar_time: (bar, cx) for bar, cx in zip(visible, bar_x_list)}
+        for marker in markers:
+            if marker.anchor in candles:
+                bar, cx = candles[marker.anchor]
+                price = bar.low_price if marker.side == TradeSide.BUY else bar.high_price
+                _draw_trade_badge(draw, cx, _to_y(price), marker, (x0, y0, x1, y1),
+                                  theme, fonts["num_tiny"], is_pixel)
 
 
 def _draw_cost_overlay(

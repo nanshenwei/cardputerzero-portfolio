@@ -1187,6 +1187,38 @@ canvas.chart-canvas {
   touch-action: none;
 }
 
+.chart-trade-tip {
+    position: absolute;
+    z-index: 4;
+    max-width: calc(100% - 4px);
+    max-height: 75%;
+    overflow: auto;
+    padding: 6px 8px;
+    border: 1px solid var(--border-strong);
+    background: var(--card);
+    color: var(--text);
+    white-space: pre-wrap;
+    font: 11px/1.5 var(--font-mono);
+    pointer-events: none;
+}
+
+.chart-trade-dialog {
+    max-width: min(96vw, 42rem);
+    color: var(--text);
+    background: var(--card);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+}
+.chart-trade-dialog pre {
+    max-height: 65dvh;
+    overflow: auto;
+    white-space: pre-wrap;
+    font: 12px/1.6 var(--font-mono);
+}
+.chart-trade-dialog::backdrop {
+    background: rgb(0 0 0 / 55%);
+}
+
 .chart-overlay-msg {
   position: absolute;
   inset: 0;

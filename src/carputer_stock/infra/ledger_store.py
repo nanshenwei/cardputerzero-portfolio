@@ -197,20 +197,29 @@ class LedgerStore:
         page_items = tuple(filtered[start : start + clean_size])
         return ActivityLogPage(items=page_items, total=total, page=clean_page, page_size=clean_size)
 
-    def count_existing_signatures(
+    def get_chart_trades(
+        self, ledger: PortfolioLedger, symbol: str, first_day: str, last_day: str,
+    ) -> list[TradeRecord]:
+        """从 JSON 账本的历史和当日流水中筛选图表范围。"""
+        return [
+            trade for trade in (*ledger.trade_history, *ledger.intraday_trades)
+            if trade.symbol == symbol and first_day <= trade.trade_date <= last_day
+        ]
+
+    def get_existing_signatures(
         self,
         ledger: PortfolioLedger,
         dates: set[str],
-    ) -> tuple[dict[tuple[str, str, str, int, str], int], dict[tuple[str, str, str], int]]:
-        """统计指定日期集合内已有成交与银证转账的签名出现次数，用于 OCR 流水查重。"""
-        trade_counts: dict[tuple[str, str, str, int, str], int] = {}
+    ) -> tuple[dict[tuple[str, str, str, int, str], list[str]], dict[tuple[str, str, str], int]]:
+        """返回指定日期内各成交签名的逐笔时刻列表，以及各银证转账签名的出现次数。"""
+        trade_times: dict[tuple[str, str, str, int, str], list[str]] = {}
         transfer_counts: dict[tuple[str, str, str], int] = {}
 
         for trade in (*ledger.trade_history, *ledger.intraday_trades):
             if dates and trade.trade_date not in dates:
                 continue
             sig = make_trade_signature(trade.trade_date, trade.symbol, trade.side.value, trade.quantity, trade.price)
-            trade_counts[sig] = trade_counts.get(sig, 0) + 1
+            trade_times.setdefault(sig, []).append(trade.execution_time)
 
         for transfer in ledger.cash_transfers:
             if dates and transfer.transfer_date not in dates:
@@ -218,7 +227,7 @@ class LedgerStore:
             sig = make_transfer_signature(transfer.transfer_date, transfer.direction, transfer.amount)
             transfer_counts[sig] = transfer_counts.get(sig, 0) + 1
 
-        return trade_counts, transfer_counts
+        return trade_times, transfer_counts
 
     def archive_cleared_positions(self, positions: Sequence[PositionRecord], cleared_date: str) -> None:
         """JSON 存储暂不单独落盘归档清仓明细，依赖 trade_history 回放计算。"""

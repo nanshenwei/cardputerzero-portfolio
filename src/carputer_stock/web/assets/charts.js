@@ -144,6 +144,161 @@ function normalizeYZoomOption(raw) {
   return Math.max(0.25, Math.min(4.0, num));
 }
 
+const tradePalettes = new Map();
+
+function tradePalette() {
+    const root = document.documentElement;
+    const theme = root.dataset.webTheme;
+    if (!tradePalettes.has(theme)) {
+        const style = getComputedStyle(root);
+        const palette = {};
+        for (const key of ["up", "down", "bg", "text", "card", "font-mono"]) {
+            palette[key] = style.getPropertyValue("--" + key).trim();
+        }
+        tradePalettes.set(theme, palette);
+    }
+    return tradePalettes.get(theme);
+}
+
+/** B/S 表示成交方向；日期摘要放在独立栏，不占用虚构的分钟坐标。 */
+function drawTradeMarkers(ctx, data, layout, options, locate, visibleDays) {
+    const hits = [];
+    if (options.privacyMode || !data.trade_markers?.length) {
+        return hits;
+    }
+    ctx.save();
+    const palette = tradePalette();
+    ctx.font = "bold 11px " + palette["font-mono"];
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const summaries = new Map();
+    for (const group of data.trade_markers || []) {
+        if (!group.fills?.length) {
+            continue;
+        }
+        const buy = group.side === "BUY";
+        const color = buy ? palette.up : palette.down;
+        if (!group.anchor) {
+            const day = group.fills[0].day;
+            if (visibleDays.has(day)) {
+                if (!summaries.has(day)) {
+                    summaries.set(day, []);
+                }
+                summaries.get(day).push(group);
+            }
+            continue;
+        }
+        const point = locate(group);
+        if (!point) {
+            continue;
+        }
+        const glyph = (buy ? "B" : "S") + (point.edge || "");
+        const width = Math.min(point.edge ? 24 : 14, Math.max(3, point.spacing));
+        const x = Math.min(layout.padLeft + layout.plotW - width / 2, Math.max(layout.padLeft + width / 2, point.x));
+        const labelY = point.y + (buy ? 9 : -9);
+        const y = Math.max(layout.mainTop + 6, Math.min(layout.mainBottom - 6, labelY));
+        ctx.fillStyle = color;
+        ctx.fillRect(x - width / 2, y - 6, width, 12);
+        if (width >= 8) {
+            ctx.fillStyle = palette.bg;
+            ctx.fillText(glyph, x, y);
+        }
+        hits.push({ x, y, width, height: 12, groups: [group] });
+    }
+    if (summaries.size) {
+        const groups = Array.from(summaries.values()).flat();
+        const directions = [...new Set(groups.map(group => group.side === "BUY" ? "买" : "卖"))].join("/");
+        const dates = [...summaries.keys()];
+        const dateLabel = dates.length === 1 ? dates[0].slice(5) : `${dates.length}日`;
+        const label = `${dateLabel} ${directions}·按日汇总`;
+        const width = ctx.measureText(label).width + 8;
+        const x = layout.padLeft + layout.plotW / 2;
+        const y = layout.mainTop - 10;
+        ctx.fillStyle = palette.card;
+        ctx.fillRect(x - width / 2, y - 7, width, 14);
+        ctx.fillStyle = palette.text;
+        ctx.fillText(label, x, y);
+        hits.push({ x, y, width, height: 14, groups });
+    }
+    ctx.restore();
+    return hits;
+}
+
+function tradeHitAt(hits, point) {
+    if (!point || !hits) {
+        return null;
+    }
+    const groups = new Set();
+    let closest = null;
+    let best = Infinity;
+    for (const hit of hits) {
+        const dx = Math.abs(point.relX - hit.x);
+        const dy = Math.abs(point.relY - hit.y);
+        const distance = dx * dx + dy * dy;
+        if (dx <= hit.width / 2 + 1 && dy <= hit.height / 2 + 1) {
+            for (const group of hit.groups) {
+                groups.add(group);
+            }
+            if (distance < best) {
+                closest = hit;
+                best = distance;
+            }
+        }
+    }
+    return closest && { ...closest, groups: [...groups] };
+}
+
+function tradeDetailText(groups) {
+    return groups.map(group => {
+        const side = group.side === "BUY" ? "买入" : "卖出";
+        const head = `${side} ${group.quantity} 股 · ${group.fills.length} 笔 · 加权均价 ${group.average_price} 元`;
+        const lines = group.fills.map(fill =>
+            `${fill.day} ${fill.time || "时间未记录"}　${fill.quantity} 股 × ${fill.price} 元`);
+        return [head, ...lines].join("\n");
+    }).join("\n");
+}
+
+function openTradeDetail(groups) {
+    const dialog = document.createElement("dialog");
+    dialog.className = "chart-trade-dialog";
+    dialog.setAttribute("aria-label", "逐笔成交明细");
+    const close = document.createElement("button");
+    close.textContent = "关闭成交明细";
+    close.addEventListener("click", () => {
+        dialog.close();
+    });
+    dialog.addEventListener("keydown", event => {
+        event.stopPropagation();
+    });
+    dialog.addEventListener("close", () => {
+        dialog.remove();
+    }, { once: true });
+    const body = document.createElement("pre");
+    body.textContent = tradeDetailText(groups);
+    dialog.append(close, body);
+    (document.fullscreenElement || document.body).appendChild(dialog);
+    dialog.showModal();
+    return dialog;
+}
+
+function sparkTradeHit(event, canvas) {
+    const rect = canvas.getBoundingClientRect();
+    return tradeHitAt(canvas.tradeHits, {
+        relX: (event.clientX - rect.left) * 96 / rect.width,
+        relY: (event.clientY - rect.top) * 26 / rect.height,
+    });
+}
+
+function onSparkClick(event, canvas) {
+    event.stopPropagation();
+    const hit = sparkTradeHit(event, canvas);
+    if (hit) {
+        openTradeDetail(hit.groups);
+    } else {
+        openChartModal(canvas.dataset.symbol, "intraday");
+    }
+}
+
 /** 一个交互画布一个实例；宿主提供重绘回调并持有实例，行情刷新不重建视图。 */
 class ChartView {
     constructor(canvas, redraw) {
@@ -159,6 +314,9 @@ class ChartView {
     }
 
     draw(data, options) {
+        if (options.privacyMode && this.tradeDialog?.open) {
+            this.tradeDialog.close();
+        }
         this.snapCrosshair = options.snapCrosshair !== false;
         const meta = drawChartCanvas(this.canvas, data, {
             ...options,
@@ -170,6 +328,7 @@ class ChartView {
             klinePanOffset: this.panOffset,
         });
         this.meta = meta;
+        this.showTradeDetail(tradeHitAt(meta?.tradeHits, this.hover));
         this.canvas.classList.toggle("chart-pannable", Boolean(meta?.layout));
         if (meta?.mode === "kline") {
             this.panOffset = meta.panOffset;
@@ -177,7 +336,44 @@ class ChartView {
         return meta;
     }
 
+    showTradeDetail(hit) {
+        if (!hit) {
+            if (this.tradeTip) {
+                this.tradeTip.hidden = true;
+            }
+            return;
+        }
+        if (!this.tradeTip) {
+            this.tradeTip = document.createElement("div");
+            this.tradeTip.className = "chart-trade-tip";
+            this.tradeTip.setAttribute("role", "tooltip");
+            this.canvas.parentElement.appendChild(this.tradeTip);
+        }
+        const { w, h } = this.meta.layout;
+        const groupsChanged = this.tipGroups?.length !== hit.groups.length
+            || hit.groups.some((group, index) => group !== this.tipGroups[index]);
+        const position = [w, h, hit.x, hit.y].join(",");
+        if (!groupsChanged && this.tipPosition === position && !this.tradeTip.hidden) {
+            return;
+        }
+        if (groupsChanged) {
+            this.tradeTip.textContent = tradeDetailText(hit.groups) + "\n点击查看完整明细";
+            this.tipGroups = hit.groups;
+        }
+        this.tradeTip.hidden = false;
+        this.tipPosition = position;
+        const tipHeight = this.tradeTip.offsetHeight;
+        const left = Math.max(2, Math.min(w - this.tradeTip.offsetWidth - 2, hit.x + 10));
+        const top = hit.y + 12 + tipHeight <= h ? hit.y + 12 : hit.y - tipHeight - 8;
+        this.tradeTip.style.left = left + "px";
+        this.tradeTip.style.top = Math.max(2, top) + "px";
+    }
+
     selectSeries(resetZoom = false) {
+        if (this.tradeDialog?.open) {
+            this.tradeDialog.close();
+        }
+        this.showTradeDetail(null);
         this.hover = null;
         this.meta = null;
         this.panOffset = 0;
@@ -230,6 +426,7 @@ class ChartView {
         const next = hit?.active ? hit : null;
         const previous = this.hover;
         this.hover = next;
+        this.showTradeDetail(tradeHitAt(this.meta?.tradeHits, next));
         // 吸附模式按数据点重绘，自由模式按画布像素重绘。
         const indexChanged = previous?.idx !== next?.idx;
         const moved = previous && next && (Math.round(previous.relX) !== Math.round(next.relX)
@@ -241,6 +438,23 @@ class ChartView {
 
     bindCrosshair() {
         const canvas = this.canvas;
+        let press = null;
+        canvas.addEventListener("pointerdown", event => {
+            press = event.isPrimary && event.button === 0 ? [event.clientX, event.clientY] : null;
+        });
+        canvas.addEventListener("pointercancel", () => {
+            press = null;
+        });
+        canvas.addEventListener("click", event => {
+            if (press && Math.hypot(press[0] - event.clientX, press[1] - event.clientY) <= 4) {
+                const point = hitTestChartPointer(canvas, this.meta, event.clientX, event.clientY);
+                const hit = tradeHitAt(this.meta?.tradeHits, point);
+                if (hit) {
+                    this.tradeDialog = openTradeDetail(hit.groups);
+                }
+            }
+            press = null;
+        });
         canvas.addEventListener("mousemove", event => {
             if (!canvas.classList.contains("chart-dragging")) {
                 this.updateHover(event);
@@ -659,7 +873,7 @@ function drawLeftPctPill(ctx, x, y, maxH, text, bgColor, textColor, isPixel) {
 }
 
 /** 绘制表格行内嵌 96x26 迷你当日分时曲线（Sparkline）。 */
-function drawSparklineCanvas(canvas, sparkData, changePercent, isPixelTheme) {
+function drawSparklineCanvas(canvas, sparkData, changePercent, isPixelTheme, privacy) {
   if (!canvas) {
     return;
   }
@@ -677,6 +891,16 @@ function drawSparklineCanvas(canvas, sparkData, changePercent, isPixelTheme) {
   }
   ctx.clearRect(0, 0, cssW, cssH);
 
+    const groups = privacy ? [] : (sparkData?.trade_markers || []);
+    canvas.tradeHits = [];
+    canvas.title = "点击放大查看分时走势";
+    canvas.onmousemove = event => {
+        const hit = sparkTradeHit(event, canvas);
+        canvas.title = hit ? hit.groups.map(group => {
+            const side = group.side === "BUY" ? "买入" : "卖出";
+            return side + " " + group.quantity + " 股 · 均价 " + group.average_price + " 元 · 点击查看明细";
+        }).join("\n") : "点击放大查看分时走势";
+    };
   const rawPoints = (sparkData && sparkData.points) || [];
   if (!rawPoints.length) {
     drawDashedLine(ctx, 2, cssH / 2, cssW - 2, cssH / 2, "#243249", [2, 3], isPixelTheme);
@@ -704,6 +928,45 @@ function drawSparklineCanvas(canvas, sparkData, changePercent, isPixelTheme) {
   const toY = (p) => padY + ((yMax - p) / Math.max(yMax - yMin, 0.0001)) * plotH;
   const toX = (slot) => padX + (slot / 240) * plotW;
 
+    function drawSparkTrades() {
+        if (!groups.length) {
+            return;
+        }
+        const palette = tradePalette();
+        const summaries = new Set();
+        ctx.save();
+        ctx.font = "bold 10px " + palette["font-mono"];
+        ctx.textBaseline = "top";
+        for (const group of groups) {
+            const buy = group.side === "BUY";
+            if (!group.anchor) {
+                summaries.add(buy ? "B" : "S");
+                continue;
+            }
+            const x = toX(minuteToSlot(group.anchor));
+            const y = Math.max(3, Math.min(cssH - 3, toY(Number(group.average_price))));
+            const base = buy ? y + 3 : y - 3;
+            canvas.tradeHits.push({ x, y, width: 8, height: 8, groups: [group] });
+            ctx.fillStyle = buy ? palette.up : palette.down;
+            ctx.beginPath();
+            ctx.moveTo(x, y);
+            ctx.lineTo(x - 3, base);
+            ctx.lineTo(x + 3, base);
+            ctx.closePath();
+            ctx.fill();
+        }
+        if (summaries.size) {
+            const label = "日" + [...summaries].join("/");
+            ctx.fillStyle = palette.card;
+            const width = ctx.measureText(label).width + 2;
+            canvas.tradeHits.push({ x: width / 2, y: 5, width, height: 11, groups: groups.filter(g => !g.anchor) });
+            ctx.fillRect(0, 0, width, 11);
+            ctx.fillStyle = palette.text;
+            ctx.fillText(label, 1, 0);
+        }
+        ctx.restore();
+    }
+
   const midY = toY(prevClose);
   drawDashedLine(ctx, padX, midY, cssW - padX, midY, "#334155", [2, 2], isPixelTheme);
 
@@ -717,6 +980,7 @@ function drawSparklineCanvas(canvas, sparkData, changePercent, isPixelTheme) {
     drawPixelPolyline(ctx, coords, strokeCol, 1);
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(Math.round(toX(lastPt.slot)) - 1, Math.round(toY(lastPt.price)) - 1, 3, 3);
+    drawSparkTrades();
     return;
   }
 
@@ -759,6 +1023,7 @@ function drawSparklineCanvas(canvas, sparkData, changePercent, isPixelTheme) {
   ctx.beginPath();
   ctx.arc(toX(lastPt.slot), toY(lastPt.price), 1.8, 0, Math.PI * 2);
   ctx.fill();
+    drawSparkTrades();
 }
 
 /** 在价格区内标线；越界时标方向，固定百分比和手动缩放仍保持原有范围。 */
@@ -1100,9 +1365,21 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
     `<span class="leg-ma5">—均价</span>` +
     (costLabel ? `<span class="leg-cost">${costLabel}</span>` : "");
 
+    const visibleDays = new Set([data.trading_date]);
+    const tradeHits = drawTradeMarkers(ctx, data, layout, opts, group => {
+        const slot = minuteToSlot(group.anchor);
+        if (slot < start || slot > start + span) {
+            return null;
+        }
+        const price = Number(group.average_price);
+        const y = Math.max(layout.mainTop + 6, Math.min(layout.mainBottom - 6, priceToY(price)));
+        return { x: slotToX(slot), y, spacing: 24, edge: price > yMax ? "↑" : price < yMin ? "↓" : "" };
+    }, visibleDays);
+
   return {
     empty: false,
     mode: "intraday",
+    tradeHits,
     layout,
     yZoom, yScale, yMin, yMax, minPrice, maxPrice,
     firstSlot: allPoints[0].slot,
@@ -1425,9 +1702,21 @@ function drawKlineCanvas(ctx, data, layout, opts) {
     legParts.push(`<span class="leg-cost">${costLabel}</span>`);
   }
 
+    const indexByTime = new Map(bars.map((bar, idx) => [bar.time, idx]));
+    const visibleDays = new Set(bars.map(bar => bar.time.slice(0, 10)));
+    const tradeHits = drawTradeMarkers(ctx, data, layout, opts, group => {
+        const idx = indexByTime.get(group.anchor);
+        if (idx === undefined) {
+            return null;
+        }
+        const price = group.side === "BUY" ? bars[idx].low : bars[idx].high;
+        return { x: barCenterX(idx), y: priceToY(price), spacing: 14 };
+    }, visibleDays);
+
   return {
     empty: false,
     mode: "kline",
+    tradeHits,
     layout,
     count,
     step,
@@ -1490,6 +1779,9 @@ function drawChartCanvas(canvas, data, opts) {
     padBottom: compact ? 18 : 22,
   };
   layout.plotW = Math.max(36, cssW - layout.padLeft - layout.padRight);
+    if (!opts?.privacyMode && data.trade_markers?.some(group => !group.anchor)) {
+        layout.padTop += 18;
+    }
   const totalPlotH = Math.max(50, cssH - layout.padTop - layout.padBottom);
   layout.mainTop = layout.padTop;
   layout.mainH = Math.floor(totalPlotH * 0.73);

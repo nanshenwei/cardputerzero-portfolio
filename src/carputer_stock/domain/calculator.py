@@ -29,6 +29,7 @@ from carputer_stock.domain.models import (
     Quote,
     SyncHealthState,
     TradeRecord,
+    normalize_execution_time,
     TradeSide,
     WatchlistGroup,
     WatchlistGroupSnapshot,
@@ -182,6 +183,7 @@ def record_trade(
     name: str = "",
     security_type: SecurityType | None = None,
     fee_override: Decimal | None = None,
+    execution_time: str = "",
 ) -> tuple[PortfolioLedger, TradeRecord]:
     """在账本副本上应用一笔买入或卖出成交（移动加权平均成本法）。
 
@@ -195,7 +197,8 @@ def record_trade(
         side: 买卖方向。
         quantity: 成交股数（正整数）。
         price: 成交价格（> 0）。
-        current_time: 成交记录时间。
+        current_time: 记账时刻，确定账本交易日；不能用作分时图的成交坐标。
+        execution_time: 该交易日实际成交时刻（HH:MM 或 HH:MM:SS）；未知留空。
         name: 可选股票名称。
         security_type: 可选标的类型，未传入时按代码自动推断。
         fee_override: 可选用户手工覆盖的总费用；为 None 时按 fee_profile 自动估算。
@@ -285,6 +288,7 @@ def record_trade(
 
     resolved_name = name.strip() or (existing.name if existing is not None else symbol)
     trade_record = TradeRecord(
+        execution_time=normalize_execution_time(execution_time),
         trade_date=today_str,
         symbol=symbol,
         side=side,
@@ -1255,6 +1259,7 @@ def apply_trade_batch(
                 current_time=entry_dt,
                 name=name,
                 fee_override=fee_override,
+                execution_time=entry.get("execution_time", ""),
             )
             if trade_rec.trade_date != today_str:
                 working.intraday_trades.pop()

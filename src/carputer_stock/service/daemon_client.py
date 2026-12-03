@@ -20,6 +20,7 @@ from carputer_stock.domain.market_hours import MarketSessionState
 from carputer_stock.domain.models import (
     ChartPeriod,
     ChartSnapshot,
+    ChartTradeMarker,
     IntradayPoint,
     KlineBar,
     MarketCacheStats,
@@ -127,6 +128,7 @@ def deserialize_chart_snapshot(raw: dict[str, object]) -> ChartSnapshot:
         prev_close=_dec(raw.get("prev_close", "0")),
         bars=tuple(bars),
         intraday_points=tuple(points),
+        trade_markers=ChartTradeMarker.decode_list(raw.get("trade_markers", [])),
         ma5=tuple(ma5),
         ma10=tuple(ma10),
         ma20=tuple(ma20),
@@ -159,6 +161,7 @@ def deserialize_sparklines(raw: dict[str, object]) -> dict[str, SparklineSnapsho
             trading_date=str(entry.get("trading_date", "")),
             prev_close=_dec(entry.get("prev_close", "0")),
             points=tuple(parsed_pts),
+            trade_markers=ChartTradeMarker.decode_list(entry.get("trade_markers", [])),
         )
     return result
 
@@ -441,10 +444,12 @@ class DaemonSnapshotClient:
         with self._lock:
             return self._metrics
 
-    def get_sparklines(self) -> dict[str, SparklineSnapshot]:
+    def get_sparklines(self, symbols: tuple[str, ...] | None = None) -> dict[str, SparklineSnapshot]:
         """返回最新缓存的列表迷你分时快照字典（零网络、零阻塞）。"""
         with self._lock:
-            return dict(self._sparklines)
+            if symbols is None:
+                return dict(self._sparklines)
+            return {sym: self._sparklines[sym] for sym in symbols if sym in self._sparklines}
 
     def get_cache_stats(self) -> MarketCacheStats | None:
         """返回最新缓存的独立行情库统计快照。"""

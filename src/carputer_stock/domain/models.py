@@ -6,7 +6,9 @@
 
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from datetime import time
 from enum import Enum
+import re
 from typing import Generic, TypeVar
 
 from carputer_stock.domain.market_hours import MarketSessionState
@@ -428,6 +430,19 @@ class PositionRecord:
         )
 
 
+def normalize_execution_time(value: object) -> str:
+    """只接受用户明确提供的本地成交时刻；空值表示未知，不从记账时间推断。"""
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{2}:[0-9]{2}(:[0-9]{2})?", value):
+        raise ValueError("实际成交时间应为 HH:MM 或 HH:MM:SS")
+    try:
+        time.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("实际成交时间超出有效范围") from exc
+    return value
+
+
 @dataclass(frozen=True)
 class TradeRecord:
     """单笔买卖成交流水记录。"""
@@ -441,6 +456,7 @@ class TradeRecord:
     fee_is_estimated: bool
     timestamp: str
     name: str = ""
+    execution_time: str = ""
 
     def to_dict(self) -> dict[str, object]:
         """序列化为持久化字典。"""
@@ -454,6 +470,7 @@ class TradeRecord:
             "fee_total": str(self.fee_total),
             "fee_is_estimated": self.fee_is_estimated,
             "timestamp": self.timestamp,
+            "execution_time": self.execution_time,
         }
 
     @classmethod
@@ -488,6 +505,7 @@ class TradeRecord:
             fee_total=fee_total,
             fee_is_estimated=fee_is_estimated,
             timestamp=timestamp,
+            execution_time=normalize_execution_time(raw_data.get("execution_time")),
             name=name,
         )
 
@@ -1431,6 +1449,70 @@ class IntradayPoint:
 
 
 @dataclass(frozen=True)
+class ChartTradeFill:
+    """面向图表的逐笔实成交；时刻为空表示只知道交易日期。"""
+
+    day: str
+    time: str
+    quantity: int
+    price: Decimal
+
+    def to_dict(self) -> dict[str, object]:
+        return {"day": self.day, "time": self.time, "quantity": self.quantity, "price": str(self.price)}
+
+
+@dataclass(frozen=True)
+class ChartTradeMarker:
+    """同方向的成交组；anchor 为分时时刻或 K 线 bar_time，留空表示仅能作日期摘要。"""
+
+    anchor: str
+    side: TradeSide
+    fills: tuple[ChartTradeFill, ...]
+
+    quantity: int = field(init=False)
+    average_price: Decimal = field(init=False)
+
+    def __post_init__(self) -> None:
+        if not self.fills or any(fill.quantity <= 0 or fill.price <= ZERO for fill in self.fills):
+            raise ValueError("图表成交组包含无效成交")
+        quantity = sum(fill.quantity for fill in self.fills)
+        gross = sum(fill.quantity * fill.price for fill in self.fills)
+        object.__setattr__(self, "quantity", quantity)
+        object.__setattr__(self, "average_price", gross / quantity)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "anchor": self.anchor,
+            "side": self.side.value,
+            "quantity": self.quantity,
+            "average_price": str(self.average_price.quantize(Decimal("0.0001"))),
+            "fills": [fill.to_dict() for fill in self.fills],
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, object]) -> "ChartTradeMarker":
+        if not isinstance(raw, dict) or not isinstance(raw.get("fills"), list):
+            raise ValueError("图表成交组格式错误")
+        fills = []
+        for row in raw["fills"]:
+            if not isinstance(row, dict) or type(row.get("quantity")) is not int or not isinstance(row.get("day"), str):
+                raise ValueError("图表逐笔成交字段缺失或类型错误")
+            fills.append(ChartTradeFill(
+                day=row["day"], time=normalize_execution_time(row.get("time")),
+                quantity=row["quantity"], price=to_decimal(row.get("price"), "price"),
+            ))
+        if not isinstance(raw.get("anchor"), str):
+            raise ValueError("图表成交组缺少坐标")
+        return cls(raw["anchor"], TradeSide(raw.get("side")), tuple(fills))
+
+    @classmethod
+    def decode_list(cls, raw: object) -> tuple["ChartTradeMarker", ...]:
+        if not isinstance(raw, list):
+            raise ValueError("图表成交标记必须为数组")
+        return tuple(cls.from_dict(item) for item in raw)
+
+
+@dataclass(frozen=True)
 class ChartSnapshot:
     """供 CardputerZero LCD 与局域网 Web 只读消费的个股走势图表快照。"""
 
@@ -1449,6 +1531,7 @@ class ChartSnapshot:
     fetched_at: str = ""
     is_stale: bool = False
     error_message: str = ""
+    trade_markers: tuple[ChartTradeMarker, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         """序列化为 JSON 兼容字典。"""
@@ -1471,6 +1554,7 @@ class ChartSnapshot:
             "fetched_at": self.fetched_at,
             "is_stale": self.is_stale,
             "error_message": self.error_message,
+            "trade_markers": [marker.to_dict() for marker in self.trade_markers],
         }
 
 
@@ -1482,6 +1566,7 @@ class SparklineSnapshot:
     trading_date: str
     prev_close: Decimal
     points: tuple[tuple[str, Decimal], ...]
+    trade_markers: tuple[ChartTradeMarker, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         """序列化为紧凑 JSON 兼容字典。"""
@@ -1490,6 +1575,7 @@ class SparklineSnapshot:
             "trading_date": self.trading_date,
             "prev_close": str(self.prev_close),
             "points": [[minute_hhmm, str(price)] for minute_hhmm, price in self.points],
+            "trade_markers": [marker.to_dict() for marker in self.trade_markers],
         }
 
 

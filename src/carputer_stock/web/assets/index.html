@@ -438,6 +438,9 @@
                 <label class="field">成交价(元)<input id="tPrice" type="number" step="0.001" placeholder="70.00" oninput="previewFee()" /></label>
                 <label class="field">成交股数<input id="tQty" type="number" step="100" placeholder="100" oninput="previewFee()" /></label>
                 <label class="field">总费用(留空自动估算)<input id="tFee" type="number" step="0.01" placeholder="自动估算" /></label>
+                <label class="field">实际成交时间（选填）
+                  <input id="tExecutionTime" type="time" step="1" title="以券商成交回报为准，未知可留空" />
+                </label>
                 <label class="field">简称(可选)<input id="tName" placeholder="自动拉取" /></label>
               </div>
               <div id="feePreview" class="sub" style="margin-bottom:8px;">费用预估：请输入代码、成交价与股数</div>

@@ -267,6 +267,11 @@ function toggleSidebarCollapse() {
 
 function togglePrivacy() {
   privacyMode = !privacyMode;
+    if (privacyMode) {
+        for (const dialog of document.querySelectorAll(".chart-trade-dialog[open]")) {
+            dialog.close();
+        }
+    }
   const btn = document.getElementById("privacyBtn");
   if (btn) {
     btn.classList.toggle("active", privacyMode);

@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 
 from carputer_stock.config import OcrConfig
-from carputer_stock.domain.models import PortfolioLedger, ZERO, to_decimal
+from carputer_stock.domain.models import PortfolioLedger, ZERO, normalize_execution_time, to_decimal
 from carputer_stock.domain.symbol import infer_security_type, normalize_symbol
 
 
@@ -37,6 +37,7 @@ _TRADES_PROMPT = (
     "银行转取/银证转出 action='CASH_OUT'；申购配号/国债逆回购(如R-001/R-003/GC001)/红利税等非股票买卖标为 action='IGNORE'。"
     "2) 提取每行的 trade_date(YYYY-MM-DD)、symbol(6位代码，转账可空)、name、action、quantity(正整数)、"
     "price(成交均价)、net_amount(发生金额，保持正负号)、balance_after(本次资金余额，如可见)。"
+    "仅当截图逐行清晰显示实际成交时间时提取 execution_time(HH:MM或HH:MM:SS)，不可见或只是委托时间则留空，禁止推测。"
     "3) final_cash_balance 填最后一行可见的本次资金余额（数字字符串或 null）。"
     "仅返回严格 JSON 对象，不要输出任何说明或代码块："
     '{"final_cash_balance": "54448.51"或null, "entries": ['
@@ -291,10 +292,17 @@ def parse_trades_ocr_json_payload(raw_text: str) -> OcrTradesDraft:
             except ValueError:
                 pass
 
+        try:
+            execution_time = normalize_execution_time(item.get("execution_time"))
+        except ValueError:
+            execution_time = ""
+            warnings.append(f"第 {index} 行成交时间无法确认，请核对或留空")
+
         cleaned_entries.append(
             {
                 "trade_date": trade_date,
                 "symbol": symbol,
+                "execution_time": execution_time,
                 "name": name or symbol,
                 "action": action,
                 "quantity": qty,

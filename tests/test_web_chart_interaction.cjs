@@ -62,3 +62,14 @@ test("每个画布独立跟踪本画布的触点，抬起或取消后清除十�
     touch(second, "touchcancel", [], []);
     assert.equal(second.hover, null);
 });
+
+test("重合的买卖点能看到各组明细，重复的命中框只列一次", () => {
+    const hitAt = vm.runInNewContext(source + "\ntradeHitAt;");
+    const buy = { side: "BUY" };
+    const sell = { side: "SELL" };
+    const hit = { x: 40, y: 22, width: 12, height: 10, groups: [buy] };
+    const second = { ...hit, groups: [sell, buy] };
+    const found = hitAt([hit, second], { relX: 40, relY: 22 });
+    assert.deepEqual(Array.from(found.groups), [buy, sell]);
+    assert.equal(hitAt([hit], { relX: 20, relY: 22 }), null);
+});

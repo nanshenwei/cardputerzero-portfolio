@@ -41,6 +41,7 @@ from carputer_stock.domain.models import (
     ZERO,
 )
 from carputer_stock.domain.symbol import normalize_symbol
+from carputer_stock.domain.trade_markers import chart_trade_dates, group_chart_trades
 from carputer_stock.infra.chart_provider import ChartProvider, IntradaySeriesResult, KlineSeriesResult
 from carputer_stock.infra.market_cache_store import (
     IntradayCacheMeta,
@@ -54,7 +55,7 @@ from carputer_stock.service.portfolio_service import PortfolioService
 _LOGGER = get_logger("service.market_chart")
 
 _MAX_CHART_LRU_ENTRIES = 32
-_MAX_SPARKLINE_ENTRIES = 64
+_MAX_SPARKLINE_ENTRIES = 60
 _FULL_SYNC_MAX_AGE_DAYS = 7
 _SPARKLINE_WARM_INTERVAL_TRADING = 90.0
 _SPARKLINE_WARM_INTERVAL_IDLE = 300.0
@@ -175,6 +176,8 @@ class MarketChartService:
         self._active_provider_index = 0
         self._chart_lru: OrderedDict[tuple[str, ChartPeriod], ChartSnapshot] = OrderedDict()
         self._sparkline_lru: OrderedDict[str, SparklineSnapshot] = OrderedDict()
+        self._spark_trade_revision = portfolio_service.get_trade_revision()
+        self._visible_spark_symbols: tuple[str, ...] = ()
         self._inflight_keys: set[tuple[str, ChartPeriod]] = set()
 
         self._stop_event = threading.Event()
@@ -250,7 +253,16 @@ class MarketChartService:
                 force_refresh=force_refresh,
             )
 
-        self._put_chart_lru(symbol, period, snapshot)
+        revision = self._portfolio_service.get_trade_revision()
+        date_range = chart_trade_dates(snapshot)
+        if date_range:
+            trades = self._portfolio_service.get_chart_trades(symbol, *date_range)
+            snapshot = replace(snapshot, trade_markers=group_chart_trades(snapshot, trades))
+        with self._lock:
+            if revision == self._spark_revision_locked():
+                if period == ChartPeriod.INTRADAY:
+                    self._update_sparkline_from_chart(snapshot)
+                self._put_chart_lru(symbol, period, snapshot)
         return snapshot
 
     def get_cached_chart_nonblocking(
@@ -305,6 +317,28 @@ class MarketChartService:
             daemon=True,
         ).start()
 
+    def _spark_revision_locked(self) -> int:
+        """按最新已落盘的流水修订失效成交缓存，旧查询不能覆盖新修订。"""
+        revision = self._portfolio_service.get_trade_revision()
+        if revision != self._spark_trade_revision:
+            self._sparkline_lru.clear()
+            self._chart_lru.clear()
+            self._spark_trade_revision = revision
+        return revision
+
+    def get_cached_sparklines_nonblocking(
+        self, symbols: tuple[str, ...] | None = None,
+    ) -> dict[str, SparklineSnapshot]:
+        """直连屏幕逐帧只读内存，切页时唤醒后台补齐该页。"""
+        with self._lock:
+            if symbols is None:
+                return dict(self._sparkline_lru)
+            if symbols != self._visible_spark_symbols:
+                self._visible_spark_symbols = symbols
+                if symbols:
+                    self._wake_event.set()
+            return {sym: self._sparkline_lru[sym] for sym in symbols if sym in self._sparkline_lru}
+
     def get_sparklines(
         self,
         symbols: Sequence[str] | None = None,
@@ -322,22 +356,27 @@ class MarketChartService:
         missing_in_mem: list[str] = []
 
         with self._lock:
+            revision = self._spark_revision_locked()
             for sym in normalized_list:
                 cached = self._sparkline_lru.get(sym)
                 if cached is not None:
-                    self._sparkline_lru.move_to_end(sym)
                     result[sym] = cached
                 else:
                     missing_in_mem.append(sym)
 
         if missing_in_mem:
             from_db = self._store.load_latest_sparklines(missing_in_mem, max_points=_SPARKLINE_MAX_POINTS)
+            for sym, spark in from_db.items():
+                chart = ChartSnapshot(sym, "", ChartPeriod.INTRADAY, spark.trading_date, spark.prev_close)
+                trades = self._portfolio_service.get_chart_trades(sym, spark.trading_date, spark.trading_date)
+                from_db[sym] = replace(spark, trade_markers=group_chart_trades(chart, trades))
             with self._lock:
-                for sym, spark in from_db.items():
-                    self._put_sparkline_lru_locked(sym, spark)
-                    result[sym] = spark
+                if revision == self._spark_revision_locked():
+                    for sym, spark in from_db.items():
+                        self._put_sparkline_lru_locked(sym, spark)
+            result.update(from_db)
 
-            if len(from_db) < len(missing_in_mem):
+            if len(from_db) < len(missing_in_mem) and threading.current_thread() is not self._warmer_thread:
                 self._wake_event.set()
 
         return result
@@ -384,7 +423,6 @@ class MarketChartService:
             merged_points = merge_live_quote_into_intraday(cached_points, quote, now_dt, meta.trading_date)
             prev_close = self._resolve_prev_close(meta.prev_close, quote, merged_points)
             fetched_str = datetime.fromtimestamp(meta.last_fetched_epoch, tz=CHINA_TZ).strftime("%H:%M:%S")
-            self._update_sparkline_from_points(symbol, meta.trading_date, prev_close, merged_points)
             return ChartSnapshot(
                 symbol=symbol,
                 name=stock_name,
@@ -419,7 +457,6 @@ class MarketChartService:
                     is_final=is_final,
                 )
             merged_points = merge_live_quote_into_intraday(remote.points, quote, now_dt, resolved_date)
-            self._update_sparkline_from_points(symbol, resolved_date, prev_close, merged_points)
             return ChartSnapshot(
                 symbol=symbol,
                 name=stock_name,
@@ -754,6 +791,10 @@ class MarketChartService:
         while not self._stop_event.is_set():
             self._wake_event.clear()
             try:
+                with self._lock:
+                    visible = self._visible_spark_symbols
+                if visible:
+                    self.get_sparklines(visible)
                 self.warm_sparklines_once()
             except Exception as exc:
                 _LOGGER.warning("后台 Sparkline 预热轮次异常: %s", str(exc))
@@ -799,25 +840,19 @@ class MarketChartService:
             while len(self._chart_lru) > _MAX_CHART_LRU_ENTRIES:
                 self._chart_lru.popitem(last=False)
 
-    def _update_sparkline_from_points(
-        self,
-        symbol: str,
-        trading_date: str,
-        prev_close: Decimal,
-        points: Sequence[IntradayPoint],
-    ) -> None:
-        """从完整分时点派生并缓存列表迷你分时快照。"""
-        if not points:
+    def _update_sparkline_from_chart(self, snapshot: ChartSnapshot) -> None:
+        """在行情加载线程内将分时曲线与成交标记一起发布给列表。"""
+        if not snapshot.intraday_points:
             return
-
         spark = SparklineSnapshot(
-            symbol=symbol,
-            trading_date=trading_date,
-            prev_close=prev_close,
-            points=_downsample_for_sparkline(points),
+            symbol=snapshot.symbol,
+            trading_date=snapshot.trading_date,
+            prev_close=snapshot.prev_close,
+            points=_downsample_for_sparkline(snapshot.intraday_points),
+            trade_markers=snapshot.trade_markers,
         )
         with self._lock:
-            self._put_sparkline_lru_locked(symbol, spark)
+            self._put_sparkline_lru_locked(snapshot.symbol, spark)
 
     def _put_sparkline_lru_locked(self, symbol: str, spark: SparklineSnapshot) -> None:
         """在持锁状态下写入有界内存 Sparkline LRU。"""

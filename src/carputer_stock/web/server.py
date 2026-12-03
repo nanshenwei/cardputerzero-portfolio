@@ -556,6 +556,7 @@ class WebApiRouter:
                 name=str(body.get("name", "")),
                 security_type_str=str(body.get("security_type", "")),
                 fee_override_raw=body.get("fee_override"),
+                execution_time=body.get("execution_time", ""),
             )
             if not result.ok or result.value is None:
                 return _json_response(

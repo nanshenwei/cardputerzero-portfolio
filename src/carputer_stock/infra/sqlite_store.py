@@ -29,6 +29,7 @@ from carputer_stock.domain.models import (
     TradeRecord,
     TradeSide,
     ZERO,
+    normalize_execution_time,
     to_decimal,
 )
 from carputer_stock.domain.symbol import SecurityType
@@ -338,14 +339,14 @@ class SqliteLedgerStore:
             page_size=clean_size,
         )
 
-    def count_existing_signatures(
+    def get_existing_signatures(
         self,
         ledger: PortfolioLedger,
         dates: set[str],
-    ) -> tuple[dict[tuple[str, str, str, int, str], int], dict[tuple[str, str, str], int]]:
-        """统计指定日期集合内数据库中已有成交与转账的签名频次（用于 OCR 流水查重）。"""
+    ) -> tuple[dict[tuple[str, str, str, int, str], list[str]], dict[tuple[str, str, str], int]]:
+        """返回指定日期内各成交签名的逐笔时刻列表，以及各银证转账签名的出现次数。"""
         _ = ledger
-        trade_counts: dict[tuple[str, str, str, int, str], int] = {}
+        trade_times: dict[tuple[str, str, str, int, str], list[str]] = {}
         transfer_counts: dict[tuple[str, str, str], int] = {}
 
         self._ensure_schema()
@@ -355,7 +356,7 @@ class SqliteLedgerStore:
             if sorted_dates:
                 placeholders = ",".join("?" for _ in sorted_dates)
                 trade_rows = conn.execute(
-                    f"SELECT trade_date, symbol, side, quantity, price FROM trades "
+                    f"SELECT trade_date, symbol, side, quantity, price, execution_time FROM trades "
                     f"WHERE trade_date IN ({placeholders})",
                     sorted_dates,
                 ).fetchall()
@@ -366,7 +367,7 @@ class SqliteLedgerStore:
                 ).fetchall()
             else:
                 trade_rows = conn.execute(
-                    "SELECT trade_date, symbol, side, quantity, price FROM trades"
+                    "SELECT trade_date, symbol, side, quantity, price, execution_time FROM trades"
                 ).fetchall()
                 transfer_rows = conn.execute(
                     "SELECT transfer_date, direction, amount FROM cash_transfers"
@@ -380,7 +381,7 @@ class SqliteLedgerStore:
                 int(row[3]),
                 Decimal(str(row[4])),
             )
-            trade_counts[sig] = trade_counts.get(sig, 0) + 1
+            trade_times.setdefault(sig, []).append(str(row[5]))
 
         for row in transfer_rows:
             sig = make_transfer_signature(
@@ -390,7 +391,7 @@ class SqliteLedgerStore:
             )
             transfer_counts[sig] = transfer_counts.get(sig, 0) + 1
 
-        return trade_counts, transfer_counts
+        return trade_times, transfer_counts
 
     def archive_cleared_positions(self, positions: Sequence[PositionRecord], cleared_date: str) -> None:
         """在跨日清理零股持仓时，将其成本价与累计已实现盈亏留档至 archived_positions 表。"""
@@ -519,6 +520,8 @@ class SqliteLedgerStore:
 
             # 完整校验候选数据库，失败时绝不触碰线上文件
             self._validate_db_file(tmp_path)
+            with self._connect(tmp_path) as candidate:
+                self._upgrade_trade_time(candidate)
             self._create_backup_snapshot()
 
             os.replace(tmp_path, self._db_path)
@@ -572,8 +575,9 @@ class SqliteLedgerStore:
             "price TEXT NOT NULL, "
             "fee_total TEXT NOT NULL, "
             "fee_is_estimated INTEGER NOT NULL DEFAULT 1, "
-            "timestamp TEXT NOT NULL)"
+            "timestamp TEXT NOT NULL, execution_time TEXT NOT NULL DEFAULT '')"
         )
+        self._upgrade_trade_time(conn)
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_trades_date_id ON trades(trade_date DESC, id DESC)"
         )
@@ -652,7 +656,7 @@ class SqliteLedgerStore:
         """向 trades 表插入单条成交记录。"""
         conn.execute(
             "INSERT INTO trades(trade_date, symbol, name, side, quantity, price, fee_total, "
-            "fee_is_estimated, timestamp) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "fee_is_estimated, timestamp, execution_time) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 trade.trade_date,
                 trade.symbol,
@@ -663,6 +667,7 @@ class SqliteLedgerStore:
                 str(trade.fee_total),
                 1 if trade.fee_is_estimated else 0,
                 trade.timestamp,
+                trade.execution_time,
             ),
         )
 
@@ -685,6 +690,7 @@ class SqliteLedgerStore:
         self._validate_db_file(path)
         with self._connect(path) as conn:
             conn.execute("PRAGMA journal_mode=WAL")
+            self._upgrade_trade_time(conn)
             row = conn.execute("SELECT value FROM meta WHERE key = 'ledger_state_json'").fetchone()
             if row is None:
                 raise ValueError("SQLite 账本缺少 ledger_state_json 状态记录")
@@ -732,11 +738,43 @@ class SqliteLedgerStore:
             self._fetch_all_trades(conn)
             self._fetch_all_transfers(conn)
 
+    @staticmethod
+    def _trade_columns(conn: sqlite3.Connection) -> str:
+        """验证旧备份时以空时刻投影读取，不改动待验证的数据库。"""
+        has_time = any(row[1] == "execution_time" for row in conn.execute("PRAGMA table_info(trades)"))
+        time_column = "execution_time" if has_time else "''"
+        return "trade_date,symbol,name,side,quantity,price,fee_total,fee_is_estimated,timestamp," + time_column
+
+    @staticmethod
+    def _upgrade_trade_time(conn: sqlite3.Connection) -> None:
+        """原子追加可选时刻；旧流水留空，同时打开旧账本时在写锁内再次确认。"""
+        if any(row[1] == "execution_time" for row in conn.execute("PRAGMA table_info(trades)")):
+            return
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if not any(row[1] == "execution_time" for row in conn.execute("PRAGMA table_info(trades)")):
+                conn.execute("ALTER TABLE trades ADD COLUMN execution_time TEXT NOT NULL DEFAULT ''")
+            conn.commit()
+        except sqlite3.OperationalError as exc:
+            conn.rollback()
+            raise RuntimeError("账本成交时间字段升级失败，保留原账本") from exc
+
+    def get_chart_trades(
+        self, ledger: PortfolioLedger, symbol: str, first_day: str, last_day: str,
+    ) -> list[TradeRecord]:
+        """按证券索引和图表日期查询，只读取本次图表需要的成交流水。"""
+        with self._connect(self._db_path) as conn:
+            rows = conn.execute(
+                f"SELECT {self._trade_columns(conn)} FROM trades "
+                "WHERE symbol=? AND trade_date BETWEEN ? AND ? ORDER BY trade_date,id",
+                (symbol, first_day, last_day),
+            )
+            return [self._row_to_trade(row) for row in rows]
+
     def _fetch_trades_for_date(self, conn: sqlite3.Connection, trading_date: str) -> list[TradeRecord]:
         """读取指定交易日的当日买卖成交记录。"""
         rows = conn.execute(
-            "SELECT trade_date, symbol, name, side, quantity, price, fee_total, fee_is_estimated, timestamp "
-            "FROM trades WHERE trade_date = ? ORDER BY id ASC",
+            f"SELECT {self._trade_columns(conn)} FROM trades WHERE trade_date = ? ORDER BY id ASC",
             (trading_date,),
         ).fetchall()
         return [self._row_to_trade(row) for row in rows]
@@ -744,8 +782,7 @@ class SqliteLedgerStore:
     def _fetch_all_trades(self, conn: sqlite3.Connection) -> list[TradeRecord]:
         """按插入顺序读取全部买卖成交记录。"""
         rows = conn.execute(
-            "SELECT trade_date, symbol, name, side, quantity, price, fee_total, fee_is_estimated, timestamp "
-            "FROM trades ORDER BY id ASC"
+            f"SELECT {self._trade_columns(conn)} FROM trades ORDER BY id ASC"
         ).fetchall()
         return [self._row_to_trade(row) for row in rows]
 
@@ -775,6 +812,7 @@ class SqliteLedgerStore:
             fee_is_estimated=bool(row[7]),
             timestamp=str(row[8]),
             name=str(row[2]),
+            execution_time=normalize_execution_time(row[9]),
         )
 
     def _row_to_transfer(self, row: tuple[object, ...]) -> CashTransferRecord:
