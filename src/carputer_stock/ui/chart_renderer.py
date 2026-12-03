@@ -476,6 +476,12 @@ def _intraday_time_label(slot: int, start_edge: bool) -> str:
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
+def _price_tag_overlaps_tick(tick_y: int, label: str, font: object, tag_y: int) -> bool:
+    """按实际字形判断刻度是否与中心位于 tag_y 的 13px 色块相交。"""
+    _, top, _, bottom = font.getbbox(label)
+    return tick_y - 5 + top <= tag_y + 6 and tick_y - 5 + bottom > tag_y - 6
+
+
 def _draw_intraday_grid(
     draw: object,
     low: Decimal,
@@ -485,6 +491,7 @@ def _draw_intraday_grid(
     theme: ThemePalette,
     font: object,
     is_pixel: bool,
+    last_price: Decimal | None = None,
 ) -> tuple[int, list[tuple[Decimal, int]]]:
     """绘制横向网格与左轴百分比，并返回绘图区左沿和右侧价格轴共用的价位与像素坐标。"""
     left, _, right, _ = _CHART_BOX
@@ -507,9 +514,19 @@ def _draw_intraday_grid(
 
     if percent_labels:
         label_right = 2 + max(measure_width(draw, label, font) for _, label, _ in percent_labels)
+        if last_price is not None:
+            marker_label = format_percent((last_price - prev_close) / prev_close, signed=True)
+            label_right = max(label_right, measure_width(draw, marker_label, font) + 4)
+            marker_y = price_y(last_price)
         left = label_right + 4
         for y, label, change in percent_labels:
+            if last_price is not None and _price_tag_overlaps_tick(y, label, font, marker_y):
+                continue
             draw_right_aligned(draw, label_right, y - 5, label, direction_rgb(change, theme), font, is_pixel=is_pixel)
+        if last_price is not None:
+            marker_box = (0, marker_y - 6, left - 2, marker_y + 6)
+            draw_pill(draw, marker_box, fill=direction_rgb(last_price - prev_close, theme), is_pixel=is_pixel)
+            draw_centered_text(draw, marker_box, marker_label, theme.bg_rgb, font, is_pixel=is_pixel)
 
     for price, y in ticks:
         grid_color = theme.faint_rgb if price == prev_close else theme.border_rgb
@@ -582,7 +599,7 @@ def _draw_intraday_plot(
         return x0 + round((slot - window_start) * chart_w / viewport.minutes)
 
     x0, grid_ticks = _draw_intraday_grid(
-        draw, lo_val, hi_val, chart.prev_close, _to_y, theme, fonts["num_tiny"], is_pixel,
+        draw, lo_val, hi_val, chart.prev_close, _to_y, theme, fonts["num_tiny"], is_pixel, last_price,
     )
     chart_w = max(1, x1 - x0)
     lunch_slot = A_SHARE_INTRADAY_MAX_SLOT // 2
@@ -835,11 +852,8 @@ def _draw_right_price_axis(
     for price, y in ticks:
         label = format_price(price, is_etf)
         label_top = y - 5 if grid_ticks is not None else max(y0 - 4, y - 5)
-        if grid_ticks is not None:
-            # 现价色块始终与虚线同高；整项跳过碰到色块的刻度，以免留下半个数字。
-            _, glyph_top, _, glyph_bottom = price_font.getbbox(label)
-            if label_top + glyph_top <= tag_box[3] and label_top + glyph_bottom > tag_top:
-                continue
+        if grid_ticks is not None and _price_tag_overlaps_tick(y, label, price_font, last_y):
+            continue
         draw_text(
             draw, (axis_x, label_top), label,
             fill=theme.muted_rgb, font=price_font, is_pixel=is_pixel,

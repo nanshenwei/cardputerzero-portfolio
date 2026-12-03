@@ -906,6 +906,7 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
         font.getbbox.return_value = (0, 0, 35, 10)
         with (
             patch("carputer_stock.ui.chart_renderer._draw_right_price_axis") as axis,
+            patch("carputer_stock.ui.chart_renderer.draw_centered_text") as percent_marker,
             patch("carputer_stock.ui.chart_renderer.draw_right_aligned") as tick_labels,
         ):
             for show_ma, expected_high in ((True, Decimal("14.2")), (False, Decimal("11.05"))):
@@ -914,10 +915,17 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
                     Mock(), 320, chart, False, show_ma, None, CN_THEME, {"num_tiny": font}, True, IntradayViewport(4),
                 )
                 self.assertEqual(label, "13:00-13:15")
+                _, top, _, bottom = percent_marker.call_args.args[1]
+                self.assertEqual((top + bottom) / 2, axis.call_args.kwargs["last_y"])
+                self.assertEqual(percent_marker.call_args.args[2], "-45.00%")
                 self.assertEqual(axis.call_args.kwargs["hi_val"], expected_high)
                 expected_percent = (expected_high / chart.prev_close - 1) * 100
                 labels = [call.args[3] for call in tick_labels.call_args_list]
-                self.assertIn(f"{expected_percent:+.2f}%", labels)
+                if show_ma:
+                    self.assertIn(f"{expected_percent:+.2f}%", labels)
+                else:
+                    # 关闭均线后当前价贴近纵轴上限，色块覆盖相撞的百分比刻度。
+                    self.assertNotIn(f"{expected_percent:+.2f}%", labels)
                 self.assertNotIn("0%", labels)
 
     def test_intraday_percent_axis_prioritizes_zero_and_requires_prev_close(self) -> None:
