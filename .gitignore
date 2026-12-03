@@ -20,6 +20,7 @@ data/
 logs/
 config/local.json
 config/local.json.tmp
+config/local.json.*.tmp
 *.bak
 
 # Machine-local engineering guidelines

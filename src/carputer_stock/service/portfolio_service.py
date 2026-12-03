@@ -16,7 +16,7 @@ import json
 import threading
 import time
 
-from carputer_stock.config import OcrConfig, save_ocr_config
+from carputer_stock.config import OcrConfig, ocr_service_origin, save_ocr_config
 from carputer_stock.domain.calculator import (
     add_watchlist_items,
     add_watchlist_items_to_groups,
@@ -673,11 +673,14 @@ class PortfolioService:
         if timeout_val < 5.0 or timeout_val > 120.0:
             return Result.failure("INVALID_OCR_CONFIG", "OCR 超时须在 5~120 秒之间")
 
-        if endpoint_url and not endpoint_url.startswith(("http://", "https://")):
-            return Result.failure("INVALID_OCR_CONFIG", "接口地址必须以 http:// 或 https:// 开头")
+        origin = ocr_service_origin(endpoint_url)
+        if endpoint_url and origin is None:
+            return Result.failure("INVALID_OCR_CONFIG", "请填写带主机名的 HTTP(S) 地址，密钥请填在 API Key 栏")
 
         with self._lock:
-            resolved_key = raw_api_key if raw_api_key else self._ocr_config.api_key
+            resolved_key = raw_api_key if origin is not None else ""
+            if not resolved_key and origin is not None and origin == ocr_service_origin(self._ocr_config.endpoint_url):
+                resolved_key = self._ocr_config.api_key
             new_config = OcrConfig(
                 endpoint_url=endpoint_url,
                 api_key=resolved_key,
@@ -695,7 +698,7 @@ class PortfolioService:
             self._ocr_provider = OpenAICompatibleVisionOcrProvider(new_config) if new_config.is_configured else None
             public_view = new_config.to_public_dict()
 
-        _LOGGER.info("已更新 AI 视觉配置: endpoint=%s model=%s", endpoint_url or "(已清空)", model)
+        _LOGGER.info("已更新 AI 视觉配置，端点已配置=%s", new_config.is_configured)
         return Result.success(public_view)
 
     def apply_trade_batch(

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 import json
 import os
+import tempfile
+from urllib.parse import urlsplit
 
 
 DEFAULT_WEB_HOST = "0.0.0.0"
@@ -24,6 +26,20 @@ DEFAULT_DISPLAY_WIDTH = 320
 DEFAULT_DISPLAY_HEIGHT = 170
 DEFAULT_FRAMEBUFFER_PATH = "/dev/fb0"
 DEFAULT_UI_FPS = 5.0
+
+
+def ocr_service_origin(endpoint: str) -> tuple[str, str, int] | None:
+    """返回决定 OCR 密钥归属的协议、主机和有效端口；空值和无效地址不拥有密钥。"""
+    try:
+        parsed = urlsplit(endpoint)
+        if parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.username is not None:
+            return None
+        port = parsed.port
+        if port is None:
+            port = 443 if parsed.scheme == "https" else 80
+        return parsed.scheme, parsed.hostname, port
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -43,14 +59,7 @@ class OcrConfig:
 
     def masked_api_key(self) -> str:
         """返回脱敏后的 API Key 展示文本，避免前端回显明文密钥。"""
-        key = self.api_key.strip()
-        if not key:
-            return ""
-
-        if len(key) <= 8:
-            return "****"
-
-        return f"{key[:4]}****{key[-4:]}"
+        return "****" if self.api_key.strip() else ""
 
     def to_public_dict(self) -> dict[str, object]:
         """导出不含明文密钥的展示字典，供 Web 设置页回显。"""
@@ -265,11 +274,14 @@ def save_ocr_config(config_path: Path, ocr_config: OcrConfig) -> None:
     }
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = config_path.with_suffix(".json.tmp")
     payload = json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
-    with open(tmp_path, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(payload)
-        handle.flush()
-        os.fsync(handle.fileno())
-
-    os.replace(tmp_path, config_path)
+    fd, tmp_name = tempfile.mkstemp(prefix=config_path.name + ".", suffix=".tmp", dir=config_path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, config_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)

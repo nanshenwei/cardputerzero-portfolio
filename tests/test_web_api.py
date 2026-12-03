@@ -9,10 +9,13 @@ from decimal import Decimal
 from pathlib import Path
 import base64
 import json
+import os
 import re
+import stat
 import tempfile
 import unittest
 
+from carputer_stock.config import load_app_config
 from carputer_stock.domain.market_hours import CHINA_TZ
 from carputer_stock.domain.models import ChartPeriod, IntradayPoint, KlineBar
 from carputer_stock.infra.chart_provider import ChartProvider, IntradaySeriesResult, KlineSeriesResult
@@ -75,6 +78,29 @@ class TestWebApiIntegration(unittest.TestCase):
 
         response = self._router.dispatch(method, path, headers, body)
         return int(response.status), json.loads(response.body.decode("utf-8"))
+
+    def test_ocr_key_belongs_to_endpoint_origin(self) -> None:
+        def save(endpoint, key=""):
+            status, result = self._call_json(
+                "POST", "/api/ocr-config", {"endpoint_url": endpoint, "api_key": key}, pin="2468",
+            )
+            self.assertEqual(status, 200)
+            return result["ocr"]
+
+        saved = save("https://model.example/v1", "unit-test-credential")
+        self.assertEqual(saved["api_key_masked"], "****")
+        self.assertNotIn("unit-test-credential", json.dumps(saved))
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(self._config_path.stat().st_mode), 0o600)
+        self.assertTrue(save("https://MODEL.example:443/v2")["has_api_key"])
+        self.assertEqual(load_app_config(self._config_path).ocr.api_key, "unit-test-credential")
+        for changed in ("https://other.example/v1", "https://model.example:8443/v1", "http://model.example/v1", ""):
+            with self.subTest(endpoint=changed):
+                save("https://model.example/v1", "unit-test-credential")
+                self.assertFalse(save(changed)["has_api_key"])
+                self.assertEqual(load_app_config(self._config_path).ocr.api_key, "")
+        self.assertTrue(save("https://other.example/v1", "replacement")["has_api_key"])
+        self.assertEqual(load_app_config(self._config_path).ocr.api_key, "replacement")
 
     def test_end_to_end_pin_trade_calibrate_import_export(self) -> None:
         # 1. 首页 HTML 与只读健康检查（确保批量流水默认采用安全的追加模式，防误清空原账本）

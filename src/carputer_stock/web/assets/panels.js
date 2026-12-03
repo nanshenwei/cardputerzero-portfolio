@@ -1243,7 +1243,7 @@ async function loadOcrConfig() {
   document.getElementById("oTimeout").value = ocr.timeout_seconds || 30;
   document.getElementById("oApiKey").value = "";
   document.getElementById("oApiKey").placeholder = ocr.has_api_key
-    ? `已保存(${ocr.api_key_masked})，留空不变`
+    ? "已保存，同一服务可留空"
     : "填写 API Key";
   const hint = document.getElementById("ocrStatusHint");
   if (hint) {

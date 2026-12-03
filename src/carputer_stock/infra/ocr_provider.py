@@ -18,7 +18,7 @@ import re
 import urllib.error
 import urllib.request
 
-from carputer_stock.config import OcrConfig
+from carputer_stock.config import OcrConfig, ocr_service_origin
 from carputer_stock.domain.models import PortfolioLedger, ZERO, normalize_execution_time, to_decimal
 from carputer_stock.domain.symbol import infer_security_type, normalize_symbol
 
@@ -358,6 +358,16 @@ def parse_watchlist_ocr_json_payload(raw_text: str) -> OcrWatchlistDraft:
     return OcrWatchlistDraft(items=tuple(cleaned_items), warnings=tuple(warnings))
 
 
+class _OcrRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """只接受同源跳转，避免把认证头或持仓截图转发到其他服务。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        origin = ocr_service_origin(req.full_url)
+        if origin is None or ocr_service_origin(newurl) != origin:
+            raise urllib.error.HTTPError(req.full_url, code, "OCR 服务跨源重定向", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class OpenAICompatibleVisionOcrProvider(OcrProvider):
     """基于 OpenAI Chat Completions 视觉协议（支持 OpenRouter 及自定义兼容端点）的适配器。"""
 
@@ -440,11 +450,12 @@ class OpenAICompatibleVisionOcrProvider(OcrProvider):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self._config.timeout_seconds) as response:
+            opener = urllib.request.build_opener(_OcrRedirectHandler())
+            with opener.open(request, timeout=self._config.timeout_seconds) as response:
                 response_bytes = response.read()
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")[:200]
-            raise RuntimeError(f"AI 视觉接口返回 HTTP {exc.code}: {err_body}") from exc
+            exc.close()
+            raise RuntimeError(f"AI 视觉接口返回 HTTP {exc.code}，请核对服务地址、认证和模型设置") from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise RuntimeError(f"AI 视觉接口调用失败: {exc}") from exc
 
