@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>carputerStock 宽屏实时盯盘终端</title>
+  <title>carputerStock</title>
   <link rel="stylesheet" href="/assets/styles.css" />
 </head>
 <body>
@@ -11,7 +11,7 @@
   <header class="hud-bar">
     <div class="hud-brand-group">
       <button class="hud-collapse-btn" type="button" title="折叠/展开侧栏" onclick="toggleSidebarCollapse()">☰</button>
-      <span class="brand-logo"><span class="pixel-led" aria-hidden="true"></span>carputerStock</span>
+      <span class="brand-logo"><span id="linkLed" class="link-led is-idle" title="正在连接 CardputerZero..." aria-label="服务器通信状态"></span>carputerStock</span>
       <span id="sessionBadge" class="badge">加载中</span>
       <span id="healthBadge" class="badge">-</span>
     </div>

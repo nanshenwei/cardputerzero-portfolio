@@ -105,8 +105,53 @@ body {
   background-size: 8px 8px;
 }
 
-.pixel-led {
-  display: none;
+.link-led {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  border-radius: 50%;
+  vertical-align: 1px;
+  background: var(--faint);
+  transition: background-color 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
+}
+
+.link-led.is-idle {
+  background: var(--faint);
+  opacity: 0.6;
+}
+
+.link-led.is-requesting {
+  background: var(--accent);
+  opacity: 1;
+  box-shadow: 0 0 6px var(--accent);
+}
+
+.link-led.is-ok {
+  background: var(--down);
+  opacity: 0.72;
+  box-shadow: 0 0 4px rgba(34, 197, 94, 0.45);
+}
+
+.link-led.is-error {
+  background: var(--up);
+  opacity: 1;
+  box-shadow: 0 0 7px var(--up);
+}
+
+@keyframes ledRxFlash {
+  0% {
+    opacity: 1;
+    box-shadow: 0 0 10px var(--down), 0 0 2px #ffffff;
+  }
+  100% {
+    opacity: 0.72;
+    box-shadow: 0 0 4px rgba(34, 197, 94, 0.45);
+  }
+}
+
+.link-led.is-rx {
+  animation: ledRxFlash 0.36s ease-out 1;
 }
 
 .nav-icon svg {
@@ -115,20 +160,34 @@ body {
 
 /* ================= 真·点阵像素终端视觉增强（仅 pixel 模式激活） ================= */
 
-@keyframes pixelBlink {
-  0%, 49% { opacity: 1; }
-  50%, 100% { opacity: 0.25; }
+@keyframes pixelLedRxFlash {
+  0%, 45% {
+    opacity: 1;
+    filter: brightness(1.45);
+  }
+  46%, 100% {
+    opacity: 0.72;
+    filter: brightness(1);
+  }
 }
 
-[data-web-theme="pixel"] .pixel-led {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
+[data-web-theme="pixel"] .link-led {
+  border-radius: 0;
   margin-right: 7px;
-  background: var(--down);
   box-shadow: 0 0 0 2px #051b10, 2px 2px 0 #000000;
-  vertical-align: 1px;
-  animation: pixelBlink 1.2s steps(2, end) infinite;
+  transition: none;
+}
+
+[data-web-theme="pixel"] .link-led.is-requesting {
+  box-shadow: 0 0 0 2px #072230, 2px 2px 0 #000000;
+}
+
+[data-web-theme="pixel"] .link-led.is-error {
+  box-shadow: 0 0 0 2px #2b070e, 2px 2px 0 #000000;
+}
+
+[data-web-theme="pixel"] .link-led.is-rx {
+  animation: pixelLedRxFlash 0.36s steps(2, end) 1;
 }
 
 [data-web-theme="pixel"] .hud-bar {
@@ -162,8 +221,8 @@ body {
 }
 
 [data-web-theme="pixel"] .hud-ratio-bar {
-  width: 68px;
-  height: 10px;
+  width: 72px;
+  height: 12px;
   background: #04070d;
   border: 2px solid var(--border-strong);
   padding: 1px;
@@ -171,6 +230,7 @@ body {
 }
 
 [data-web-theme="pixel"] .hud-ratio-fill {
+  display: block;
   background: repeating-linear-gradient(
     90deg,
     var(--accent) 0px,
@@ -446,6 +506,7 @@ table,
 }
 
 .hud-ratio-fill {
+  display: block;
   height: 100%;
   background: var(--accent);
   width: 0%;

@@ -254,6 +254,9 @@ function renderTopHud(data) {
   if (posBar) {
     const pct = Math.max(0, Math.min(100, Number(data.position_ratio || 0) * 100));
     posBar.style.width = `${pct.toFixed(1)}%`;
+    if (posBar.parentElement) {
+      posBar.parentElement.title = `实时仓位 ${pct.toFixed(2)}%`;
+    }
   }
 
   const hEl = document.getElementById("holdPnl");
@@ -629,12 +632,86 @@ function addModalSymbolToMonitor() {
   }
 }
 
+/* ================= 服务器通信状态指示灯 ================= */
+
+const linkLedState = {
+  lastOkTimeStr: "",
+  lastLatencyMs: null,
+  consecutiveErrors: 0,
+  rxPulseTimer: null,
+};
+
+function formatLocalClockNow() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+}
+
+function updateLinkLed(status, detail) {
+  const el = document.getElementById("linkLed");
+  if (!el) {
+    return;
+  }
+  const info = detail || {};
+  el.classList.remove("is-idle", "is-requesting", "is-ok", "is-error", "is-rx");
+
+  if (status === "requesting") {
+    el.classList.add("is-requesting");
+    el.title = linkLedState.lastOkTimeStr
+      ? `正在请求 CardputerZero...（上次回复 ${linkLedState.lastOkTimeStr}）`
+      : "正在请求 CardputerZero...";
+    return;
+  }
+
+  if (status === "ok") {
+    linkLedState.consecutiveErrors = 0;
+    linkLedState.lastOkTimeStr = formatLocalClockNow();
+    linkLedState.lastLatencyMs = typeof info.rtt === "number" ? info.rtt : null;
+    el.classList.add("is-ok");
+    const rttText = linkLedState.lastLatencyMs !== null ? ` (${linkLedState.lastLatencyMs}ms)` : "";
+    const genText = info.generatedAt ? ` · 快照 ${String(info.generatedAt).slice(11, 19)}` : "";
+    el.title = `已连接 CardputerZero · 最近回复 ${linkLedState.lastOkTimeStr}${rttText}${genText}`;
+
+    // 触发单次收包闪亮脉冲（仅在真实收到回复时触发，非循环动画）
+    void el.offsetWidth;
+    el.classList.add("is-rx");
+    if (linkLedState.rxPulseTimer) {
+      clearTimeout(linkLedState.rxPulseTimer);
+    }
+    linkLedState.rxPulseTimer = setTimeout(() => {
+      el.classList.remove("is-rx");
+      linkLedState.rxPulseTimer = null;
+    }, 380);
+    return;
+  }
+
+  if (status === "error") {
+    linkLedState.consecutiveErrors += 1;
+    el.classList.add("is-error");
+    const reason = info.error || "网络不可达";
+    const lastText = linkLedState.lastOkTimeStr ? ` · 上次成功 ${linkLedState.lastOkTimeStr}` : "";
+    el.title = `CardputerZero 通信异常（${reason}，连续失败 ${linkLedState.consecutiveErrors} 次）${lastText}`;
+    return;
+  }
+
+  el.classList.add("is-idle");
+  el.title = "正在连接 CardputerZero...";
+}
+
 /* ================= 数据加载、十字光标绑定与全局快捷键 ================= */
 
 async function loadSnapshot() {
+  const startedAt = performance.now();
+  updateLinkLed("requesting");
   try {
     const res = await fetch("/api/snapshot");
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
     const data = await res.json();
+    const rtt = Math.max(0, Math.round(performance.now() - startedAt));
+    updateLinkLed("ok", { rtt, generatedAt: data.generated_at });
+
     latestSnapshot = data;
     renderTopHud(data);
     renderPositionsView();
@@ -663,7 +740,7 @@ async function loadSnapshot() {
       }
     }
   } catch (err) {
-    // 轮询偶发失败等待下周期恢复
+    updateLinkLed("error", { error: err && err.message ? err.message : "网络不可达" });
   }
 }
 
@@ -738,7 +815,16 @@ async function loadHealth() {
 }
 
 async function triggerRefresh() {
-  await fetch("/api/refresh", { method: "POST", headers: authHeaders() });
+  updateLinkLed("requesting");
+  try {
+    const res = await fetch("/api/refresh", { method: "POST", headers: authHeaders() });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+  } catch (err) {
+    updateLinkLed("error", { error: err && err.message ? err.message : "刷新请求失败" });
+    return;
+  }
   setTimeout(() => {
     loadSnapshot();
     loadSparklines();
