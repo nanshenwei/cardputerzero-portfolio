@@ -86,9 +86,12 @@ class TestWebApiIntegration(unittest.TestCase):
         reset_opt_pos = home_html.find('<option value="true">清空原持仓与历史')
         self.assertGreater(append_opt_pos, 0)
         self.assertGreater(reset_opt_pos, append_opt_pos)
-        self.assertIn("window.confirm(warnText)", home_html)
         self.assertIn('id="ocrPasteZone"', home_html)
-        self.assertIn("handleOcrPaste", home_html)
+        panels_resp = self._router.dispatch("GET", "/assets/panels.js", {})
+        self.assertEqual(int(panels_resp.status), 200)
+        panels_js = panels_resp.body.decode("utf-8")
+        self.assertIn("window.confirm(warnText)", panels_js)
+        self.assertIn("handleOcrPaste", panels_js)
 
         status, health = self._call_json("GET", "/api/health")
         self.assertEqual(status, 200)
@@ -710,8 +713,12 @@ class TestSqliteWebApiAndOcrDedup(unittest.TestCase):
             ext_cdn = re.findall(r"<(?:script|link)\b[^>]+(?:src|href)\s*=\s*['\"]https?://", html, re.IGNORECASE)
             self.assertEqual(ext_cdn, [])
 
-            # 确认走势图模态框、8 个周期按钮、Canvas、估值网格与缓存控件均存在
+            # 确认宽屏 HUD、监控墙、行内 Sparkline、8 周期按钮、双风格与缓存控件均存在
             for token in (
+                'class="hud-bar"',
+                'id="ws-monitor"',
+                'id="monGrid"',
+                'id="inspectorChartCanvas"',
                 'id="chartModalBackdrop"',
                 'id="stockChartCanvas"',
                 'id="chartValGrid"',
@@ -723,6 +730,7 @@ class TestSqliteWebApiAndOcrDedup(unittest.TestCase):
                 'data-period="1D"',
                 'data-period="1W"',
                 'data-period="1M"',
+                'id="webThemeBtn"',
                 'id="sUiStyle"',
                 'id="sChartDefaultPeriod"',
                 'id="sChartShowMa"',
@@ -730,10 +738,28 @@ class TestSqliteWebApiAndOcrDedup(unittest.TestCase):
                 'id="mcDbSize"',
                 "clearMarketCache()",
                 "PE动 / PB",
-                "drawIntradayCanvas",
-                "drawKlineCanvas",
+                '/assets/styles.css',
+                '/assets/charts.js',
+                '/assets/monitor.js',
+                '/assets/panels.js',
+                '/assets/app.js',
             ):
                 self.assertIn(token, html)
+
+            # 验证全部模块化静态资源路由 200 返回与关键绘制/监控函数存在
+            for asset_name, expected_mime, expected_token in (
+                ("styles.css", "text/css", '[data-web-theme="pixel"]'),
+                ("charts.js", "application/javascript", "drawSparklineCanvas"),
+                ("charts.js", "application/javascript", "drawIntradayCanvas"),
+                ("charts.js", "application/javascript", "drawKlineCanvas"),
+                ("monitor.js", "application/javascript", "renderMonitorWall"),
+                ("panels.js", "application/javascript", "renderPositionsView"),
+                ("app.js", "application/javascript", "switchWorkspace"),
+            ):
+                asset_resp = router.dispatch("GET", f"/assets/{asset_name}", {})
+                self.assertEqual(int(asset_resp.status), 200)
+                self.assertIn(expected_mime, asset_resp.content_type)
+                self.assertIn(expected_token, asset_resp.body.decode("utf-8"))
 
             # 验证 /api/settings 热更新 ui_style 与图表配置并持久化到 /api/ledger
             status, updated = _call(
@@ -782,6 +808,75 @@ class TestSqliteWebApiAndOcrDedup(unittest.TestCase):
             status, cleared = _call("POST", "/api/market-cache/clear", {}, pin="2468")
             self.assertEqual(status, 200)
             self.assertEqual(cleared["stats"]["kline_bar_count"], 0)
+
+            # 验证 Phase 6.1 服务端监控墙配置读写、PIN 保护、自定义标的自动跟踪及批量图表接口
+            status, mon_get = _call("GET", "/api/monitor-config")
+            self.assertEqual(status, 200)
+            self.assertEqual(mon_get["monitor_config"]["web_theme"], "terminal")
+            self.assertGreaterEqual(len(mon_get["monitor_config"]["presets"]), 2)
+
+            new_mon_payload = {
+                "web_theme": "pixel",
+                "active_preset_id": "wall_21_9",
+                "presets": [
+                    {
+                        "preset_id": "wall_21_9",
+                        "name": "21:9 核心盯盘",
+                        "source_mode": "custom",
+                        "rows": 3,
+                        "cols": 4,
+                        "default_period": "intraday",
+                        "show_ma": True,
+                        "show_cost_line": True,
+                        "tiles": [
+                            {"symbol": "600519", "period": ""},
+                            {"symbol": "510300", "period": "1D"},
+                        ],
+                    }
+                ],
+            }
+            status, mon_denied = _call("POST", "/api/monitor-config", new_mon_payload, pin="0000")
+            self.assertEqual(status, 401)
+            self.assertEqual(mon_denied["error_code"], "UNAUTHORIZED")
+
+            status, mon_saved = _call("POST", "/api/monitor-config", new_mon_payload, pin="2468")
+            self.assertEqual(status, 200)
+            self.assertEqual(mon_saved["monitor_config"]["web_theme"], "pixel")
+            self.assertEqual(mon_saved["monitor_config"]["presets"][0]["cols"], 4)
+            self.assertIn("sh600519", service.get_tracked_symbols())
+            self.assertIn("sh510300", service.get_tracked_symbols())
+
+            # 越界列数应被防御性拒绝
+            bad_cols = {
+                "presets": [
+                    {
+                        "preset_id": "bad",
+                        "name": "越界",
+                        "source_mode": "positions",
+                        "rows": 2,
+                        "cols": 9,
+                    }
+                ]
+            }
+            status, mon_bad = _call("POST", "/api/monitor-config", bad_cols, pin="2468")
+            self.assertEqual(status, 400)
+            self.assertEqual(mon_bad["error_code"], "INVALID_MONITOR_CONFIG")
+
+            # 重新加载 SQLite 验证持久化跨重启生效
+            reloaded_service = PortfolioService(store=store, metrics=metrics, clock=lambda: fixed_now)
+            reloaded_cfg = reloaded_service.get_web_monitor_config()
+            self.assertEqual(reloaded_cfg.web_theme, "pixel")
+            self.assertEqual(reloaded_cfg.active_preset_id, "wall_21_9")
+            self.assertEqual(reloaded_cfg.presets[0].tiles[1].period, "1D")
+
+            # 批量图表接口（混合周期）与静态资源路径穿越拦截
+            status, batch_res = _call("GET", "/api/charts/batch?items=600519:intraday,510300:1D")
+            self.assertEqual(status, 200)
+            self.assertIn("sh600519:intraday", batch_res["items"])
+            self.assertIn("sh510300:1D", batch_res["items"])
+
+            traversal_resp = router.dispatch("GET", "/assets/../../etc/passwd", {})
+            self.assertEqual(int(traversal_resp.status), 404)
 
 
 if __name__ == "__main__":

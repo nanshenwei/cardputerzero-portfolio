@@ -1,0 +1,885 @@
+/* carputerStock 宽屏终端主控制器（常驻资金 HUD + 工作区切换 + 右侧联动大图 + 模态框 + 全局轮询） */
+
+let privacyMode = false;
+let latestSnapshot = null;
+let latestLedger = null;
+let latestSparklines = {};
+let activeWorkspace = "dashboard";
+let posSort = { key: "weight_ratio", type: "num", dir: -1 };
+let wlSort = { key: "change_percent", type: "num", dir: -1 };
+let clearedSort = { key: "last_sell_date", type: "text", dir: -1 };
+
+const inspectorState = {
+  symbol: "",
+  period: "intraday",
+  showMa: true,
+  showCost: true,
+  data: null,
+  hoverIdx: -1,
+  renderMeta: null,
+  reqSeq: 0,
+  hasInit: false,
+};
+
+const modalChartState = {
+  open: false,
+  symbol: "",
+  period: "intraday",
+  showMa: true,
+  showCost: true,
+  data: null,
+  hoverIdx: -1,
+  renderMeta: null,
+  reqSeq: 0,
+};
+
+function authHeaders() {
+  const pinEl = document.getElementById("pinInput");
+  const pin = pinEl ? pinEl.value.trim() : "";
+  const headers = { "Content-Type": "application/json" };
+  if (pin) {
+    headers["X-Write-Pin"] = pin;
+  }
+  return headers;
+}
+
+function fmtMoney(v, signed) {
+  if (privacyMode) {
+    return "****";
+  }
+  const n = Number(v || 0);
+  const absStr = Math.abs(n).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (signed) {
+    return (n > 0 ? "+" : n < 0 ? "-" : "") + absStr;
+  }
+  return (n < 0 ? "-" : "") + absStr;
+}
+
+function fmtQty(v, suffix) {
+  if (privacyMode) {
+    return "****";
+  }
+  const n = Number(v || 0);
+  if (n <= 0) {
+    return "-";
+  }
+  return String(n) + (suffix || "");
+}
+
+function fmtPct(v, signed) {
+  const n = Number(v || 0) * 100;
+  const prefix = signed && n > 0 ? "+" : "";
+  return prefix + n.toFixed(2) + "%";
+}
+
+function dirClass(v) {
+  const n = Number(v || 0);
+  return n > 0 ? "up" : n < 0 ? "down" : "";
+}
+
+function setMsg(id, text, isErr) {
+  const el = document.getElementById(id);
+  if (!el) {
+    return;
+  }
+  el.textContent = text;
+  el.className = "msg " + (isErr ? "err" : "ok");
+}
+
+function isWebPixelTheme() {
+  return document.documentElement.getAttribute("data-web-theme") === "pixel";
+}
+
+function applyWebThemeDom(themeName) {
+  const clean = themeName === "pixel" ? "pixel" : "terminal";
+  document.documentElement.setAttribute("data-web-theme", clean);
+  const btn = document.getElementById("webThemeBtn");
+  if (btn) {
+    btn.textContent = clean === "pixel" ? "像素风" : "终端风";
+    btn.classList.toggle("active", clean === "pixel");
+  }
+  redrawVisibleSparklines();
+  if (inspectorState.data) {
+    drawInspectorChart();
+  }
+  if (modalChartState.open && modalChartState.data) {
+    drawModalChart();
+  }
+  if (activeWorkspace === "monitor") {
+    redrawAllMonitorTiles();
+  }
+}
+
+function toggleWebTheme() {
+  const nextTheme = isWebPixelTheme() ? "terminal" : "pixel";
+  applyWebThemeDom(nextTheme);
+  monitorState.config.web_theme = nextTheme;
+  persistMonitorConfig({ web_theme: nextTheme }, `界面风格已切换为${nextTheme === "pixel" ? "像素终端风" : "专业暗色终端风"}`);
+}
+
+function toggleSidebarCollapse() {
+  const shell = document.getElementById("appShell");
+  if (!shell) {
+    return;
+  }
+  shell.classList.toggle("nav-collapsed");
+  setTimeout(() => {
+    if (activeWorkspace === "monitor") {
+      redrawAllMonitorTiles();
+    }
+    if (inspectorState.data) {
+      drawInspectorChart();
+    }
+  }, 180);
+}
+
+function togglePrivacy() {
+  privacyMode = !privacyMode;
+  const btn = document.getElementById("privacyBtn");
+  if (btn) {
+    btn.classList.toggle("active", privacyMode);
+  }
+  if (latestSnapshot) {
+    renderTopHud(latestSnapshot);
+    renderPositionsView();
+    renderWatchlistView();
+  }
+  renderClearedPositionsView();
+  if (activeWorkspace === "trade") {
+    loadActivityLog(activityPage);
+  }
+  if (inspectorState.data) {
+    renderInspectorMeta(inspectorState.data);
+    drawInspectorChart();
+  }
+  if (modalChartState.open && modalChartState.data) {
+    renderModalMeta(modalChartState.data);
+    drawModalChart();
+  }
+  if (activeWorkspace === "monitor") {
+    redrawAllMonitorTiles();
+  }
+}
+
+function mountInspectorIntoWorkspace(wsName) {
+  const inspector = document.querySelector(".inspector-pane");
+  if (!inspector) {
+    return;
+  }
+  if (wsName === "watchlist") {
+    const host = document.getElementById("wlInspectorHost");
+    if (host && inspector.parentElement !== host) {
+      host.appendChild(inspector);
+    }
+  } else if (wsName === "dashboard") {
+    const dashSplit = document.querySelector("#ws-dashboard .split-terminal");
+    if (dashSplit && inspector.parentElement !== dashSplit) {
+      dashSplit.appendChild(inspector);
+    }
+  }
+}
+
+function switchWorkspace(wsName) {
+  const valid = ["dashboard", "monitor", "watchlist", "trade", "import", "settings"];
+  if (!valid.includes(wsName)) {
+    return;
+  }
+  activeWorkspace = wsName;
+  document.querySelectorAll(".workspace").forEach((el) => {
+    el.classList.toggle("active", el.id === `ws-${wsName}`);
+  });
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.ws === wsName);
+  });
+
+  const shell = document.getElementById("appShell");
+  if (shell) {
+    shell.classList.toggle("monitor-fullscreen", monitorState.fullscreen && wsName === "monitor");
+  }
+
+  mountInspectorIntoWorkspace(wsName);
+
+  if (wsName === "dashboard" || wsName === "watchlist") {
+    setTimeout(() => {
+      redrawVisibleSparklines();
+      if (inspectorState.data) {
+        drawInspectorChart();
+      }
+    }, 30);
+  } else if (wsName === "monitor") {
+    syncMonitorToolbar();
+    setTimeout(() => renderMonitorWall(true), 30);
+  } else if (wsName === "trade") {
+    loadActivityLog(activityPage);
+    loadLedger();
+  } else if (wsName === "import") {
+    loadOcrConfig();
+    populateOcrGroupSelect();
+  } else if (wsName === "settings") {
+    loadLedger();
+    loadOcrConfig();
+    loadMarketCacheStats();
+  }
+}
+
+function renderTopHud(data) {
+  document.getElementById("sessionBadge").textContent =
+    `${data.session_label} · ${(data.generated_at || "").slice(11, 19)}`;
+  const hb = document.getElementById("healthBadge");
+  hb.textContent = data.sync_health + (data.active_source ? ` (${data.active_source})` : "");
+  hb.className = "badge" + (data.sync_health === "HEALTHY" ? "" : " warn");
+
+  const dEl = document.getElementById("dailyPnl");
+  dEl.textContent = fmtMoney(data.daily_pnl, true);
+  dEl.className = "hud-val " + dirClass(data.daily_pnl);
+  const dRateEl = document.getElementById("dailyRate");
+  dRateEl.textContent = fmtPct(data.daily_pnl_rate, true);
+  dRateEl.className = "hud-sub " + dirClass(data.daily_pnl_rate);
+
+  document.getElementById("totalAsset").textContent = fmtMoney(data.total_asset, false);
+  document.getElementById("cashInfo").textContent =
+    `可用 ${fmtMoney(data.cash_available, false)} · 仓位 ${fmtPct(data.position_ratio, false)}`;
+  const posBar = document.getElementById("hudPosBar");
+  if (posBar) {
+    const pct = Math.max(0, Math.min(100, Number(data.position_ratio || 0) * 100));
+    posBar.style.width = `${pct.toFixed(1)}%`;
+  }
+
+  const hEl = document.getElementById("holdPnl");
+  hEl.textContent = fmtMoney(data.total_holding_pnl, true);
+  hEl.className = "hud-val " + dirClass(data.total_holding_pnl);
+  document.getElementById("holdRate").textContent = fmtPct(data.total_holding_pnl_rate, true);
+
+  const cEl = document.getElementById("cumPnl");
+  cEl.textContent = fmtMoney(data.total_cum_pnl, true);
+  cEl.className = "hud-val " + dirClass(data.total_cum_pnl);
+  const navStr = Number(data.unit_nav || 1).toFixed(4);
+  document.getElementById("realizedInfo").textContent =
+    `${fmtPct(data.total_cum_pnl_rate, true)} · 净值 ${navStr}`;
+}
+
+/* ================= 右侧常驻联动走势与估值 Inspector ================= */
+
+function syncInspectorPeriodBtns() {
+  document.querySelectorAll("#inspPeriodBtns .period-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.period === inspectorState.period);
+  });
+}
+
+function setInspectorOverlay(text) {
+  const el = document.getElementById("inspCanvasMsg");
+  if (!el) {
+    return;
+  }
+  if (text) {
+    el.textContent = text;
+    el.style.display = "flex";
+  } else {
+    el.style.display = "none";
+  }
+}
+
+function selectInspectorSymbol(symbol) {
+  const sym = sanitizeSymbolAttr(symbol);
+  if (!sym) {
+    return;
+  }
+  if (!inspectorState.hasInit) {
+    const rs = (latestLedger && latestLedger.runtime_settings) || {};
+    inspectorState.period = CHART_PERIODS.includes(rs.chart_default_period) ? rs.chart_default_period : "intraday";
+    inspectorState.showMa = rs.chart_show_ma !== false;
+    inspectorState.showCost = rs.chart_show_cost_line !== false;
+    inspectorState.hasInit = true;
+    document.getElementById("inspToggleMa").checked = inspectorState.showMa;
+    document.getElementById("inspToggleCost").checked = inspectorState.showCost;
+  }
+  inspectorState.symbol = sym;
+  inspectorState.hoverIdx = -1;
+  syncInspectorPeriodBtns();
+  renderPositionsView();
+  renderWatchlistView();
+  refreshInspectorChart(false);
+}
+
+function switchInspectorPeriod(period) {
+  if (!CHART_PERIODS.includes(period)) {
+    return;
+  }
+  inspectorState.period = period;
+  inspectorState.hoverIdx = -1;
+  syncInspectorPeriodBtns();
+  if (inspectorState.symbol) {
+    refreshInspectorChart(false);
+  }
+}
+
+function onInspectorOptChanged() {
+  inspectorState.showMa = document.getElementById("inspToggleMa").checked;
+  inspectorState.showCost = document.getElementById("inspToggleCost").checked;
+  if (inspectorState.data) {
+    drawInspectorChart();
+  }
+}
+
+function fillChartHeaderFields(prefix, data) {
+  const decimals = resolveChartPriceDecimals(data);
+  const val = (data && data.valuation) || {};
+  const isEtf = Boolean(data && data.security_type === "ETF");
+  document.getElementById(`${prefix}Title`).textContent = (data && data.name) || (data && data.symbol) || "--";
+  document.getElementById(`${prefix}Code`).textContent = (data && data.symbol) || "--";
+  document.getElementById(`${prefix}Type`).textContent = isEtf ? "ETF" : "A股";
+
+  const cacheBadge = document.getElementById(`${prefix}CacheBadge`);
+  if (cacheBadge) {
+    if (data.is_stale) {
+      cacheBadge.textContent = "离线缓存";
+      cacheBadge.className = "badge warn";
+    } else if (data.cache_hit) {
+      cacheBadge.textContent = "本地缓存";
+      cacheBadge.className = "badge accent";
+    } else {
+      cacheBadge.textContent = "实时入库";
+      cacheBadge.className = "badge";
+    }
+  }
+
+  let lastPrice = Number(val.last_price);
+  if (!Number.isFinite(lastPrice) || lastPrice <= 0) {
+    const pts = data.intraday_points || [];
+    const bars = data.bars || [];
+    if (pts.length) {
+      lastPrice = Number(pts[pts.length - 1].price);
+    } else if (bars.length) {
+      lastPrice = Number(bars[bars.length - 1].close);
+    }
+  }
+  const prevClose = Number(val.prev_close || data.prev_close || 0);
+  const priceEl = document.getElementById(`${prefix}Price`);
+  const chgEl = document.getElementById(`${prefix}Chg`);
+  if (Number.isFinite(lastPrice) && lastPrice > 0) {
+    priceEl.textContent = lastPrice.toFixed(decimals);
+    if (prevClose > 0) {
+      const diff = lastPrice - prevClose;
+      const pct = (diff / prevClose) * 100;
+      const sign = diff > 0 ? "+" : "";
+      const cls = diff > 0 ? "up" : diff < 0 ? "down" : "";
+      priceEl.className = "inspector-price " + cls;
+      chgEl.className = cls;
+      chgEl.textContent = `${sign}${diff.toFixed(decimals)} (${sign}${pct.toFixed(2)}%)`;
+    } else {
+      priceEl.className = "inspector-price";
+      chgEl.textContent = "--";
+    }
+  } else {
+    priceEl.textContent = "--";
+    chgEl.textContent = "--";
+  }
+
+  const avgCost = Number(data.avg_cost_price);
+  const hasCost = Number.isFinite(avgCost) && avgCost > 0;
+  const costWrap = document.getElementById(`${prefix}CostWrap`);
+  const costHint = document.getElementById(`${prefix}CostHint`);
+  if (costWrap) {
+    costWrap.style.display = hasCost && !privacyMode ? "inline-flex" : "none";
+  }
+  if (costHint) {
+    costHint.textContent =
+      hasCost && !privacyMode
+        ? `成本 ${avgCost.toFixed(4)}`
+        : hasCost && privacyMode
+          ? "已持仓(脱敏)"
+          : "";
+  }
+
+  const gridEl = document.getElementById(`${prefix}ValGrid`);
+  if (gridEl) {
+    gridEl.innerHTML = buildValuationCardsHtml(data);
+  }
+  const footEl = document.getElementById(`${prefix}SourceFoot`);
+  if (footEl) {
+    const srcLabel = data.source || "本地缓存";
+    const timeText = data.fetched_at ? data.fetched_at.replace("T", " ").slice(0, 19) : "--";
+    const errNote = data.error_message ? ` · ${data.error_message}` : "";
+    footEl.textContent = `数据源：${srcLabel} · 更新：${timeText}${errNote}`;
+  }
+}
+
+function renderInspectorMeta(data) {
+  fillChartHeaderFields("insp", data);
+}
+
+function drawInspectorChart() {
+  const canvas = document.getElementById("inspectorChartCanvas");
+  if (!canvas || !inspectorState.data) {
+    return;
+  }
+  const meta = drawChartCanvas(canvas, inspectorState.data, {
+    showMa: inspectorState.showMa,
+    showCost: inspectorState.showCost,
+    privacyMode,
+    hoverIdx: inspectorState.hoverIdx,
+    compact: false,
+    isPixelTheme: isWebPixelTheme(),
+  });
+  if (!meta) {
+    return;
+  }
+  inspectorState.renderMeta = meta;
+  setInspectorOverlay(meta.empty ? meta.emptyMessage : "");
+  document.getElementById("inspReadout").innerHTML = meta.readoutHtml || "--";
+  document.getElementById("inspLegend").innerHTML = meta.legendHtml || "";
+}
+
+async function refreshInspectorChart(forceRefresh) {
+  if (!inspectorState.symbol) {
+    return;
+  }
+  const seq = ++inspectorState.reqSeq;
+  setInspectorOverlay(forceRefresh ? "正在强制刷新走势..." : "加载走势数据中...");
+  try {
+    const url =
+      `/api/chart?symbol=${encodeURIComponent(inspectorState.symbol)}` +
+      `&period=${encodeURIComponent(inspectorState.period)}` +
+      `&force=${forceRefresh ? "1" : "0"}`;
+    const res = await fetch(url);
+    const data = await res.json();
+    if (seq !== inspectorState.reqSeq) {
+      return;
+    }
+    if (!res.ok || !data.ok) {
+      setInspectorOverlay(data.message || "走势数据获取失败");
+      return;
+    }
+    inspectorState.data = data;
+    inspectorState.hoverIdx = -1;
+    renderInspectorMeta(data);
+    drawInspectorChart();
+  } catch (err) {
+    if (seq === inspectorState.reqSeq) {
+      setInspectorOverlay("网络异常，未能读取本地行情接口");
+    }
+  }
+}
+
+function addInspectorSymbolToMonitor() {
+  if (inspectorState.symbol) {
+    addSymbolToCustomMonitorWall(inspectorState.symbol);
+  }
+}
+
+function expandInspectorToModal() {
+  if (inspectorState.symbol) {
+    openChartModal(inspectorState.symbol, inspectorState.period);
+  }
+}
+
+/* ================= 全屏大图弹窗（复用 Canvas 引擎） ================= */
+
+function syncModalPeriodBtns() {
+  document.querySelectorAll("#chartPeriodBtns .period-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.period === modalChartState.period);
+  });
+}
+
+function setModalOverlay(text) {
+  const el = document.getElementById("chartCanvasMsg");
+  if (!el) {
+    return;
+  }
+  if (text) {
+    el.textContent = text;
+    el.style.display = "flex";
+  } else {
+    el.style.display = "none";
+  }
+}
+
+function openChartModal(symbol, periodOverride) {
+  const sym = sanitizeSymbolAttr(symbol);
+  if (!sym) {
+    return;
+  }
+  const rs = (latestLedger && latestLedger.runtime_settings) || {};
+  modalChartState.open = true;
+  modalChartState.symbol = sym;
+  modalChartState.period =
+    periodOverride && CHART_PERIODS.includes(periodOverride)
+      ? periodOverride
+      : CHART_PERIODS.includes(rs.chart_default_period)
+        ? rs.chart_default_period
+        : "intraday";
+  modalChartState.showMa = rs.chart_show_ma !== false;
+  modalChartState.showCost = rs.chart_show_cost_line !== false;
+  modalChartState.hoverIdx = -1;
+  modalChartState.data = null;
+
+  document.getElementById("chartToggleMa").checked = modalChartState.showMa;
+  document.getElementById("chartToggleCost").checked = modalChartState.showCost;
+  syncModalPeriodBtns();
+  document.getElementById("chartModalBackdrop").classList.add("open");
+  document.body.style.overflow = "hidden";
+  setModalOverlay("加载走势数据中...");
+  refreshActiveChart(false);
+}
+
+function closeChartModal() {
+  modalChartState.open = false;
+  modalChartState.hoverIdx = -1;
+  document.getElementById("chartModalBackdrop").classList.remove("open");
+  document.body.style.overflow = "";
+}
+
+function onChartBackdropClick(ev) {
+  if (ev.target && ev.target.id === "chartModalBackdrop") {
+    closeChartModal();
+  }
+}
+
+function switchChartPeriod(period) {
+  if (!CHART_PERIODS.includes(period) || !modalChartState.open) {
+    return;
+  }
+  modalChartState.period = period;
+  modalChartState.hoverIdx = -1;
+  syncModalPeriodBtns();
+  refreshActiveChart(false);
+}
+
+function onChartOptChanged() {
+  modalChartState.showMa = document.getElementById("chartToggleMa").checked;
+  modalChartState.showCost = document.getElementById("chartToggleCost").checked;
+  if (modalChartState.open && modalChartState.data) {
+    drawModalChart();
+  }
+}
+
+function renderModalMeta(data) {
+  fillChartHeaderFields("chartModal", data);
+}
+
+function drawModalChart() {
+  const canvas = document.getElementById("stockChartCanvas");
+  if (!canvas || !modalChartState.data) {
+    return;
+  }
+  const meta = drawChartCanvas(canvas, modalChartState.data, {
+    showMa: modalChartState.showMa,
+    showCost: modalChartState.showCost,
+    privacyMode,
+    hoverIdx: modalChartState.hoverIdx,
+    compact: false,
+    isPixelTheme: isWebPixelTheme(),
+  });
+  if (!meta) {
+    return;
+  }
+  modalChartState.renderMeta = meta;
+  setModalOverlay(meta.empty ? meta.emptyMessage : "");
+  document.getElementById("chartReadout").innerHTML = meta.readoutHtml || "--";
+  document.getElementById("chartLegend").innerHTML = meta.legendHtml || "";
+}
+
+async function refreshActiveChart(forceRefresh) {
+  if (!modalChartState.open || !modalChartState.symbol) {
+    return;
+  }
+  const seq = ++modalChartState.reqSeq;
+  setModalOverlay(forceRefresh ? "正在强制刷新最新走势..." : "加载走势数据中...");
+  try {
+    const url =
+      `/api/chart?symbol=${encodeURIComponent(modalChartState.symbol)}` +
+      `&period=${encodeURIComponent(modalChartState.period)}` +
+      `&force=${forceRefresh ? "1" : "0"}`;
+    const res = await fetch(url);
+    const data = await res.json();
+    if (seq !== modalChartState.reqSeq || !modalChartState.open) {
+      return;
+    }
+    if (!res.ok || !data.ok) {
+      setModalOverlay(data.message || "走势数据获取失败");
+      return;
+    }
+    modalChartState.data = data;
+    modalChartState.hoverIdx = -1;
+    renderModalMeta(data);
+    drawModalChart();
+  } catch (err) {
+    if (seq === modalChartState.reqSeq && modalChartState.open) {
+      setModalOverlay("网络异常，未能读取本地行情接口");
+    }
+  }
+}
+
+function addModalSymbolToMonitor() {
+  if (modalChartState.symbol) {
+    const sym = modalChartState.symbol;
+    closeChartModal();
+    addSymbolToCustomMonitorWall(sym);
+  }
+}
+
+/* ================= 数据加载、十字光标绑定与全局快捷键 ================= */
+
+async function loadSnapshot() {
+  try {
+    const res = await fetch("/api/snapshot");
+    const data = await res.json();
+    latestSnapshot = data;
+    renderTopHud(data);
+    renderPositionsView();
+    renderWatchlistView();
+    if (activeWorkspace === "monitor") {
+      const preset = getActiveMonitorPreset();
+      const specs = resolveMonitorTileSpecs(preset);
+      const nextSig = preset
+        ? `${preset.preset_id}|${preset.rows}x${preset.cols}|` +
+          specs.map((s) => `${s.symbol}:${s.period}:${s.editable ? "1" : "0"}`).join(",")
+        : "EMPTY";
+      if (nextSig !== monitorState.lastLayoutSignature) {
+        renderMonitorWall(true);
+      } else {
+        updateMonitorTileHeaders();
+      }
+    }
+
+    // 首次进入总览页时自动选中仓位第一只持仓（或第一只自选股）展示在右侧联动面板
+    if (!inspectorState.symbol) {
+      const firstPos = (data.positions || [])[0];
+      const firstWl = ((data.watchlist_groups || [])[0] && (data.watchlist_groups[0].items || [])[0]) || null;
+      const defaultSym = (firstPos && firstPos.symbol) || (firstWl && firstWl.symbol) || "";
+      if (defaultSym) {
+        selectInspectorSymbol(defaultSym);
+      }
+    }
+  } catch (err) {
+    // 轮询偶发失败等待下周期恢复
+  }
+}
+
+async function loadSparklines() {
+  try {
+    const res = await fetch("/api/sparklines");
+    const data = await res.json();
+    if (res.ok && data.ok && data.items) {
+      latestSparklines = data.items;
+      redrawVisibleSparklines();
+    }
+  } catch (err) {
+    // 忽略偶发失败
+  }
+}
+
+async function loadLedger() {
+  const res = await fetch("/api/ledger");
+  latestLedger = await res.json();
+  document.getElementById("cCashAvail").value = latestLedger.account.cash_available;
+  document.getElementById("cCashFrozen").value = latestLedger.account.cash_frozen;
+  document.getElementById("cPrevAsset").value = latestLedger.account.prev_close_total_asset || "";
+
+  const rowsEl = document.getElementById("calRows");
+  rowsEl.innerHTML = "";
+  (latestLedger.positions || []).filter((p) => p.quantity > 0).forEach((p) => addCalRow(p));
+
+  const fp = latestLedger.fee_profile;
+  document.getElementById("fStockRate").value = fp.stock_commission_rate;
+  document.getElementById("fStockMin").value = fp.stock_min_commission;
+  document.getElementById("fEtfRate").value = fp.etf_commission_rate;
+  document.getElementById("fEtfMin").value = fp.etf_min_commission;
+  document.getElementById("fStampRate").value = fp.stamp_duty_rate;
+  document.getElementById("fTransferRate").value = fp.transfer_fee_rate;
+  document.getElementById("fRegRate").value = fp.regulatory_fee_rate ?? "0.0000541";
+  document.getElementById("fInclReg").value = fp.commission_includes_regulatory === false ? "false" : "true";
+
+  const rs = latestLedger.runtime_settings || {};
+  document.getElementById("sTradingPoll").value = rs.trading_poll_seconds ?? 3.0;
+  document.getElementById("sIdlePoll").value = rs.idle_poll_seconds ?? 60.0;
+  document.getElementById("sScreenOffIdle").value = rs.screen_off_idle_seconds ?? 0;
+  document.getElementById("sScreenScheduleEnabled").value = rs.screen_schedule_enabled ? "true" : "false";
+  document.getElementById("sScreenWakeTime").value = rs.screen_wake_time || "09:10";
+  document.getElementById("sScreenSleepTime").value = rs.screen_sleep_time || "15:30";
+  document.getElementById("sScreenTradingOnly").value = rs.screen_schedule_trading_days_only === false ? "false" : "true";
+  document.getElementById("sBacklightTakeover").value = rs.backlight_takeover ? "true" : "false";
+  document.getElementById("sBacklightActive").value = rs.backlight_active_percent ?? 80;
+  document.getElementById("sBacklightDim").value = rs.backlight_dim_percent ?? 15;
+  document.getElementById("sBacklightTimeout").value = rs.backlight_idle_timeout_seconds ?? 300;
+  document.getElementById("sUiStyle").value = rs.ui_style || "terminal";
+  document.getElementById("sChartDefaultPeriod").value = rs.chart_default_period || "intraday";
+  document.getElementById("sChartShowMa").value = rs.chart_show_ma === false ? "false" : "true";
+  document.getElementById("sChartShowCostLine").value = rs.chart_show_cost_line === false ? "false" : "true";
+}
+
+async function loadHealth() {
+  const res = await fetch("/api/health");
+  const data = await res.json();
+  const pinEl = document.getElementById("pinInput");
+  if (data.pin_enabled) {
+    pinEl.disabled = false;
+    pinEl.style.display = "inline-block";
+  } else {
+    pinEl.value = "";
+    pinEl.disabled = true;
+    pinEl.style.display = "none";
+  }
+  const dbRow = document.getElementById("dbBackupRow");
+  if (dbRow) {
+    dbRow.style.display = data.db_backup_supported === false ? "none" : "flex";
+  }
+}
+
+async function triggerRefresh() {
+  await fetch("/api/refresh", { method: "POST", headers: authHeaders() });
+  setTimeout(() => {
+    loadSnapshot();
+    loadSparklines();
+    if (activeWorkspace === "monitor") {
+      refreshMonitorWall(false);
+    }
+  }, 600);
+}
+
+function bindCanvasCrosshair(canvasId, getMeta, setHoverIdx, redrawFn) {
+  const canvas = document.getElementById(canvasId);
+  if (!canvas) {
+    return;
+  }
+  const onX = (clientX) => {
+    const nextIdx = hitTestChartX(canvas, getMeta(), clientX);
+    if (setHoverIdx(nextIdx)) {
+      redrawFn();
+    }
+  };
+  canvas.addEventListener("mousemove", (ev) => onX(ev.clientX));
+  canvas.addEventListener("mouseleave", () => {
+    if (setHoverIdx(-1)) {
+      redrawFn();
+    }
+  });
+  canvas.addEventListener(
+    "touchstart",
+    (ev) => {
+      if (ev.touches && ev.touches.length) {
+        onX(ev.touches[0].clientX);
+      }
+    },
+    { passive: true },
+  );
+  canvas.addEventListener(
+    "touchmove",
+    (ev) => {
+      if (ev.touches && ev.touches.length) {
+        ev.preventDefault();
+        onX(ev.touches[0].clientX);
+      }
+    },
+    { passive: false },
+  );
+  canvas.addEventListener("touchend", () => {
+    if (setHoverIdx(-1)) {
+      redrawFn();
+    }
+  });
+}
+
+function initGlobalInteractions() {
+  bindCanvasCrosshair(
+    "inspectorChartCanvas",
+    () => inspectorState.renderMeta,
+    (idx) => {
+      if (idx !== inspectorState.hoverIdx) {
+        inspectorState.hoverIdx = idx;
+        return true;
+      }
+      return false;
+    },
+    drawInspectorChart,
+  );
+
+  bindCanvasCrosshair(
+    "stockChartCanvas",
+    () => modalChartState.renderMeta,
+    (idx) => {
+      if (idx !== modalChartState.hoverIdx) {
+        modalChartState.hoverIdx = idx;
+        return true;
+      }
+      return false;
+    },
+    drawModalChart,
+  );
+
+  window.addEventListener("resize", () => {
+    if (inspectorState.data) {
+      drawInspectorChart();
+    }
+    if (modalChartState.open && modalChartState.data) {
+      drawModalChart();
+    }
+    if (activeWorkspace === "monitor") {
+      redrawAllMonitorTiles();
+    }
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    const tag = ev.target && ev.target.tagName ? ev.target.tagName.toUpperCase() : "";
+    const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
+    if (modalChartState.open) {
+      if (ev.key === "Escape") {
+        closeChartModal();
+      } else if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+        const curIdx = CHART_PERIODS.indexOf(modalChartState.period);
+        if (curIdx >= 0) {
+          const delta = ev.key === "ArrowRight" ? 1 : -1;
+          const nextIdx = (curIdx + delta + CHART_PERIODS.length) % CHART_PERIODS.length;
+          switchChartPeriod(CHART_PERIODS[nextIdx]);
+        }
+      }
+      return;
+    }
+
+    if (ev.key === "Escape" && monitorState.fullscreen) {
+      toggleMonitorFullscreen();
+      return;
+    }
+
+    if (isTyping || ev.metaKey || ev.ctrlKey || ev.altKey) {
+      return;
+    }
+
+    const wsShortcuts = {
+      1: "dashboard",
+      2: "monitor",
+      3: "watchlist",
+      4: "trade",
+      5: "import",
+      6: "settings",
+    };
+    if (wsShortcuts[ev.key]) {
+      switchWorkspace(wsShortcuts[ev.key]);
+    } else if ((ev.key === "f" || ev.key === "F") && activeWorkspace === "monitor") {
+      toggleMonitorFullscreen();
+    }
+  });
+}
+
+// 启动初始化
+initOcrPasteAndDrop();
+initGlobalInteractions();
+loadHealth();
+loadLedger();
+loadMonitorConfig();
+loadSnapshot();
+loadSparklines();
+loadOcrConfig();
+loadClearedPositions();
+loadMarketCacheStats();
+
+setInterval(loadSnapshot, 4000);
+setInterval(loadSparklines, 20000);
+setInterval(() => {
+  if (activeWorkspace === "monitor") {
+    refreshMonitorWall(false);
+  } else if ((activeWorkspace === "dashboard" || activeWorkspace === "watchlist") && inspectorState.symbol) {
+    refreshInspectorChart(false);
+  }
+}, 25000);

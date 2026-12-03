@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Callable, Mapping
 from urllib.parse import parse_qs, urlsplit
 import base64
@@ -24,11 +25,20 @@ from carputer_stock.domain.symbol import SecurityType, infer_security_type, norm
 from carputer_stock.infra.observability import MetricsRegistry, get_logger
 from carputer_stock.service.market_chart_service import MarketChartService
 from carputer_stock.service.portfolio_service import PortfolioService
-from carputer_stock.web.static_page import INDEX_HTML
+from carputer_stock.web import static_page as _static_page
 
 
 _LOGGER = get_logger("web.server")
 _MAX_BODY_BYTES = 16 * 1024 * 1024
+_MAX_BATCH_CHART_ITEMS = 20
+_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+_STATIC_ASSET_MIME_TYPES: dict[str, str] = {
+    "styles.css": "text/css; charset=utf-8",
+    "charts.js": "application/javascript; charset=utf-8",
+    "monitor.js": "application/javascript; charset=utf-8",
+    "panels.js": "application/javascript; charset=utf-8",
+    "app.js": "application/javascript; charset=utf-8",
+}
 
 
 @dataclass(frozen=True)
@@ -213,9 +223,12 @@ class WebApiRouter:
             return HttpResponseData(
                 status=HTTPStatus.OK,
                 content_type="text/html; charset=utf-8",
-                body=INDEX_HTML.encode("utf-8"),
+                body=_static_page.get_index_html().encode("utf-8"),
                 extra_headers=(("Cache-Control", "no-store"),),
             )
+
+        if path.startswith("/assets/"):
+            return self._serve_static_asset(path[len("/assets/"):])
 
         if path == "/api/health":
             snap = self._service.get_snapshot()
@@ -263,17 +276,39 @@ class WebApiRouter:
             raw_period = self._parse_query_str(query_params, "period")
             period = normalize_chart_period(raw_period, default=ChartPeriod.INTRADAY)
             force_flag = self._parse_query_str(query_params, "force") in ("1", "true", "yes")
-            chart_snap = self._chart_service.get_chart(norm_sym, period, force_refresh=force_flag)
-            avg_cost = self._service.get_position_avg_cost(norm_sym)
-            live_quote = self._service.get_quote(norm_sym)
-            sec_type = infer_security_type(norm_sym)
-            valuation = self._build_chart_valuation_payload(live_quote, sec_type)
-            payload = chart_snap.to_dict()
-            payload["ok"] = True
-            payload["security_type"] = sec_type.value
-            payload["avg_cost_price"] = str(avg_cost) if avg_cost is not None else None
-            payload["valuation"] = valuation
+            payload = self._build_single_chart_payload(norm_sym, period, force_flag)
             return _json_response(HTTPStatus.OK, payload)
+
+        if path == "/api/charts/batch":
+            if self._chart_service is None:
+                return _json_response(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"ok": False, "error_code": "CHART_UNAVAILABLE", "message": "图表服务未启用"},
+                )
+
+            default_period = normalize_chart_period(
+                self._parse_query_str(query_params, "period"),
+                default=ChartPeriod.INTRADAY,
+            )
+            force_flag = self._parse_query_str(query_params, "force") in ("1", "true", "yes")
+            raw_items = self._parse_query_str(query_params, "items")
+            raw_symbols = self._parse_query_str(query_params, "symbols")
+            specs = self._parse_batch_chart_specs(raw_items, raw_symbols, default_period)
+            if not specs:
+                return _json_response(HTTPStatus.OK, {"ok": True, "items": {}})
+
+            batch_items: dict[str, dict[str, object]] = {}
+            for norm_sym, item_period in specs:
+                key = f"{norm_sym}:{item_period.value}"
+                batch_items[key] = self._build_single_chart_payload(norm_sym, item_period, force_flag)
+
+            return _json_response(HTTPStatus.OK, {"ok": True, "items": batch_items})
+
+        if path == "/api/monitor-config":
+            return _json_response(
+                HTTPStatus.OK,
+                {"ok": True, "monitor_config": self._service.get_web_monitor_config().to_dict()},
+            )
 
         if path == "/api/sparklines":
             if self._chart_service is None:
@@ -579,6 +614,18 @@ class WebApiRouter:
                 self._refresh_trigger()
             return _json_response(HTTPStatus.OK, {"ok": True, "runtime_settings": result.value.to_dict()})
 
+        if path == "/api/monitor-config":
+            result = self._service.update_web_monitor_config(body)
+            if not result.ok or result.value is None:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": result.error_code, "message": result.message},
+                )
+
+            if self._refresh_trigger is not None:
+                self._refresh_trigger()
+            return _json_response(HTTPStatus.OK, {"ok": True, "monitor_config": result.value.to_dict()})
+
         if path == "/api/market-cache/clear":
             if self._chart_service is None:
                 return _json_response(
@@ -810,6 +857,85 @@ class WebApiRouter:
             HTTPStatus.NOT_FOUND,
             {"ok": False, "error_code": "NOT_FOUND", "message": "接口不存在"},
         )
+
+    def _serve_static_asset(self, filename: str) -> HttpResponseData:
+        """按严格白名单返回本地静态前端文件，杜绝路径穿越风险。"""
+        clean_name = filename.strip()
+        mime_type = _STATIC_ASSET_MIME_TYPES.get(clean_name)
+        if mime_type is None:
+            return _json_response(
+                HTTPStatus.NOT_FOUND,
+                {"ok": False, "error_code": "ASSET_NOT_FOUND", "message": "静态资源不存在"},
+            )
+
+        target_path = _ASSETS_DIR / clean_name
+        if not target_path.is_file():
+            return _json_response(
+                HTTPStatus.NOT_FOUND,
+                {"ok": False, "error_code": "ASSET_MISSING", "message": "静态资源文件缺失"},
+            )
+
+        return HttpResponseData(
+            status=HTTPStatus.OK,
+            content_type=mime_type,
+            body=target_path.read_bytes(),
+            extra_headers=(("Cache-Control", "no-store"),),
+        )
+
+    def _build_single_chart_payload(
+        self,
+        norm_sym: str,
+        period: ChartPeriod,
+        force_flag: bool,
+    ) -> dict[str, object]:
+        """构造单个标的指定周期的图表与实时估值响应字典（供单图与批量接口共用）。"""
+        assert self._chart_service is not None
+        chart_snap = self._chart_service.get_chart(norm_sym, period, force_refresh=force_flag)
+        avg_cost = self._service.get_position_avg_cost(norm_sym)
+        live_quote = self._service.get_quote(norm_sym)
+        sec_type = infer_security_type(norm_sym)
+        valuation = self._build_chart_valuation_payload(live_quote, sec_type)
+        payload = chart_snap.to_dict()
+        payload["ok"] = True
+        payload["security_type"] = sec_type.value
+        payload["avg_cost_price"] = str(avg_cost) if avg_cost is not None else None
+        payload["valuation"] = valuation
+        return payload
+
+    @staticmethod
+    def _parse_batch_chart_specs(
+        raw_items: str,
+        raw_symbols: str,
+        default_period: ChartPeriod,
+    ) -> list[tuple[str, ChartPeriod]]:
+        """解析批量图表请求项（支持 symbol:period 混合或 symbols+period），限流最多 20 项。"""
+        tokens: list[str] = []
+        if raw_items:
+            tokens = [tok.strip() for tok in raw_items.split(",") if tok.strip()]
+        elif raw_symbols:
+            tokens = [tok.strip() for tok in raw_symbols.split(",") if tok.strip()]
+
+        specs: list[tuple[str, ChartPeriod]] = []
+        seen: set[tuple[str, ChartPeriod]] = set()
+        for token in tokens:
+            if len(specs) >= _MAX_BATCH_CHART_ITEMS:
+                break
+            if ":" in token:
+                sym_part, period_part = token.split(":", 1)
+                period = normalize_chart_period(period_part, default=default_period)
+            else:
+                sym_part = token
+                period = default_period
+            try:
+                norm_sym = normalize_symbol(sym_part)
+            except ValueError:
+                continue
+            pair = (norm_sym, period)
+            if pair in seen:
+                continue
+            seen.add(pair)
+            specs.append(pair)
+        return specs
 
     @staticmethod
     def _build_chart_valuation_payload(

@@ -1,0 +1,796 @@
+<!doctype html>
+<html lang="zh-CN" data-web-theme="terminal">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>carputerStock 宽屏实时盯盘终端</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <!-- 顶部固定持仓资金 HUD 栏（全工作区常驻实时更新） -->
+  <header class="hud-bar">
+    <div class="hud-brand-group">
+      <button class="hud-collapse-btn" type="button" title="折叠/展开侧栏" onclick="toggleSidebarCollapse()">☰</button>
+      <span class="brand-logo">carputerStock</span>
+      <span id="sessionBadge" class="badge">加载中</span>
+      <span id="healthBadge" class="badge">-</span>
+    </div>
+
+    <div class="hud-metrics">
+      <div class="hud-metric">
+        <div class="hud-label">当日盈亏</div>
+        <div class="hud-val-row">
+          <span id="dailyPnl" class="hud-val">--</span>
+          <span id="dailyRate" class="hud-sub">--</span>
+        </div>
+      </div>
+      <div class="hud-metric">
+        <div class="hud-label">
+          总资产
+          <span class="hud-ratio-bar" title="实时仓位"><span id="hudPosBar" class="hud-ratio-fill"></span></span>
+        </div>
+        <div class="hud-val-row">
+          <span id="totalAsset" class="hud-val">--</span>
+          <span id="cashInfo" class="hud-sub">可用 -- · 仓位 --</span>
+        </div>
+      </div>
+      <div class="hud-metric">
+        <div class="hud-label">持仓浮盈</div>
+        <div class="hud-val-row">
+          <span id="holdPnl" class="hud-val">--</span>
+          <span id="holdRate" class="hud-sub">--</span>
+        </div>
+      </div>
+      <div class="hud-metric">
+        <div class="hud-label">累计总盈亏</div>
+        <div class="hud-val-row">
+          <span id="cumPnl" class="hud-val">--</span>
+          <span id="realizedInfo" class="hud-sub">净值 --</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="hud-actions">
+      <input
+        id="pinInput"
+        type="password"
+        placeholder="写入 PIN"
+        autocomplete="off"
+        data-1p-ignore="true"
+        data-lpignore="true"
+        disabled
+        style="display:none;width:110px;padding:4px 7px;font-size:12px;"
+      />
+      <button id="webThemeBtn" class="ghost" type="button" onclick="toggleWebTheme()" title="切换专业暗色终端风 / 紧凑像素终端风">终端风</button>
+      <button id="privacyBtn" class="ghost" type="button" onclick="togglePrivacy()">脱敏</button>
+      <button class="ghost" type="button" onclick="triggerRefresh()">刷新行情</button>
+    </div>
+  </header>
+
+  <div id="appShell" class="app-shell">
+    <!-- 左侧常驻工作区导航栏 -->
+    <aside class="app-sidebar">
+      <button class="nav-item active" data-ws="dashboard" type="button" onclick="switchWorkspace('dashboard')">
+        <span class="nav-icon">◫</span><span class="nav-text">总览看板</span>
+      </button>
+      <button class="nav-item" data-ws="monitor" type="button" onclick="switchWorkspace('monitor')">
+        <span class="nav-icon">⊞</span><span class="nav-text">实时监控墙</span>
+      </button>
+      <button class="nav-item" data-ws="watchlist" type="button" onclick="switchWorkspace('watchlist')">
+        <span class="nav-icon">★</span><span class="nav-text">自选股分组</span>
+      </button>
+      <button class="nav-item" data-ws="trade" type="button" onclick="switchWorkspace('trade')">
+        <span class="nav-icon">⇄</span><span class="nav-text">交易与流水</span>
+      </button>
+      <button class="nav-item" data-ws="import" type="button" onclick="switchWorkspace('import')">
+        <span class="nav-icon">⇪</span><span class="nav-text">AI 识图导表</span>
+      </button>
+      <button class="nav-item" data-ws="settings" type="button" onclick="switchWorkspace('settings')">
+        <span class="nav-icon">⚙</span><span class="nav-text">系统与设置</span>
+      </button>
+
+      <div class="nav-footer-hint">
+        快捷键：1–6 切工作区<br />
+        F 监控墙全屏沉浸<br />
+        ESC 关闭大图弹窗
+      </div>
+    </aside>
+
+    <!-- 主内容区（全宽自适应 16:9 / 21:9） -->
+    <main class="app-main">
+      <!-- ==================== 工作区 1：总览看板（持仓行内分时 + 右侧联动大图） ==================== -->
+      <section id="ws-dashboard" class="workspace active">
+        <div class="split-terminal">
+          <div>
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <span class="card-title">实时持仓明细</span>
+                  <span id="posCountBadge" class="badge">0 只</span>
+                  <span class="sub" style="margin-left:6px;">每行默认显示当日分时曲线 · 单击右侧实时联动看大图 · 双击或点放大全屏</span>
+                </div>
+                <div class="pill-row" style="margin:0;">
+                  <button class="ghost xs" type="button" onclick="openMonitorWithPositions()">全部持仓送入监控墙</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr id="posHead">
+                      <th class="sortable" data-key="name" data-type="text" onclick="togglePosSort(this)">证券<span class="sort-arrow"></span></th>
+                      <th style="width:108px;">当日分时</th>
+                      <th class="sortable" data-key="last_price" data-type="num" onclick="togglePosSort(this)">现价<span class="sort-arrow"></span></th>
+                      <th class="sortable" data-key="change_percent" data-type="num" onclick="togglePosSort(this)">涨跌幅<span class="sort-arrow"></span></th>
+                      <th class="sortable" data-key="pe_dynamic" data-type="nullable_num" onclick="togglePosSort(this)">PE动 / PB<span class="sort-arrow"></span></th>
+                      <th class="sortable" data-key="daily_pnl" data-alt-key="daily_pnl_rate" data-type="num" onclick="togglePosSort(this)">当日盈亏<span class="sort-arrow"></span></th>
+                      <th class="sortable" data-key="avg_cost_price" data-type="num" onclick="togglePosSort(this)">均价 / 保本<span class="sort-arrow"></span></th>
+                      <th class="sortable" data-key="holding_pnl" data-alt-key="holding_pnl_rate" data-type="num" onclick="togglePosSort(this)">持仓浮盈<span class="sort-arrow"></span></th>
+                      <th class="sortable" data-key="realized_pnl_cum" data-type="num" onclick="togglePosSort(this)">已实现<span class="sort-arrow"></span></th>
+                      <th class="sortable" data-key="quantity" data-type="num" onclick="togglePosSort(this)">股数 / 仓位<span class="sort-arrow"></span></th>
+                    </tr>
+                  </thead>
+                  <tbody id="posBody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div id="clearedCard" class="card" style="margin-top:12px;">
+              <div class="card-head" style="margin-bottom:0;">
+                <div>
+                  <span class="card-title">历史已清仓股票（已落袋复盘）</span>
+                  <span id="clearedSummary" class="badge">加载中</span>
+                </div>
+                <button id="clearedToggleBtn" class="ghost xs" type="button" onclick="toggleClearedCollapse()">展开</button>
+              </div>
+              <div id="clearedTableWrap" class="table-wrap" style="display:none;margin-top:10px;">
+                <table>
+                  <thead>
+                    <tr id="clearedHead">
+                      <th class="sortable" data-key="name" data-type="text" onclick="toggleClearedSort(this)">证券<span class="sort-arrow"></span></th>
+                      <th class="sortable" data-key="last_sell_date" data-type="text" onclick="toggleClearedSort(this)">清仓日期<span class="sort-arrow"></span></th>
+                      <th class="sortable" data-key="avg_buy_price" data-type="num" onclick="toggleClearedSort(this)">买入均价<span class="sort-arrow"></span></th>
+                      <th class="sortable" data-key="avg_sell_price" data-type="num" onclick="toggleClearedSort(this)">卖出均价<span class="sort-arrow"></span></th>
+                      <th class="sortable" data-key="realized_pnl" data-alt-key="realized_pnl_rate" data-type="num" onclick="toggleClearedSort(this)">已实现盈亏<span class="sort-arrow"></span></th>
+                      <th class="sortable" data-key="total_fees" data-type="num" onclick="toggleClearedSort(this)">累计费用<span class="sort-arrow"></span></th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="clearedBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- 右侧常驻联动走势与估值详情侧边栏 -->
+          <aside class="inspector-pane">
+            <div class="inspector-head">
+              <div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <span id="inspTitle" class="inspector-title">选择个股查看走势</span>
+                  <span id="inspCode" class="badge">--</span>
+                  <span id="inspType" class="badge">--</span>
+                  <span id="inspCacheBadge" class="badge">--</span>
+                </div>
+                <div style="display:flex;align-items:baseline;gap:8px;margin-top:4px;flex-wrap:wrap;">
+                  <span id="inspPrice" class="inspector-price">--</span>
+                  <span id="inspChg" class="sub" style="font-size:13px;font-weight:700;">--</span>
+                  <span id="inspCostHint" class="sub"></span>
+                </div>
+              </div>
+              <div style="display:flex;gap:4px;">
+                <button class="ghost xs" type="button" onclick="addInspectorSymbolToMonitor()" title="加入当前监控墙">+监控墙</button>
+                <button class="ghost xs" type="button" onclick="expandInspectorToModal()" title="大弹窗展开">放大</button>
+              </div>
+            </div>
+
+            <div class="pill-row" style="justify-content:space-between;margin-bottom:6px;">
+              <div id="inspPeriodBtns" class="period-group">
+                <button class="period-btn active" type="button" data-period="intraday" onclick="switchInspectorPeriod('intraday')">分时</button>
+                <button class="period-btn" type="button" data-period="5m" onclick="switchInspectorPeriod('5m')">5m</button>
+                <button class="period-btn" type="button" data-period="15m" onclick="switchInspectorPeriod('15m')">15m</button>
+                <button class="period-btn" type="button" data-period="30m" onclick="switchInspectorPeriod('30m')">30m</button>
+                <button class="period-btn" type="button" data-period="60m" onclick="switchInspectorPeriod('60m')">60m</button>
+                <button class="period-btn" type="button" data-period="1D" onclick="switchInspectorPeriod('1D')">日K</button>
+                <button class="period-btn" type="button" data-period="1W" onclick="switchInspectorPeriod('1W')">周K</button>
+                <button class="period-btn" type="button" data-period="1M" onclick="switchInspectorPeriod('1M')">月K</button>
+              </div>
+              <div style="display:flex;gap:4px;align-items:center;">
+                <label class="chk-pill" style="padding:2px 6px;font-size:11px;"><input id="inspToggleMa" type="checkbox" checked onchange="onInspectorOptChanged()" />MA</label>
+                <label id="inspCostWrap" class="chk-pill" style="padding:2px 6px;font-size:11px;"><input id="inspToggleCost" type="checkbox" checked onchange="onInspectorOptChanged()" />成本</label>
+                <button class="ghost xs" type="button" onclick="refreshInspectorChart(true)">刷新</button>
+              </div>
+            </div>
+
+            <div class="crosshair-bar">
+              <div id="inspReadout">点击左侧股票行实时切换走势</div>
+              <div id="inspLegend" class="chart-legend"></div>
+            </div>
+
+            <div class="inspector-canvas-wrap">
+              <canvas id="inspectorChartCanvas" class="chart-canvas"></canvas>
+              <div id="inspCanvasMsg" class="chart-overlay-msg">点击左侧任意持仓或自选股</div>
+            </div>
+
+            <div id="inspValGrid" class="val-grid"></div>
+            <div id="inspSourceFoot" class="sub" style="margin-top:4px;">数据源：--</div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ==================== 工作区 2：多行多列实时监控墙（Monitor Wall） ==================== -->
+      <section id="ws-monitor" class="workspace">
+        <div class="monitor-toolbar">
+          <div class="monitor-toolbar-group">
+            <select id="monPresetSelect" onchange="onMonitorPresetChange()" title="切换服务端保存的监控方案"></select>
+            <button class="ghost xs" type="button" onclick="createMonitorPreset()">+新方案</button>
+            <button class="ghost xs" type="button" onclick="renameMonitorPreset()">重命名</button>
+            <button class="danger-ghost xs" type="button" onclick="deleteMonitorPreset()">删方案</button>
+
+            <span class="muted">|</span>
+            <select id="monSourceMode" onchange="onMonitorSourceChanged()" title="选择标的来源">
+              <option value="positions">来源：全部持仓股</option>
+              <option value="watchlist_group">来源：指定自选分组</option>
+              <option value="custom">来源：自定义股票列表</option>
+            </select>
+            <select id="monWatchlistGroup" style="display:none;" onchange="onMonitorGroupChanged()"></select>
+          </div>
+
+          <div class="monitor-toolbar-group">
+            <span class="label">布局</span>
+            <button class="ghost xs mon-layout-btn" data-grid="2x2" type="button" onclick="setMonitorGrid(2,2)">2×2</button>
+            <button class="ghost xs mon-layout-btn" data-grid="2x3" type="button" onclick="setMonitorGrid(2,3)">3×2</button>
+            <button class="ghost xs mon-layout-btn" data-grid="2x4" type="button" onclick="setMonitorGrid(2,4)">4×2</button>
+            <button class="ghost xs mon-layout-btn" data-grid="3x3" type="button" onclick="setMonitorGrid(3,3)">3×3</button>
+            <button class="ghost xs mon-layout-btn" data-grid="3x4" type="button" onclick="setMonitorGrid(3,4)">4×3</button>
+            <button class="ghost xs mon-layout-btn" data-grid="3x5" type="button" onclick="setMonitorGrid(3,5)">5×3</button>
+            <select id="monColsSelect" onchange="onCustomGridSelect()" title="列数">
+              <option value="1">1列</option>
+              <option value="2">2列</option>
+              <option value="3">3列</option>
+              <option value="4">4列</option>
+              <option value="5">5列</option>
+              <option value="6">6列</option>
+            </select>
+            <span class="muted">×</span>
+            <select id="monRowsSelect" onchange="onCustomGridSelect()" title="行数">
+              <option value="1">1行</option>
+              <option value="2">2行</option>
+              <option value="3">3行</option>
+              <option value="4">4行</option>
+              <option value="5">5行</option>
+            </select>
+          </div>
+
+          <div class="monitor-toolbar-group">
+            <div id="monPeriodBtns" class="period-group">
+              <button class="period-btn" type="button" data-period="intraday" onclick="setMonitorGlobalPeriod('intraday')">分时</button>
+              <button class="period-btn" type="button" data-period="5m" onclick="setMonitorGlobalPeriod('5m')">5m</button>
+              <button class="period-btn" type="button" data-period="15m" onclick="setMonitorGlobalPeriod('15m')">15m</button>
+              <button class="period-btn" type="button" data-period="30m" onclick="setMonitorGlobalPeriod('30m')">30m</button>
+              <button class="period-btn" type="button" data-period="60m" onclick="setMonitorGlobalPeriod('60m')">60m</button>
+              <button class="period-btn" type="button" data-period="1D" onclick="setMonitorGlobalPeriod('1D')">日K</button>
+              <button class="period-btn" type="button" data-period="1W" onclick="setMonitorGlobalPeriod('1W')">周K</button>
+              <button class="period-btn" type="button" data-period="1M" onclick="setMonitorGlobalPeriod('1M')">月K</button>
+            </div>
+            <label class="chk-pill" style="padding:3px 7px;font-size:11px;"><input id="monToggleMa" type="checkbox" checked onchange="onMonitorFlagChanged()" />MA</label>
+            <label class="chk-pill" style="padding:3px 7px;font-size:11px;"><input id="monToggleCost" type="checkbox" checked onchange="onMonitorFlagChanged()" />成本线</label>
+            <button class="ghost xs" type="button" onclick="refreshMonitorWall(true)">刷新全墙</button>
+            <button id="monFullscreenBtn" class="primary" type="button" onclick="toggleMonitorFullscreen()">全屏盯盘</button>
+          </div>
+        </div>
+
+        <!-- 自定义监控墙快速增删/批量导入条 -->
+        <div id="monCustomBar" class="monitor-custom-bar" style="display:none;">
+          <input id="monAddCodesInput" placeholder="输入股票/ETF代码（空格或逗号分隔，如 600519 300750 510300）" style="min-width:290px;" onkeydown="if(event.key==='Enter')addCustomMonitorCodes()" />
+          <button class="primary" type="button" onclick="addCustomMonitorCodes()">+ 添加至监控墙</button>
+          <span class="muted">|</span>
+          <button class="ghost xs" type="button" onclick="importPositionsToCustomWall()">导入当前持仓</button>
+          <select id="monImportGroupSelect"></select>
+          <button class="ghost xs" type="button" onclick="importWatchlistGroupToCustomWall()">导入该自选分组</button>
+          <button class="danger-ghost xs" type="button" onclick="clearCustomWallTiles()">清空自定格</button>
+          <span id="monStatusMsg" class="sub" style="margin-left:auto;">配置实时保存至服务端（多端同步）</span>
+        </div>
+
+        <div id="monGrid" class="monitor-grid"></div>
+      </section>
+
+      <!-- ==================== 工作区 3：自选股 & 分组 ==================== -->
+      <section id="ws-watchlist" class="workspace">
+        <div class="split-terminal">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <span class="card-title">自选股分组管理</span>
+                <span class="sub" style="margin-left:6px;">支持单股多分组归属 · 每行内嵌当日分时曲线 · 可一键整组推送至监控墙</span>
+              </div>
+              <button class="primary" type="button" onclick="openMonitorWithActiveWatchlistGroup()">当前组推入监控墙</button>
+            </div>
+
+            <div id="wlGroupPills" class="pill-row"></div>
+
+            <div class="form-grid">
+              <label class="field">新建/重命名分组名称<input id="wlNewGroupName" placeholder="如：AI算力 / 红利ETF / 待建仓" /></label>
+              <label class="field">批量添加代码（空格/逗号分隔）<input id="wlBatchCodes" placeholder="例如 600519 300750 589560" /></label>
+              <label class="field">备注(可选)<input id="wlNote" placeholder="如：回调关注" /></label>
+            </div>
+            <div class="label" style="margin-bottom:5px;">选择加入的目标分组（可多选）：</div>
+            <div id="wlAddGroupChecks" class="pill-row"></div>
+            <div class="pill-row">
+              <button class="ghost" type="button" onclick="createWatchlistGroup()">+ 新建分组</button>
+              <button class="ghost" type="button" onclick="renameCurrentGroup()">重命名当前组</button>
+              <button class="danger-ghost" type="button" onclick="deleteCurrentGroup()">删除当前组</button>
+              <button class="primary" type="button" onclick="addManualWatchlist()">添加到已选分组</button>
+            </div>
+
+            <div id="wlItemGroupEditor" class="card" style="display:none;margin:10px 0;background:var(--card-2);">
+              <div id="wlEditorTitle" class="label accent" style="margin-bottom:8px;">编辑分组归属</div>
+              <div id="wlEditorChecks" class="pill-row"></div>
+              <div class="pill-row" style="margin-bottom:0;">
+                <button class="primary" type="button" onclick="saveItemGroups()">保存多分组归属</button>
+                <button class="ghost" type="button" onclick="closeItemGroupEditor()">取消</button>
+              </div>
+            </div>
+
+            <div class="table-wrap" style="margin-top:8px;">
+              <table>
+                <thead>
+                  <tr id="wlHead">
+                    <th class="sortable" data-key="name" data-type="text" onclick="toggleWlSort(this)">证券<span class="sort-arrow"></span></th>
+                    <th style="width:108px;">当日分时</th>
+                    <th style="text-align:left;">所属分组</th>
+                    <th class="sortable" data-key="is_held" data-type="num" onclick="toggleWlSort(this)">状态<span class="sort-arrow"></span></th>
+                    <th class="sortable" data-key="last_price" data-type="num" onclick="toggleWlSort(this)">现价<span class="sort-arrow"></span></th>
+                    <th class="sortable" data-key="change_percent" data-type="num" onclick="toggleWlSort(this)">涨跌幅<span class="sort-arrow"></span></th>
+                    <th class="sortable" data-key="pe_dynamic" data-type="nullable_num" onclick="toggleWlSort(this)">PE动 / PB<span class="sort-arrow"></span></th>
+                    <th class="sortable" data-key="note" data-type="text" onclick="toggleWlSort(this)">备注<span class="sort-arrow"></span></th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="wlBody"></tbody>
+              </table>
+            </div>
+
+            <hr class="sep" />
+            <div class="label" style="margin-bottom:8px;">自选股分组 JSON 批量导入 / 导出（仅更新自选股与分组，绝不影响持仓与资金）</div>
+            <div class="pill-row">
+              <input id="wlJsonFile" type="file" accept=".json" style="width:auto;" />
+              <select id="wlImportMode" style="width:auto;">
+                <option value="false">合并导入（保留现有分组并去重）</option>
+                <option value="true">替换全部自选分组（保留持仓与资金）</option>
+              </select>
+              <button class="primary" type="button" onclick="importWatchlistJson()">导入自选 JSON</button>
+              <a href="/api/watchlist/export" download="watchlist_groups.json"><button class="ghost" type="button">导出自选 JSON</button></a>
+            </div>
+            <div id="wlMsg" class="msg"></div>
+          </div>
+
+          <!-- 自选股右侧共用联动预览区（由 JS 在切换时同步显示选中自选股） -->
+          <div id="wlInspectorHost"></div>
+        </div>
+      </section>
+
+      <!-- ==================== 工作区 4：交易与资金流水 + 快照校准 ==================== -->
+      <section id="ws-trade" class="workspace">
+        <div class="split-equal">
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            <div class="card">
+              <div class="card-head">
+                <span class="card-title">记一笔买卖 & 银证转账</span>
+              </div>
+              <div class="label" style="margin-bottom:8px;">输入代码、成交价与股数后自动按长江证券费率预填总费用（可覆写）</div>
+              <div class="form-grid">
+                <label class="field">证券代码<input id="tSymbol" placeholder="如 600519 或 589560" oninput="previewFee()" /></label>
+                <label class="field">方向
+                  <select id="tSide" onchange="previewFee()">
+                    <option value="BUY">买入</option>
+                    <option value="SELL">卖出</option>
+                  </select>
+                </label>
+                <label class="field">成交价(元)<input id="tPrice" type="number" step="0.001" placeholder="70.00" oninput="previewFee()" /></label>
+                <label class="field">成交股数<input id="tQty" type="number" step="100" placeholder="100" oninput="previewFee()" /></label>
+                <label class="field">总费用(留空自动估算)<input id="tFee" type="number" step="0.01" placeholder="自动估算" /></label>
+                <label class="field">简称(可选)<input id="tName" placeholder="自动拉取" /></label>
+              </div>
+              <div id="feePreview" class="sub" style="margin-bottom:8px;">费用预估：请输入代码、成交价与股数</div>
+              <button class="primary" type="button" onclick="submitTrade()">提交成交</button>
+
+              <hr class="sep" />
+              <div class="form-grid">
+                <label class="field">银证转账(正转入 / 负转出)<input id="transferAmt" type="number" step="0.01" placeholder="例如 50000 或 -5000" /></label>
+                <label class="field">转账备注(可选)<input id="transferNote" placeholder="例如 招行转入 / 盈利提取" /></label>
+              </div>
+              <button class="ghost" type="button" onclick="submitTransfer()">记录银证转账</button>
+              <div id="tradeMsg" class="msg"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <span class="card-title">持仓快照校准（尾差校正 / 首次录入）</span>
+                <button class="ghost xs" type="button" onclick="addCalRow()">+ 添加持仓行</button>
+              </div>
+              <div class="form-grid">
+                <label class="field">可用资金(元)<input id="cCashAvail" type="number" step="0.01" /></label>
+                <label class="field">冻结资金(元)<input id="cCashFrozen" type="number" step="0.01" value="0" /></label>
+                <label class="field">昨收总资产基准(可选)<input id="cPrevAsset" type="number" step="0.01" placeholder="留空保持当前" /></label>
+              </div>
+              <div id="calRows"></div>
+              <div class="pill-row" style="margin-top:8px;margin-bottom:0;">
+                <button class="primary" type="button" onclick="submitCalibrate()">保存校准快照</button>
+              </div>
+              <div id="calMsg" class="msg"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title">成交与资金历史流水</span>
+              <span id="logSummary" class="badge">加载中</span>
+            </div>
+            <div class="form-grid">
+              <label class="field">流水类型
+                <select id="logActionFilter" onchange="loadActivityLog(1)">
+                  <option value="">全部记录</option>
+                  <option value="TRADE">仅买卖成交</option>
+                  <option value="TRANSFER">仅银证转账</option>
+                  <option value="BUY">买入 (BUY)</option>
+                  <option value="SELL">卖出 (SELL)</option>
+                  <option value="CASH_IN">银证转入</option>
+                  <option value="CASH_OUT">银证转出</option>
+                </select>
+              </label>
+              <label class="field">代码或名称筛选
+                <input id="logSymbolFilter" placeholder="如 600519 或 茅台" onkeydown="if(event.key==='Enter')loadActivityLog(1)" />
+              </label>
+              <label class="field">起始日期<input id="logDateFrom" type="date" onchange="loadActivityLog(1)" /></label>
+              <label class="field">结束日期<input id="logDateTo" type="date" onchange="loadActivityLog(1)" /></label>
+              <label class="field">每页行数
+                <select id="logPageSize" onchange="loadActivityLog(1)">
+                  <option value="25" selected>25 行/页</option>
+                  <option value="50">50 行/页</option>
+                  <option value="100">100 行/页</option>
+                  <option value="200">200 行/页</option>
+                </select>
+              </label>
+            </div>
+            <div class="pill-row">
+              <button class="primary" type="button" onclick="loadActivityLog(1)">查询流水</button>
+              <button class="ghost" type="button" onclick="resetActivityFilter()">重置筛选</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>日期 / 时间</th>
+                    <th style="text-align:left;">类型</th>
+                    <th style="text-align:left;">证券 / 说明</th>
+                    <th>股数</th>
+                    <th>成交价</th>
+                    <th>成交/转账金额</th>
+                    <th>费用</th>
+                  </tr>
+                </thead>
+                <tbody id="activityLogBody"></tbody>
+              </table>
+            </div>
+            <div class="pill-row" style="margin-top:10px;margin-bottom:0;justify-content:flex-end;">
+              <button id="logPrevBtn" class="ghost" type="button" onclick="stepActivityPage(-1)">上一页</button>
+              <span id="logPageInfo" class="sub">1 / 1</span>
+              <button id="logNextBtn" class="ghost" type="button" onclick="stepActivityPage(1)">下一页</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 工作区 5：AI 识图 / 导表 ==================== -->
+      <section id="ws-import" class="workspace">
+        <div class="split-equal">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title">AI 截图解析 & 券商导表</span>
+            </div>
+            <div class="form-grid">
+              <label class="field">截图识别类型
+                <select id="ocrMode" onchange="toggleOcrTargetGroup()">
+                  <option value="trades">交易流水 / 交割单截图（自动反算精确手续费）</option>
+                  <option value="holdings">持仓汇总截图（生成差异 Diff 校准）</option>
+                  <option value="watchlist">自选股列表截图（导入指定自选分组）</option>
+                </select>
+              </label>
+              <label class="field" id="ocrGroupWrap" style="display:none;">导入目标自选分组
+                <select id="ocrTargetGroup"></select>
+              </label>
+              <label class="field">选择截图图片（或直接下方粘贴）
+                <input id="ocrFile" type="file" accept="image/*" onchange="onOcrFileInputChange(event)" />
+              </label>
+            </div>
+            <div id="ocrPasteZone" class="paste-zone" tabindex="0">
+              <div id="ocrPasteHint" class="paste-hint">支持直接按 Cmd+V / Ctrl+V 粘贴剪贴板截图，或将图片拖入此区域（无需先保存成文件）</div>
+              <div id="ocrPreviewWrap" class="paste-preview" style="display:none;">
+                <img id="ocrPreviewImg" alt="待识别截图预览" />
+                <div class="paste-meta">
+                  <div id="ocrImageInfo" class="sub"></div>
+                  <button class="ghost xs" type="button" onclick="clearOcrImage()">清除图片</button>
+                </div>
+              </div>
+            </div>
+            <div class="pill-row">
+              <button id="ocrSubmitBtn" class="primary" type="button" onclick="uploadOcrImage()">AI 自动解析截图</button>
+              <button id="ocrReadClipboardBtn" class="ghost" type="button" style="display:none;" onclick="readClipboardImage()">从剪贴板读取</button>
+              <span id="ocrStatusHint" class="sub"></span>
+            </div>
+
+            <hr class="sep" />
+            <div class="form-grid">
+              <label class="field">或导入长江证券汇智版 / 同花顺 CSV/TSV 持仓导出表
+                <input id="brokerFile" type="file" accept=".csv,.tsv,.txt" />
+              </label>
+            </div>
+            <button class="ghost" type="button" onclick="uploadBrokerFile()">解析持仓导出表</button>
+            <div id="importMsg" class="msg"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title">识别草稿核对与差异预览</span>
+            </div>
+            <div id="draftEmptyHint" class="sub" style="padding:24px 8px;text-align:center;">
+              在左侧粘贴/上传截图或导表后，识别结果与账本差异将实时呈现在此处供逐条核对。
+            </div>
+
+            <div id="tradesDraftArea" style="display:none;">
+              <div class="label" style="margin-bottom:6px;">识别出的交易流水草稿（已自动过滤配号/逆回购并反算手续费）</div>
+              <div id="tradesWarnings" class="sub" style="color:var(--warn);margin-bottom:6px;"></div>
+              <div class="form-grid">
+                <label class="field">入账方式
+                  <select id="batchResetMode">
+                    <option value="false" selected>追加记入当前账本（默认·日常增量成交）</option>
+                    <option value="true">清空原持仓与历史，仅按此流水从头重算（慎用）</option>
+                  </select>
+                </label>
+                <label class="field">末行可用资金校准(留空按流水推算)
+                  <input id="batchFinalCash" type="number" step="0.01" placeholder="自动识别末行本次金额" />
+                </label>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr><th>选</th><th>日期</th><th>操作</th><th>状态</th><th>代码</th><th>名称</th><th>股数</th><th>均价</th><th>费用/金额</th></tr>
+                  </thead>
+                  <tbody id="tradesDraftBody"></tbody>
+                </table>
+              </div>
+              <div style="margin-top:10px;">
+                <button class="primary" type="button" onclick="applyTradesBatch()">确认勾选记录并批量入账</button>
+              </div>
+            </div>
+
+            <div id="holdingsDraftArea" style="display:none;">
+              <div class="label" style="margin-bottom:6px;">持仓草稿与当前账本差异（请核对后再确认覆盖）</div>
+              <div id="draftWarnings" class="sub" style="color:var(--warn);margin-bottom:6px;"></div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>变更</th><th>代码</th><th>名称</th><th>原股数</th><th>新股数</th><th>原均价</th><th>新均价</th></tr></thead>
+                  <tbody id="draftBody"></tbody>
+                </table>
+              </div>
+              <div style="margin-top:10px;">
+                <button class="primary" type="button" onclick="applyPendingHoldingsDraft()">确认无误，应用到账本</button>
+              </div>
+            </div>
+
+            <div id="wlDraftArea" style="display:none;">
+              <div class="label" style="margin-bottom:6px;">识别出的自选股草稿（核对后一键加入所选分组）</div>
+              <div id="wlDraftWarnings" class="sub" style="color:var(--warn);margin-bottom:6px;"></div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>选</th><th>代码</th><th>名称</th><th>类型</th></tr></thead>
+                  <tbody id="wlDraftBody"></tbody>
+                </table>
+              </div>
+              <div style="margin-top:10px;">
+                <button class="primary" type="button" onclick="applyWatchlistDraft()">确认导入到自选分组</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 工作区 6：系统与设备设置（宽屏多列卡片） ==================== -->
+      <section id="ws-settings" class="workspace">
+        <div id="settingsMsg" class="msg" style="margin-top:0;margin-bottom:10px;"></div>
+        <div class="settings-masonry">
+          <div class="card">
+            <div class="card-head"><span class="card-title">运行策略、屏幕电源与 LCD 双风格</span></div>
+            <div class="form-grid">
+              <label class="field">盘中行情刷新间隔(秒)<input id="sTradingPoll" type="number" step="0.5" min="1" max="60" /></label>
+              <label class="field">休市行情刷新间隔(秒)<input id="sIdlePoll" type="number" step="5" min="5" max="600" /></label>
+              <label class="field">无操作自动关屏(秒，0=关闭)<input id="sScreenOffIdle" type="number" step="30" min="0" max="86400" /></label>
+              <label class="field">定时自动开关屏
+                <select id="sScreenScheduleEnabled">
+                  <option value="false">关闭</option>
+                  <option value="true">开启（按设定时刻自动亮/关屏）</option>
+                </select>
+              </label>
+              <label class="field">自动亮屏时间<input id="sScreenWakeTime" type="time" value="09:10" /></label>
+              <label class="field">自动关屏时间<input id="sScreenSleepTime" type="time" value="15:30" /></label>
+              <label class="field">定时开关屏生效日期
+                <select id="sScreenTradingOnly">
+                  <option value="true">仅工作日/交易日</option>
+                  <option value="false">每天</option>
+                </select>
+              </label>
+              <label class="field">正常/唤醒亮度(10~100%)<input id="sBacklightActive" type="number" min="10" max="100" /></label>
+              <label class="field">盘后自动调暗
+                <select id="sBacklightTakeover">
+                  <option value="false">关闭</option>
+                  <option value="true">开启</option>
+                </select>
+              </label>
+              <label class="field">盘后调暗亮度(0=息屏)<input id="sBacklightDim" type="number" min="0" max="100" /></label>
+              <label class="field">收盘调暗超时(秒)<input id="sBacklightTimeout" type="number" min="10" max="3600" /></label>
+              <label class="field">CardputerZero 屏幕风格（物理机按 T 热切）
+                <select id="sUiStyle">
+                  <option value="terminal">像素终端风（默认）</option>
+                  <option value="pixel">纯正点阵像素风（Fusion Pixel）</option>
+                </select>
+              </label>
+              <label class="field">走势图默认周期
+                <select id="sChartDefaultPeriod">
+                  <option value="intraday">分时走势</option>
+                  <option value="5m">5分钟 K 线</option>
+                  <option value="15m">15分钟 K 线</option>
+                  <option value="30m">30分钟 K 线</option>
+                  <option value="60m">60分钟 K 线</option>
+                  <option value="1D">日 K 线</option>
+                  <option value="1W">周 K 线</option>
+                  <option value="1M">月 K 线</option>
+                </select>
+              </label>
+              <label class="field">K 线默认显示均线（MA5/10/20）
+                <select id="sChartShowMa">
+                  <option value="true">开启</option>
+                  <option value="false">关闭</option>
+                </select>
+              </label>
+              <label class="field">走势图默认显示持仓成本线
+                <select id="sChartShowCostLine">
+                  <option value="true">开启（脱敏自动隐藏）</option>
+                  <option value="false">关闭</option>
+                </select>
+              </label>
+            </div>
+            <button class="primary" type="button" onclick="saveRuntimeSettings()">保存运行、显示与图表设置</button>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><span class="card-title">独立历史行情缓存库（data/market_cache.db）</span></div>
+            <div class="cache-stat-grid">
+              <div class="val-cell"><div class="val-k">缓存库大小</div><div id="mcDbSize" class="val-v">--</div><div id="mcDbPath" class="val-s">-</div></div>
+              <div class="val-cell"><div class="val-k">已缓存标的</div><div id="mcSymbolCount" class="val-v">--</div><div class="val-s">与 ledger.db 物理分离</div></div>
+              <div class="val-cell"><div class="val-k">K 线 / 分时条数</div><div id="mcBarCount" class="val-v">--</div><div id="mcIntradayCount" class="val-s">分时 -- 点</div></div>
+              <div class="val-cell"><div class="val-k">缓存命中率</div><div id="mcHitRate" class="val-v">--</div><div id="mcHitDetail" class="val-s">命中 0 / 未命中 0</div></div>
+            </div>
+            <div class="pill-row">
+              <button class="ghost" type="button" onclick="loadMarketCacheStats()">刷新统计</button>
+              <button class="danger-ghost" type="button" onclick="clearMarketCache()">清空历史行情缓存</button>
+            </div>
+
+            <hr class="sep" />
+            <div class="card-head" style="margin-bottom:8px;"><span class="card-title">账本单文件备份与恢复</span></div>
+            <div id="dbBackupRow" class="pill-row">
+              <a href="/api/export/db" download="ledger_backup.db"><button class="primary" type="button">下载 SQLite 备份 (.db)</button></a>
+              <input id="dbRestoreFile" type="file" accept=".db,.sqlite,.sqlite3" style="width:auto;" />
+              <button class="ghost" type="button" onclick="restoreDbBackup()">恢复 SQLite</button>
+            </div>
+            <div class="pill-row" style="margin-bottom:0;">
+              <a href="/api/export" download="ledger_backup.json"><button class="ghost" type="button">下载 JSON 完整备份</button></a>
+              <input id="jsonRestoreFile" type="file" accept=".json" style="width:auto;" />
+              <button class="ghost" type="button" onclick="restoreJsonBackup()">恢复 JSON</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><span class="card-title">AI 视觉解析接口配置（config/local.json）</span></div>
+            <div class="pill-row">
+              <button class="ghost xs" type="button" onclick="applyOcrPreset('openrouter')">OpenRouter（推荐）</button>
+              <button class="ghost xs" type="button" onclick="applyOcrPreset('deepseek')">DeepSeek</button>
+              <button class="ghost xs" type="button" onclick="applyOcrPreset('custom')">本地 Ollama</button>
+            </div>
+            <div class="form-grid">
+              <label class="field">API Endpoint URL<input id="oEndpoint" placeholder="https://openrouter.ai/api/v1/chat/completions" /></label>
+              <label class="field">模型名称 Model<input id="oModel" placeholder="google/gemini-2.5-flash" /></label>
+              <label class="field">API Key（留空保持不变）<input id="oApiKey" type="password" autocomplete="new-password" data-1p-ignore="true" placeholder="sk-or-v1-..." /></label>
+              <label class="field">超时(秒)<input id="oTimeout" type="number" min="5" max="120" value="30" /></label>
+            </div>
+            <button class="primary" type="button" onclick="saveOcrConfig()">保存 AI 视觉接口配置</button>
+
+            <hr class="sep" />
+            <div class="card-head" style="margin-bottom:8px;"><span class="card-title">长江证券个人费率模板</span></div>
+            <div class="form-grid">
+              <label class="field">股票佣金率<input id="fStockRate" step="0.0000001" /></label>
+              <label class="field">股票最低佣金(元)<input id="fStockMin" step="0.01" /></label>
+              <label class="field">ETF 佣金率<input id="fEtfRate" step="0.0000001" /></label>
+              <label class="field">ETF 最低佣金(元)<input id="fEtfMin" step="0.01" /></label>
+              <label class="field">卖出印花税率<input id="fStampRate" step="0.00001" /></label>
+              <label class="field">过户费率<input id="fTransferRate" step="0.000001" /></label>
+              <label class="field">佣金口径
+                <select id="fInclReg">
+                  <option value="true">全佣模式（含规费）</option>
+                  <option value="false">净佣模式（另收规费）</option>
+                </select>
+              </label>
+              <label class="field">规费率<input id="fRegRate" step="0.0000001" /></label>
+            </div>
+            <button class="primary" type="button" onclick="saveFeeProfile()">保存费率模板</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 全屏大弹窗走势与完整估值（支持从监控墙单格/侧边栏/历史清仓表放大） -->
+  <div id="chartModalBackdrop" class="chart-modal-backdrop" onclick="onChartBackdropClick(event)">
+    <div class="chart-modal" role="dialog" aria-modal="true" aria-labelledby="chartModalTitle">
+      <div class="card-head">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span id="chartModalTitle" class="inspector-title">--</span>
+            <span id="chartModalCode" class="badge">--</span>
+            <span id="chartModalType" class="badge">--</span>
+            <span id="chartModalCacheBadge" class="badge">--</span>
+          </div>
+          <div style="display:flex;align-items:baseline;gap:10px;margin-top:4px;flex-wrap:wrap;">
+            <span id="chartModalPrice" class="inspector-price">--</span>
+            <span id="chartModalChg" style="font-size:14px;font-weight:700;">--</span>
+            <span id="chartModalCostHint" class="sub"></span>
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button class="ghost" type="button" onclick="addModalSymbolToMonitor()">+ 加入监控墙</button>
+          <button class="ghost" type="button" onclick="closeChartModal()">关闭 ×</button>
+        </div>
+      </div>
+
+      <div id="chartValGrid" class="val-grid"></div>
+
+      <div class="pill-row" style="justify-content:space-between;margin:8px 0;">
+        <div id="chartPeriodBtns" class="period-group">
+          <button class="period-btn" type="button" data-period="intraday" onclick="switchChartPeriod('intraday')">分时</button>
+          <button class="period-btn" type="button" data-period="5m" onclick="switchChartPeriod('5m')">5m</button>
+          <button class="period-btn" type="button" data-period="15m" onclick="switchChartPeriod('15m')">15m</button>
+          <button class="period-btn" type="button" data-period="30m" onclick="switchChartPeriod('30m')">30m</button>
+          <button class="period-btn" type="button" data-period="60m" onclick="switchChartPeriod('60m')">60m</button>
+          <button class="period-btn" type="button" data-period="1D" onclick="switchChartPeriod('1D')">日K</button>
+          <button class="period-btn" type="button" data-period="1W" onclick="switchChartPeriod('1W')">周K</button>
+          <button class="period-btn" type="button" data-period="1M" onclick="switchChartPeriod('1M')">月K</button>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <label class="chk-pill"><input id="chartToggleMa" type="checkbox" checked onchange="onChartOptChanged()" />MA均线</label>
+          <label id="chartCostWrap" class="chk-pill"><input id="chartToggleCost" type="checkbox" checked onchange="onChartOptChanged()" />持仓成本线</label>
+          <button class="ghost" type="button" onclick="refreshActiveChart(true)">强制刷新</button>
+        </div>
+      </div>
+
+      <div class="crosshair-bar">
+        <div id="chartReadout">移动鼠标或单指在图上滑动查看精确价量</div>
+        <div id="chartLegend" class="chart-legend"></div>
+      </div>
+
+      <div class="chart-canvas-wrap-lg">
+        <canvas id="stockChartCanvas" class="chart-canvas"></canvas>
+        <div id="chartCanvasMsg" class="chart-overlay-msg">加载走势数据中...</div>
+      </div>
+
+      <div class="card-head" style="margin-top:8px;margin-bottom:0;">
+        <span id="chartSourceFoot" class="sub">数据源：--</span>
+        <span class="sub">快捷键：ESC 关闭 · ←/→ 切换周期</span>
+      </div>
+    </div>
+  </div>
+
+  <script src="/assets/charts.js"></script>
+  <script src="/assets/monitor.js"></script>
+  <script src="/assets/panels.js"></script>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

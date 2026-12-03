@@ -1,6 +1,6 @@
 # carputerStock 活跃任务清单（todo.md）
 
-> 详细设计与总验收表见 [cardputerzero-stock-monitor-plan.md](../plan/cardputerzero-stock-monitor-plan.md) 与 [kline-intraday-pixel-ui-plan.md](../plan/kline-intraday-pixel-ui-plan.md)。
+> 详细设计与总验收表见 [cardputerzero-stock-monitor-plan.md](../plan/cardputerzero-stock-monitor-plan.md)、[kline-intraday-pixel-ui-plan.md](../plan/kline-intraday-pixel-ui-plan.md) 与 [web-terminal-redesign-plan.md](../plan/web-terminal-redesign-plan.md)。
 
 ## 已完成并验证（本机 / 此前实机基线）
 
@@ -19,8 +19,15 @@
   - [x] 实机修复 `web.ifzq.gtimg.cn/minute/query` 单节点 501 限流（改为 `ifzq.gtimg.cn` 主/`web.ifzq.gtimg.cn` 备双域名回退 + Sparkline 预热 0.8s 节流与连续失败 2 次提前退避）
   - [x] 实机 ARM64 验证 Fusion Pixel 12px/10px 字体加载与 320×170 双风格渲染通过；守护进程实时 RSS ≈ 39.0MB（远低于 90MB 目标）
 
-## 待人工目视与长时间盘中验收
+- [x] **Phase 6 局域网宽屏交易终端重构（本机开发与自动化验证已完成，待提交与部署）**：
+  - [x] 将前端从单字符串拆分为模块化原生静态文件（`web/assets/{index.html,styles.css,charts.js,monitor.js,panels.js,app.js}`），零 npm / 零外网 CDN
+  - [x] 新增顶部常驻持仓资金 HUD 栏、左侧 6 工作区可折叠导航轨、16:9 / 21:9 双栏布局（行内嵌 96×26 迷你分时 Sparkline + 右侧常驻走势与估值联动面板）
+  - [x] 新增服务端持久化多端同步的「多行多列实时监控墙」（支持 1–5 行 × 1–6 列、持仓/自选分组/自定义列表来源、单格独立切周期、批量缓存优先拉取与一键全屏沉浸盯盘）及 Web 双风格热切（专业暗色终端 ↔ 紧凑像素终端）
+  - [x] 53/53 Python 测试（含双环境）、4 模块 `node --check`、Node VM Canvas/Monitor 运行时冒烟及 R1–R8 检核全部通过
 
+## 待授权提交、部署与人工目视验收
+
+- [ ] 获用户授权后提交 Phase 6 代码并同步部署至 CardputerZero `/home/pi/carputerStock` 重启服务
+- [ ] 在 16:9 与 21:9 桌面浏览器打开 `http://<Zero 的局域网 IP>:8080` 目视验收常驻资金 HUD 栏、行内迷你分时、多行多列实时监控墙、Web 双风格切换与服务端多端同步
 - [ ] 在 CardputerZero 320×170 物理屏点开 **Stock Monitor**，目视验收 `terminal` / `pixel` 双风格、`T` 键热切、长按 ESC 退出条与物理按键交互手感
-- [ ] 使用 Mac 与手机浏览器访问 `http://<Zero 的局域网 IP>:8080` 目视联调走势图弹窗、触屏十字光标、风格切换与缓存清理
 - [ ] 盘中连续运行 1 个交易日，持续观测守护进程 + 前台渲染总常驻内存（目标 < 90MB）与稳定性
