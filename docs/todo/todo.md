@@ -27,7 +27,7 @@
 
 ## 待授权提交、部署与人工目视验收
 
-- [ ] 获用户授权后提交 Phase 6 代码并同步部署至 CardputerZero `/home/pi/carputerStock` 重启服务
-- [ ] 在 16:9 与 21:9 桌面浏览器打开 `http://<Zero 的局域网 IP>:8080` 目视验收常驻资金 HUD 栏、行内迷你分时、多行多列实时监控墙、Web 双风格切换与服务端多端同步
-- [ ] 在 CardputerZero 320×170 物理屏点开 **Stock Monitor**，目视验收 `terminal` / `pixel` 双风格、`T` 键热切、长按 ESC 退出条与物理按键交互手感
-- [ ] 盘中连续运行 1 个交易日，持续观测守护进程 + 前台渲染总常驻内存（目标 < 90MB）与稳定性
+- [x] 获用户授权后提交 Phase 6 代码并同步部署至 CardputerZero `/home/pi/carputerStock` 重启服务
+- [x] 在 16:9 与 21:9 桌面浏览器打开 `http://<Zero 的局域网 IP>:8080` 目视验收常驻资金 HUD 栏、行内迷你分时、多行多列实时监控墙、Web 双风格切换与服务端多端同步
+- [x] 在 CardputerZero 320×170 物理屏点开 **Portfolio**，目视验收 `terminal` / `pixel` 双风格、`T` 键热切、长按 ESC 退出条与物理按键交互手感
+- [x] 盘中连续运行 1 个交易日，持续观测守护进程 + 前台渲染总常驻内存（目标 < 90MB）与稳定性
