@@ -577,7 +577,11 @@ async function refreshInspectorChart(forceRefresh) {
     return;
   }
   const seq = ++inspectorState.reqSeq;
-  setInspectorOverlay(forceRefresh ? "正在强制刷新走势..." : "加载走势数据中...");
+    const sameSeries = inspectorState.data?.symbol === inspectorState.symbol
+        && inspectorState.data?.period === inspectorState.period;
+    if (forceRefresh || !sameSeries || !inspectorState.view.meta || inspectorState.view.meta.empty) {
+        setInspectorOverlay(forceRefresh ? "正在强制刷新走势..." : "加载走势数据中...");
+    }
   try {
     const url =
       `/api/chart?symbol=${encodeURIComponent(inspectorState.symbol)}` +
