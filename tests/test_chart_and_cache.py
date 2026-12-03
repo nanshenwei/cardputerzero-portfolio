@@ -629,6 +629,56 @@ class TestMarketChartServiceAndWebApi(unittest.TestCase):
             # 确认清空行情缓存丝毫不影响个人持仓账本
             self.assertEqual(len(portfolio.get_snapshot().positions), 1)
 
+    def test_tencent_dual_host_fallback_and_warmer_backoff(self) -> None:
+        """验证腾讯双域名故障转移（规避单域名 501 限流）与 Sparkline 预热连续失败提前退避。"""
+        attempted_urls: list[str] = []
+
+        class _HostFallbackTencent(TencentChartProvider):
+            def _fetch_json(self, url: str) -> dict[str, object]:
+                attempted_urls.append(url)
+                if len(attempted_urls) == 1:
+                    raise RuntimeError("HTTP Error 501: Not Implemented")
+                return {
+                    "data": {
+                        "sh600519": {
+                            "data": {
+                                "date": "20261202",
+                                "data": ["0930 1470.58 333 48970314.00"],
+                            },
+                            "qt": {"sh600519": ["1", "贵州茅台", "600519", "1470.58", "1468.00"]},
+                        }
+                    }
+                }
+
+        provider = _HostFallbackTencent()
+        series = provider.fetch_intraday("sh600519")
+        self.assertEqual(len(attempted_urls), 2)
+        self.assertIn("ifzq.gtimg.cn", attempted_urls[0])
+        self.assertIn("web.ifzq.gtimg.cn", attempted_urls[1])
+        self.assertEqual(len(series.points), 1)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            metrics = MetricsRegistry()
+            ledger_store = SqliteLedgerStore(root / "ledger.db", root / "backups", metrics=metrics)
+            portfolio = PortfolioService(store=ledger_store, metrics=metrics)
+            portfolio.add_watchlist_items_to_groups(
+                ["default"],
+                [{"symbol": "600519"}, {"symbol": "300750"}, {"symbol": "510300"}, {"symbol": "603296"}],
+            )
+            failing = _StubChartProvider("tencent", should_fail=True)
+            cache_store = SqliteMarketCacheStore(root / "market_cache.db")
+            chart_service = MarketChartService(
+                cache_store=cache_store,
+                providers=[failing],
+                portfolio_service=portfolio,
+                metrics=metrics,
+            )
+            warmed = chart_service.warm_sparklines_once()
+            self.assertEqual(warmed, 0)
+            # 连续失败 2 次后提前终止预热循环，不会打满全部 4 只股票
+            self.assertEqual(failing.intraday_calls, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

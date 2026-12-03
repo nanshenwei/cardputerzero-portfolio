@@ -22,15 +22,26 @@ from carputer_stock.infra.observability import MetricsRegistry, get_logger
 
 
 _LOGGER = get_logger("infra.chart_provider")
-_USER_AGENT = "Mozilla/5.0 (Linux; aarch64) carputerStock/0.5"
+_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
 _AVG_PREC = Decimal("0.0001")
 _SHARES_PER_LOT = Decimal("100")
 
-_TENCENT_MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={symbol}"
-_TENCENT_FQKLINE_URL = (
-    "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},{period_key},,,{count},qfq"
+# ifzq.gtimg.cn 优先，web.ifzq.gtimg.cn 作同协议备机（规避单节点 501 限流）
+_TENCENT_MINUTE_URLS = (
+    "https://ifzq.gtimg.cn/appstock/app/minute/query?code={symbol}",
+    "https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={symbol}",
 )
-_TENCENT_MKLINE_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={symbol},{period_key},,{count}"
+_TENCENT_FQKLINE_URLS = (
+    "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},{period_key},,,{count},qfq",
+    "https://ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},{period_key},,,{count},qfq",
+)
+_TENCENT_MKLINE_URLS = (
+    "https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={symbol},{period_key},,{count}",
+    "https://web.ifzq.gtimg.cn/appstock/app/kline/mkline?param={symbol},{period_key},,{count}",
+)
 
 _TENCENT_FQ_PERIOD_KEYS: dict[ChartPeriod, str] = {
     ChartPeriod.D1: "day",
@@ -197,10 +208,10 @@ class TencentChartProvider(ChartProvider):
         return "tencent"
 
     def fetch_intraday(self, symbol: str) -> IntradaySeriesResult:
-        """从 web.ifzq.gtimg.cn 拉取单只标的当日分时走势。"""
+        """从腾讯财经双接入节点拉取单只标的当日分时走势。"""
         normalized = normalize_symbol(symbol)
-        url = _TENCENT_MINUTE_URL.format(symbol=normalized)
-        payload = self._fetch_json(url)
+        urls = tuple(template.format(symbol=normalized) for template in _TENCENT_MINUTE_URLS)
+        payload = self._fetch_json_with_fallback(urls)
         return self.parse_intraday_payload(normalized, payload)
 
     def fetch_kline(self, symbol: str, period: ChartPeriod, count: int = 160) -> KlineSeriesResult:
@@ -210,14 +221,20 @@ class TencentChartProvider(ChartProvider):
 
         if period in _TENCENT_FQ_PERIOD_KEYS:
             period_key = _TENCENT_FQ_PERIOD_KEYS[period]
-            url = _TENCENT_FQKLINE_URL.format(symbol=normalized, period_key=period_key, count=safe_count)
+            urls = tuple(
+                template.format(symbol=normalized, period_key=period_key, count=safe_count)
+                for template in _TENCENT_FQKLINE_URLS
+            )
         elif period in _TENCENT_MINUTE_PERIOD_KEYS:
             period_key = _TENCENT_MINUTE_PERIOD_KEYS[period]
-            url = _TENCENT_MKLINE_URL.format(symbol=normalized, period_key=period_key, count=safe_count)
+            urls = tuple(
+                template.format(symbol=normalized, period_key=period_key, count=safe_count)
+                for template in _TENCENT_MKLINE_URLS
+            )
         else:
             raise ValueError(f"腾讯 K 线接口不支持周期: {period.value}")
 
-        payload = self._fetch_json(url)
+        payload = self._fetch_json_with_fallback(urls)
         return self.parse_kline_payload(normalized, period, payload)
 
     def parse_intraday_payload(self, symbol: str, payload: dict[str, object]) -> IntradaySeriesResult:
@@ -377,9 +394,26 @@ class TencentChartProvider(ChartProvider):
         parsed = _parse_positive_price(fields[4])
         return parsed if parsed is not None else ZERO
 
+    def _fetch_json_with_fallback(self, urls: tuple[str, ...]) -> dict[str, object]:
+        """依次尝试腾讯主/备接入域名，规避单域名临时 501 或限流。"""
+        last_error: Exception | None = None
+        for url in urls:
+            try:
+                return self._fetch_json(url)
+            except (RuntimeError, ValueError) as exc:
+                last_error = exc
+
+        raise last_error if last_error is not None else RuntimeError("腾讯图表接口无可用地址")
+
     def _fetch_json(self, url: str) -> dict[str, object]:
         """发起 HTTPS 请求并解码 JSON 响应字典。"""
-        request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": _USER_AGENT,
+                "Referer": "https://gu.qq.com/",
+            },
+        )
         try:
             with urllib.request.urlopen(request, timeout=self._timeout_seconds) as response:
                 raw_bytes = response.read()

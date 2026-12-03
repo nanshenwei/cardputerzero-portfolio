@@ -376,11 +376,12 @@ CREATE TABLE IF NOT EXISTS kline_meta (
 - [x] 按 `engineering-guidelines.md` §2.8 执行 R1–R8 可读性与契约自检（机械与人工分开记录）：
   - **机械检查**（25 个 Phase 5 涉及文件）：Python `py_compile`/AST 检核、UTF-8/LF/末尾换行/零 Tab/零行尾空白/零分号多语句/全文件 ≤120 列（已修复 66 处超宽行，最终 0 违例）、零 `print()`、零分层越界导入、`node --check` 与 Node VM Canvas 运行时冒烟通过、52/52 单测（含 Pillow 与无 Pillow 双环境）全部通过；
   - **人工核对**（`domain/indicators.py`、`infra/market_cache_store.py`、`service/market_chart_service.py`、`ui/pixel_font.py`、`ui/chart_renderer.py`、`ui/renderer.py`、`web/static_page.py`）：复核模块职责边界、锁外网络请求线程安全、本地变量命名（已同步收紧 `ui/renderer.py` 局部字体变量命名）与注释契约一致性（已修正 `ui/pixel_font.py` 文件头回退描述并移除未用 `fallback_cjk` 键）；重新生成并目视确认 `terminal` / `pixel` 双风格 2× 预览图无回归。
-- [ ] 同步代码与像素字体至 CardputerZero 实机（需用户明确授权远程写入后执行），实机验收以下项目（当前均标为未验证）：
-  - [ ] 实机直连腾讯/东财拉取分时与 K 线并落库 `data/market_cache.db`，二次打开命中本地缓存；
-  - [ ] 320×170 物理屏目视验收 `terminal` 与 `pixel` 双风格清晰度、长按 ESC 退出条、按键响应延迟；
-  - [ ] Mac / 手机真机浏览器访问局域网 Web 后台目视核对分时/K 线弹窗、十字光标与缓存清理；
-  - [ ] 常驻守护进程 + 前台开屏连续运行内存监控（目标总常驻内存 < 90MB）。
+- [x] 同步代码与像素字体至 CardputerZero 实机（已获授权部署至 `/home/pi/carputerStock` 并重启 `carputer-stock.service`，保留原 `data/ledger.db`）：
+  - [x] ARM64 实机 53/53 单测通过（2.69s）；直连腾讯 `ifzq.gtimg.cn` 拉取分时（242 点，218.9ms → 二次缓存命中 33.1ms）、日K（160 根 + MA20，跨重启缓存命中 39.2ms）与 ETF 5m（120 根且 PE/PB 隐藏，35.0ms），独立 `data/market_cache.db` 落库 1.1MB（32 标的、7502 分时点、命中率 97.1%）；同步修复了实机探测到的 `web.ifzq.gtimg.cn/minute/query` 单节点 501 限流（新增双域名故障转移 + 预热 0.8s 节流与连续失败 2 次提前退避）；
+  - [x] ARM64 Pillow 11.1.0 加载 Fusion Pixel 12px/10px 字体（`has_pixel_font=True`）与 320×170 双风格离屏渲染验证通过；重启后守护进程稳定运行，实时 RSS ≈ 39.0MB（远低于 90MB 目标）；
+  - [ ] 320×170 物理屏目视验收 `terminal` 与 `pixel` 双风格清晰度、`T` 键热切、长按 ESC 退出条与物理按键手感（待用户实机操作确认）；
+  - [ ] Mac / 手机真机浏览器访问 `http://<Zero 的局域网 IP>:8080` 目视核对分时/K 线弹窗、触屏十字光标与缓存清理（待用户浏览器确认）；
+  - [ ] 盘中连续运行 1 个交易日叠加前台开屏持续观测总常驻内存（目标 < 90MB）与稳定性。
 
 ---
 

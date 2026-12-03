@@ -56,7 +56,8 @@ _MAX_SPARKLINE_ENTRIES = 64
 _FULL_SYNC_MAX_AGE_DAYS = 7
 _SPARKLINE_WARM_INTERVAL_TRADING = 90.0
 _SPARKLINE_WARM_INTERVAL_IDLE = 300.0
-_SPARKLINE_THROTTLE_SECONDS = 0.25
+_SPARKLINE_THROTTLE_SECONDS = 0.8
+_SPARKLINE_MAX_CONSECUTIVE_ERRORS = 2
 _SPARKLINE_MAX_POINTS = 48
 
 _ACTIVE_SESSIONS = frozenset({MarketSessionState.CALL_AUCTION, MarketSessionState.TRADING})
@@ -761,16 +762,23 @@ class MarketChartService:
             self._wake_event.wait(timeout=sleep_sec)
 
     def warm_sparklines_once(self) -> int:
-        """单轮串行预热当前追踪标的（上限 30 只）的迷你分时，返回本轮更新只数。"""
+        """单轮串行预热当前追踪标的（上限 30 只）的迷你分时，连续失败时提前退避防限流。"""
         symbols = self._portfolio_service.get_tracked_symbols()[:30]
         warmed = 0
+        consecutive_errors = 0
         for sym in symbols:
             if self._stop_event.is_set():
                 break
 
             snap = self.get_chart(sym, ChartPeriod.INTRADAY, force_refresh=False)
-            if snap.intraday_points:
+            if snap.intraday_points and not snap.error_message:
                 warmed += 1
+                consecutive_errors = 0
+            elif snap.error_message:
+                consecutive_errors += 1
+                if consecutive_errors >= _SPARKLINE_MAX_CONSECUTIVE_ERRORS:
+                    _LOGGER.warning("后台 Sparkline 预热连续失败 %d 次，本轮提前退避", consecutive_errors)
+                    break
 
             if not snap.cache_hit:
                 self._stop_event.wait(timeout=_SPARKLINE_THROTTLE_SECONDS)
