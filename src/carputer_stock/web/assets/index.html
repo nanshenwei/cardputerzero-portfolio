@@ -62,6 +62,7 @@
         style="display:none;width:110px;padding:4px 7px;font-size:12px;"
       />
       <button id="webThemeBtn" class="ghost" type="button" onclick="toggleWebTheme()" title="切换专业暗色终端风 / 紧凑像素终端风">终端风</button>
+      <button data-native-fullscreen class="ghost" type="button" onclick="toggleWebFullscreen()">全屏</button>
       <button id="privacyBtn" class="ghost" type="button" onclick="togglePrivacy()">脱敏</button>
       <button class="ghost" type="button" onclick="triggerRefresh()">刷新行情</button>
     </div>
@@ -314,7 +315,8 @@
               <button class="snap-btn active" type="button" data-snap-btn onclick="toggleChartSnap()" title="切换鼠标吸附（关闭可自由查看任意价位与涨跌幅）">吸附:开</button>
             </div>
             <button class="ghost xs" type="button" onclick="refreshMonitorWall(true)">刷新全墙</button>
-            <button id="monFullscreenBtn" class="primary" type="button" onclick="toggleMonitorFullscreen()">全屏盯盘</button>
+            <button id="monFullscreenBtn" class="primary" type="button"
+                    onclick="toggleWebFullscreen('monitor')">全屏盯盘</button>
           </div>
         </div>
 
@@ -786,6 +788,8 @@
         </div>
         <div style="display:flex;gap:6px;">
           <button class="ghost" type="button" onclick="addModalSymbolToMonitor()">+ 加入监控墙</button>
+          <button data-native-fullscreen class="ghost" type="button"
+                  onclick="toggleWebFullscreen('chart')">全屏</button>
           <button class="ghost" type="button" onclick="closeChartModal()">关闭 ×</button>
         </div>
       </div>

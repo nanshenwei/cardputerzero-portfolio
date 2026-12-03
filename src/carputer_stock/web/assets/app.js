@@ -397,10 +397,7 @@ function switchWorkspace(wsName) {
     btn.classList.toggle("active", btn.dataset.ws === wsName);
   });
 
-  const shell = document.getElementById("appShell");
-  if (shell) {
-    shell.classList.toggle("monitor-fullscreen", monitorState.fullscreen && wsName === "monitor");
-  }
+  syncWebFullscreen();
 
   mountInspectorIntoWorkspace(wsName);
 
@@ -752,6 +749,9 @@ function openChartModal(symbol, periodOverride) {
 }
 
 function closeChartModal() {
+  if (fullscreenElement() === document.getElementById("chartModalBackdrop")) {
+    toggleWebFullscreen("chart");
+  }
   modalChartState.open = false;
   modalChartState.hoverIdx = -1;
   modalChartState.hoverPoint = null;
@@ -1207,7 +1207,66 @@ function updateHoverTarget(targetState, hit) {
   return Math.round(prevPt.relX) !== Math.round(hit.relX) || Math.round(prevPt.relY) !== Math.round(hit.relY);
 }
 
+/** 按浏览器实际状态同步控件，覆盖 Esc、浏览器自行退出和工作区切换。 */
+function fullscreenElement() {
+    return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+
+function nativeFullscreenEnabled() {
+    return document.fullscreenEnabled ?? document.webkitFullscreenEnabled ?? false;
+}
+
+function syncWebFullscreen() {
+    const active = Boolean(fullscreenElement());
+    const supported = nativeFullscreenEnabled();
+    const monitorFocus = activeWorkspace === "monitor" && (active || monitorState.focusFallback);
+    document.documentElement.classList.toggle("web-fullscreen", active);
+    document.getElementById("appShell").classList.toggle("monitor-fullscreen", monitorFocus);
+    document.querySelectorAll("[data-native-fullscreen]").forEach((button) => {
+        button.hidden = !supported;
+        button.textContent = active ? "退出全屏" : "全屏";
+    });
+    const monitorButton = document.getElementById("monFullscreenBtn");
+    if (active) {
+        monitorButton.textContent = "退出全屏";
+    } else if (monitorState.focusFallback) {
+        monitorButton.textContent = "退出专注模式";
+    } else {
+        monitorButton.textContent = supported ? "全屏盯盘" : "专注盯盘";
+    }
+}
+
+async function toggleWebFullscreen(view = "page") {
+    const wall = view === "monitor";
+    const active = fullscreenElement();
+    try {
+        if (active) {
+            const exit = document.exitFullscreen || document.webkitExitFullscreen;
+            await exit.call(document);
+        } else if (wall && (monitorState.focusFallback || !nativeFullscreenEnabled())) {
+            monitorState.focusFallback = !monitorState.focusFallback;
+        } else {
+            const target = view === "chart" ? document.getElementById("chartModalBackdrop") : document.documentElement;
+            const enter = target.requestFullscreen || target.webkitRequestFullscreen;
+            await enter.call(target);
+            monitorState.focusFallback = false;
+        }
+    } catch {
+        if (wall && !active) {
+            monitorState.focusFallback = true;
+            setMonitorStatusMsg("浏览器未允许全屏，已切换为专注模式。", false);
+        } else {
+            window.alert("浏览器未能切换全屏，可从浏览器菜单切换。");
+        }
+    }
+    syncWebFullscreen();
+    requestAnimationFrame(redrawActiveCharts);
+}
+
 function initGlobalInteractions() {
+  document.addEventListener("fullscreenchange", syncWebFullscreen);
+  document.addEventListener("webkitfullscreenchange", syncWebFullscreen);
+  syncWebFullscreen();
   bindCanvasCrosshair(
     "inspectorChartCanvas",
     "inspector",
@@ -1241,6 +1300,9 @@ function initGlobalInteractions() {
     const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
     const keyLower = String(ev.key || "").toLowerCase();
 
+    if (ev.key === "Escape" && fullscreenElement()) {
+      return;
+    }
     if (modalChartState.open) {
       if (ev.key === "Escape") {
         closeChartModal();
@@ -1286,8 +1348,8 @@ function initGlobalInteractions() {
       return;
     }
 
-    if (ev.key === "Escape" && monitorState.fullscreen) {
-      toggleMonitorFullscreen();
+    if (ev.key === "Escape" && activeWorkspace === "monitor" && monitorState.focusFallback) {
+      toggleWebFullscreen("monitor");
       return;
     }
 
@@ -1340,8 +1402,8 @@ function initGlobalInteractions() {
     };
     if (wsShortcuts[ev.key]) {
       switchWorkspace(wsShortcuts[ev.key]);
-    } else if ((ev.key === "f" || ev.key === "F") && activeWorkspace === "monitor") {
-      toggleMonitorFullscreen();
+    } else if ((ev.key === "f" || ev.key === "F") && !ev.repeat && activeWorkspace === "monitor") {
+      toggleWebFullscreen("monitor");
     }
   });
 }

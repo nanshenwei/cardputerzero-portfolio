@@ -11,7 +11,7 @@ const monitorState = {
   tileHover: new Map(), // key: tileId -> hoverPoint
   tileViewport: new Map(), // key: tileId -> { visibleBars, panOffset }
   tileLocalPeriods: new Map(), // 针对 positions / watchlist_group 模式的临时单格周期覆写
-  fullscreen: false,
+  focusFallback: false,
   reqSeq: 0,
   lastLayoutSignature: "",
 };
@@ -997,19 +997,6 @@ function clearCustomWallTiles() {
     "已清空自定义监控格",
     false,
   );
-}
-
-function toggleMonitorFullscreen() {
-  monitorState.fullscreen = !monitorState.fullscreen;
-  const shell = document.getElementById("appShell");
-  const btn = document.getElementById("monFullscreenBtn");
-  if (shell) {
-    shell.classList.toggle("monitor-fullscreen", monitorState.fullscreen && activeWorkspace === "monitor");
-  }
-  if (btn) {
-    btn.textContent = monitorState.fullscreen ? "退出全屏" : "全屏盯盘";
-  }
-  setTimeout(redrawAllMonitorTiles, 60);
 }
 
 /** 从总览或自选一键跳转监控墙并展示对应标的。 */

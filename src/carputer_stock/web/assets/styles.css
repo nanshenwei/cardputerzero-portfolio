@@ -1418,6 +1418,29 @@ canvas.chart-canvas {
   overflow: hidden;
 }
 
+/* 原生全屏时，让单股图表占用估值和工具栏以外的可用高度。 */
+.web-fullscreen .chart-modal-backdrop.open {
+    padding: 0;
+}
+
+.web-fullscreen .chart-modal {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    border-radius: 0;
+}
+
+.web-fullscreen .chart-modal > * {
+    flex-shrink: 0;
+}
+
+.web-fullscreen .chart-modal .chart-canvas-wrap-lg {
+    flex: 1 0 200px;
+}
+
 /* ================= 辅助组件样式（分组标签/流水/识图/缓存卡） ================= */
 
 .grp-tags {
