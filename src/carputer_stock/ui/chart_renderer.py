@@ -821,25 +821,30 @@ def _draw_right_price_axis(
 ) -> None:
     """分时逐条标注网格价格；K 线使用高低参考价。两者均单独标出可见末价。"""
     axis_x = x1 + 4
-    tag_top = max(y0 - 2, min(y1 - 10, last_y - 6))
     if grid_ticks is None:
         format_price = _format_axis_price
+        tag_top = max(y0 - 2, min(y1 - 10, last_y - 6))
         ticks = [(price, y) for price, y in ((hi_val, y0), (lo_val, y1)) if abs(y - last_y) > 12]
     else:
         format_price = _format_price
+        tag_top = last_y - 6
         ticks = grid_ticks
-        # 右轴与量柱区相邻；色块与刻度冲突时移至量柱右侧，参考虚线仍在实际价位。
-        if any(abs(y - last_y) <= 12 for _, y in ticks):
-            tag_top = _VOL_BOX[3] - 11
 
+    tag_box = (x1 + 2, tag_top, width - 2, tag_top + 12)
+    price_font = fonts["num_tiny"]
     for price, y in ticks:
+        label = format_price(price, is_etf)
         label_top = y - 5 if grid_ticks is not None else max(y0 - 4, y - 5)
+        if grid_ticks is not None:
+            # 现价色块始终与虚线同高；整项跳过碰到色块的刻度，以免留下半个数字。
+            _, glyph_top, _, glyph_bottom = price_font.getbbox(label)
+            if label_top + glyph_top <= tag_box[3] and label_top + glyph_bottom > tag_top:
+                continue
         draw_text(
-            draw, (axis_x, label_top), format_price(price, is_etf),
-            fill=theme.muted_rgb, font=fonts["num_tiny"], is_pixel=is_pixel,
+            draw, (axis_x, label_top), label,
+            fill=theme.muted_rgb, font=price_font, is_pixel=is_pixel,
         )
     draw_dotted_hline(draw, x0, x1, last_y, last_col, step=3)
-    tag_box = (x1 + 2, tag_top, width - 2, tag_top + 12)
     draw_pill(draw, tag_box, fill=last_col, is_pixel=is_pixel, radius=2)
     draw_centered_text(
         draw,

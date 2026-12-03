@@ -944,25 +944,28 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
             self.assertEqual(sorted(prices_without_close), sorted(prices))
             labels.assert_not_called()
 
-    def test_intraday_price_labels_survive_last_price_overlap(self) -> None:
-        """现价靠近底线时，右轴仍逐条标注分时网格；ETF 用三位小数。"""
+    def test_intraday_price_marker_aligns_with_line_and_covers_overlapping_tick(self) -> None:
+        """现价靠近底线时色块仍居中，避让相撞的价格刻度，ETF 保留三位小数。"""
         from unittest.mock import Mock, patch
 
         from carputer_stock.ui import chart_renderer
         from carputer_stock.ui.theme import CN_THEME
 
         ticks = [(Decimal("14.460") - Decimal("0.035") * step, 49 + step * 18) for step in range(5)]
+        font = Mock()
+        font.getbbox.return_value = (0, 1, 30, 10)
         with (
             patch.object(chart_renderer, "draw_text") as price_labels,
             patch.object(chart_renderer, "draw_centered_text") as marker,
         ):
             chart_renderer._draw_right_price_axis(
                 Mock(), 320, 38, 266, 49, 123, ticks[0][0], ticks[-1][0], Decimal("14.321"),
-                120, CN_THEME.up_rgb, True, CN_THEME, {"num_tiny": object()}, True, grid_ticks=ticks,
+                120, CN_THEME.up_rgb, True, CN_THEME, {"num_tiny": font}, True, grid_ticks=ticks,
             )
         drawn = [(call.args[2], call.args[1][1] + 5) for call in price_labels.call_args_list]
-        self.assertEqual(drawn, [(f"{price:.3f}", y) for price, y in ticks])
-        self.assertGreater(marker.call_args.args[1][1], 123)
+        self.assertEqual(drawn, [(f"{price:.3f}", y) for price, y in ticks[:-1]])
+        _, top, _, bottom = marker.call_args.args[1]
+        self.assertEqual((top + bottom) / 2, 120)
         self.assertEqual(marker.call_args.args[2], "14.321")
 
     def test_kline_period_priority_and_zero_zoom_pan_rendering(self) -> None:
