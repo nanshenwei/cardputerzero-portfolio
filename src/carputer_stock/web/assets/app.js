@@ -81,15 +81,11 @@ function redrawActiveCharts() {
 }
 
 function syncChartViewControls() {
-  document.querySelectorAll("[data-yscale]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.yscale === chartViewPrefs.yScale);
-  });
-  const isZoomed = Math.abs(chartViewPrefs.yZoom - 1) > 0.03;
-  const zoomText = `${chartViewPrefs.yZoom.toFixed(1)}x`;
-  document.querySelectorAll("[data-yzoom-badge]").forEach((el) => {
-    el.textContent = zoomText;
-    el.style.display = isZoomed ? "inline-block" : "none";
-  });
+  for (const group of document.querySelectorAll("[data-y-controls]")) {
+      const target = group.dataset.yControls;
+      const meta = target === "monitor" ? null : resolveKlineTarget(target).state.renderMeta;
+      syncYControls(group, meta);
+  }
   document.querySelectorAll("[data-snap-btn]").forEach((btn) => {
     const snap = chartViewPrefs.snapCrosshair;
     btn.textContent = snap ? "吸附:开" : "吸附:关(自由)";
@@ -98,7 +94,32 @@ function syncChartViewControls() {
   });
 }
 
+function syncYControls(group, meta) {
+    const intraday = !meta || meta.mode !== "kline";
+    group.style.display = intraday ? "" : "none";
+    const scale = meta?.yScale ?? chartViewPrefs.yScale;
+    const zoom = meta?.yZoom ?? chartViewPrefs.yZoom;
+    group.querySelectorAll("[data-yscale]").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.yscale === scale);
+    });
+    const badge = group.querySelector("[data-yzoom-badge]");
+    badge.textContent = `${zoom.toFixed(2)}×`;
+    badge.style.display = Math.abs(zoom - 1) > 0.001 ? "inline-block" : "none";
+}
+
+// 工具栏设置全局分时偏好，滚轮和双击仅覆盖指针所在画布。
+function clearLocalYOverrides() {
+    document.querySelectorAll("canvas.chart-canvas, #monGrid canvas").forEach(canvas => {
+        const view = intradayViews.get(canvas);
+        if (view) {
+            delete view.yScale;
+            delete view.yZoom;
+        }
+    });
+}
+
 function setChartYScale(scale) {
+  clearLocalYOverrides();
   chartViewPrefs.yScale = normalizeYScaleOption(scale);
   chartViewPrefs.yZoom = 1;
   saveChartViewPrefs();
@@ -106,26 +127,26 @@ function setChartYScale(scale) {
   redrawActiveCharts();
 }
 
-function stepChartYZoom(dir) {
-  const factor = dir > 0 ? 1.25 : 0.8;
-  let next = normalizeYZoomOption(chartViewPrefs.yZoom * factor);
-  if (Math.abs(next - 1) < 0.08) {
-    next = 1;
-  }
-  chartViewPrefs.yZoom = Number(next.toFixed(2));
+function stepChartYZoom(dir, button) {
+  const target = button.closest("[data-y-controls]").dataset.yControls;
+  const meta = target === "monitor" ? null : resolveKlineTarget(target).state.renderMeta;
+  const startingZoom = meta?.yZoom ?? chartViewPrefs.yZoom;
+  chartViewPrefs.yScale = meta?.yScale ?? chartViewPrefs.yScale;
+  clearLocalYOverrides();
+  chartViewPrefs.yZoom = normalizeYZoomOption(startingZoom * WHEEL_ZOOM_RATIO ** dir);
   saveChartViewPrefs();
   syncChartViewControls();
   redrawActiveCharts();
 }
 
-function resetChartYZoom() {
-  if (Math.abs(chartViewPrefs.yZoom - 1) <= 0.01) {
-    return;
-  }
-  chartViewPrefs.yZoom = 1;
-  saveChartViewPrefs();
-  syncChartViewControls();
-  redrawActiveCharts();
+function resetChartView(targetName) {
+    const ctx = resolveKlineTarget(targetName);
+    if (ctx.state.period === "intraday") {
+        resetIntradayView(document.getElementById(ctx.canvasId));
+        ctx.redraw();
+    } else {
+        resetKlineViewport(targetName);
+    }
 }
 
 function toggleChartSnap() {
@@ -157,6 +178,7 @@ function resolveKlineTarget(targetName) {
 function syncKlineRangeControls(targetName) {
   const ctx = resolveKlineTarget(targetName);
   const meta = ctx.state.renderMeta;
+  syncYControls(document.querySelector(`[data-y-controls="${targetName}"]`), meta);
   const isKline = Boolean(meta && meta.mode === "kline" && !meta.empty);
   const groupEl = document.getElementById(ctx.groupId);
   if (groupEl) {
@@ -1070,7 +1092,6 @@ function bindCanvasCrosshair(canvasId, targetName, getMeta, setHoverState, redra
   if (!canvas) {
     return;
   }
-  const isModal = targetName === "modal";
   let dragging = false;
   let dragStartX = 0;
   let dragStartPan = 0;
@@ -1134,35 +1155,12 @@ function bindCanvasCrosshair(canvasId, targetName, getMeta, setHoverState, redra
       onClear();
     }
   });
-  canvas.addEventListener(
-    "wheel",
-    (ev) => {
-      const meta = getMeta();
-      const hit = hitTestChartPointer(canvas, meta, ev.clientX, ev.clientY);
-      if (ev.shiftKey || hit.inRightAxis) {
-        ev.preventDefault();
-        stepChartYZoom(ev.deltaY < 0 ? 1 : -1);
-        return;
-      }
-      if (meta && meta.mode === "kline" && !meta.empty) {
-        if (Math.abs(ev.deltaX) > Math.abs(ev.deltaY) && Math.abs(ev.deltaX) >= 4) {
-          ev.preventDefault();
-          const stepBars = Math.max(1, Math.round(Math.abs(ev.deltaX) / Math.max(meta.step || 6, 4)));
-          panKlineViewport(targetName, ev.deltaX < 0 ? stepBars : -stepBars, true);
-          return;
-        }
-        if (ev.ctrlKey || ev.metaKey || isModal) {
-          ev.preventDefault();
-          zoomKlineViewport(targetName, ev.deltaY < 0 ? 1 : -1);
-        }
-      }
-    },
-    { passive: false },
-  );
-  canvas.addEventListener("dblclick", () => {
-    resetChartYZoom();
-    resetKlineViewport(targetName);
-  });
+  bindChartWheel(canvas, getMeta, (visibleBars, panOffset) => {
+      const { state } = resolveKlineTarget(targetName);
+      state.klineVisibleBars = visibleBars;
+      state.klinePanOffset = panOffset;
+      redrawFn();
+  }, redrawFn);
   canvas.addEventListener(
     "touchstart",
     (ev) => {
@@ -1335,8 +1333,7 @@ function initGlobalInteractions() {
       } else if (ev.key === "-" || ev.key === "_") {
         zoomKlineViewport("modal", -1);
       } else if (ev.key === "0") {
-        resetChartYZoom();
-        resetKlineViewport("modal");
+        resetChartView("modal");
       } else if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
         const curIdx = CHART_PERIODS.indexOf(modalChartState.period);
         if (curIdx >= 0) {
@@ -1383,11 +1380,10 @@ function initGlobalInteractions() {
     }
 
     if (ev.key === "0") {
-      resetChartYZoom();
       if (activeWorkspace === "monitor") {
         resetMonitorKlineWall();
       } else {
-        resetKlineViewport("inspector");
+        resetChartView("inspector");
       }
       return;
     }

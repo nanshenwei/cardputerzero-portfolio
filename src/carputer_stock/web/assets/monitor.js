@@ -375,6 +375,7 @@ function panMonitorKlineWall(dir) {
 }
 
 function resetMonitorKlineWall() {
+  document.querySelectorAll("#monGrid canvas").forEach(resetIntradayView);
   monitorState.tileViewport.clear();
   redrawAllMonitorTiles();
 }
@@ -460,38 +461,11 @@ function bindMonitorTileCanvasEvents(tileId, symbol, period) {
       onClear();
     }
   });
-  canvas.addEventListener(
-    "wheel",
-    (ev) => {
-      const meta = monitorState.tileMeta.get(tileId);
-      const hit = hitTestChartPointer(canvas, meta, ev.clientX, ev.clientY);
-      if ((ev.shiftKey || hit.inRightAxis) && typeof stepChartYZoom === "function") {
-        ev.preventDefault();
-        stepChartYZoom(ev.deltaY < 0 ? 1 : -1);
-        return;
-      }
-      if (meta && meta.mode === "kline" && !meta.empty) {
-        if (Math.abs(ev.deltaX) > Math.abs(ev.deltaY) && Math.abs(ev.deltaX) >= 4) {
-          ev.preventDefault();
-          const stepBars = Math.max(1, Math.round(Math.abs(ev.deltaX) / Math.max(meta.step || 5, 4)));
-          adjustSingleMonitorTilePan(tileId, symbol, period, ev.deltaX < 0 ? stepBars : -stepBars);
-          return;
-        }
-        if (ev.ctrlKey || ev.metaKey) {
-          ev.preventDefault();
-          adjustSingleMonitorTileZoom(tileId, symbol, period, ev.deltaY < 0 ? 1 : -1);
-        }
-      }
-    },
-    { passive: false },
-  );
-  canvas.addEventListener("dblclick", () => {
-    if (typeof resetChartYZoom === "function") {
-      resetChartYZoom();
-    }
-    monitorState.tileViewport.delete(tileId);
-    drawSingleMonitorTile(tileId, symbol, period);
-  });
+  const redrawTile = () => drawSingleMonitorTile(tileId, symbol, period);
+  bindChartWheel(canvas, () => monitorState.tileMeta.get(tileId), (visibleBars, panOffset) => {
+      monitorState.tileViewport.set(tileId, { visibleBars, panOffset });
+      redrawTile();
+  }, redrawTile);
   canvas.addEventListener(
     "touchstart",
     (ev) => {

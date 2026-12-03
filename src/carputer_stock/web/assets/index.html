@@ -203,14 +203,16 @@
             </div>
 
             <div class="chart-view-bar">
-              <div class="chart-view-group">
+              <div class="chart-view-group" data-y-controls="inspector">
                 <span class="sub">纵轴</span>
                 <button class="yscale-btn active" type="button" data-yscale="auto" onclick="setChartYScale('auto')" title="纵轴自适应当前波动范围">自适应</button>
                 <button class="yscale-btn" type="button" data-yscale="5" onclick="setChartYScale('5')" title="固定 ±5% 纵轴范围">±5%</button>
                 <button class="yscale-btn" type="button" data-yscale="10" onclick="setChartYScale('10')" title="主板涨跌停全览（-10% ~ +10%）">全览±10%</button>
                 <button class="yscale-btn" type="button" data-yscale="20" onclick="setChartYScale('20')" title="创业板/科创板全览（-20% ~ +20%）">±20%</button>
-                <button class="yscale-btn" type="button" onclick="stepChartYZoom(-1)" title="拉远纵轴视野（也支持在价格轴滚轮或 Shift+滚轮缩放）">−</button>
-                <button class="yscale-btn" type="button" onclick="stepChartYZoom(1)" title="放大纵轴细节（双击图表复位）">+</button>
+                <button class="yscale-btn" type="button" onclick="stepChartYZoom(-1, this)"
+                    title="拉远纵轴视野（也支持在价格轴滚轮微调）">−</button>
+                <button class="yscale-btn" type="button" onclick="stepChartYZoom(1, this)"
+                    title="放大纵轴细节（双击图表复位）">+</button>
                 <span class="yzoom-badge" data-yzoom-badge style="display:none;">1.0x</span>
               </div>
               <div class="chart-view-group">
@@ -299,13 +301,20 @@
             <label class="chk-pill" style="padding:3px 7px;font-size:11px;"><input id="monToggleMa" type="checkbox" checked onchange="onMonitorFlagChanged()" />MA</label>
             <label class="chk-pill" style="padding:3px 7px;font-size:11px;"><input id="monToggleCost" type="checkbox" checked onchange="onMonitorFlagChanged()" />成本线</label>
             <div class="chart-view-group">
-              <button class="yscale-btn active" type="button" data-yscale="auto" onclick="setChartYScale('auto')" title="纵轴自适应">自适应</button>
-              <button class="yscale-btn" type="button" data-yscale="5" onclick="setChartYScale('5')" title="全墙统一 ±5% 纵轴">±5%</button>
-              <button class="yscale-btn" type="button" data-yscale="10" onclick="setChartYScale('10')" title="全墙统一 ±10% 全览，直观对比涨跌强弱">±10%</button>
-              <button class="yscale-btn" type="button" data-yscale="20" onclick="setChartYScale('20')" title="全墙统一 ±20% 全览">±20%</button>
-              <button class="yscale-btn" type="button" onclick="stepChartYZoom(-1)" title="拉远纵轴">−</button>
-              <button class="yscale-btn" type="button" onclick="stepChartYZoom(1)" title="放大纵轴">+</button>
-              <span class="yzoom-badge" data-yzoom-badge style="display:none;">1.0x</span>
+              <span class="chart-view-group" data-y-controls="monitor">
+                <span class="sub">分时纵轴</span>
+                <button class="yscale-btn active" type="button" data-yscale="auto" onclick="setChartYScale('auto')"
+                    title="纵轴自适应">自适应</button>
+                <button class="yscale-btn" type="button" data-yscale="5" onclick="setChartYScale('5')"
+                    title="全墙统一 ±5% 纵轴">±5%</button>
+                <button class="yscale-btn" type="button" data-yscale="10" onclick="setChartYScale('10')"
+                    title="全墙统一 ±10% 全览，直观对比涨跌强弱">±10%</button>
+                <button class="yscale-btn" type="button" data-yscale="20" onclick="setChartYScale('20')"
+                    title="全墙统一 ±20% 全览">±20%</button>
+                <button class="yscale-btn" type="button" onclick="stepChartYZoom(-1, this)" title="拉远纵轴">−</button>
+                <button class="yscale-btn" type="button" onclick="stepChartYZoom(1, this)" title="放大纵轴">+</button>
+                <span class="yzoom-badge" data-yzoom-badge style="display:none;">1.0x</span>
+              </span>
               <span class="muted">|</span>
               <button class="yscale-btn" type="button" onclick="panMonitorKlineWall(1)" title="全部 K 线格向左平移看历史（单格亦可直接拖拽 / Shift+←）">◀</button>
               <button class="yscale-btn" type="button" onclick="panMonitorKlineWall(-1)" title="全部 K 线格向右平移（Shift+→）">▶</button>
@@ -815,14 +824,15 @@
       </div>
 
       <div class="chart-view-bar">
-        <div class="chart-view-group">
+        <div class="chart-view-group" data-y-controls="modal">
           <span class="sub">纵轴范围</span>
           <button class="yscale-btn active" type="button" data-yscale="auto" onclick="setChartYScale('auto')">自适应</button>
           <button class="yscale-btn" type="button" data-yscale="5" onclick="setChartYScale('5')">±5%</button>
           <button class="yscale-btn" type="button" data-yscale="10" onclick="setChartYScale('10')">全览 ±10%</button>
           <button class="yscale-btn" type="button" data-yscale="20" onclick="setChartYScale('20')">±20%</button>
-          <button class="yscale-btn" type="button" onclick="stepChartYZoom(-1)" title="拉远纵轴视野（右侧价格轴滚轮或 Shift+滚轮亦可缩放）">−</button>
-          <button class="yscale-btn" type="button" onclick="stepChartYZoom(1)" title="放大纵轴细节（双击图表复位）">+</button>
+          <button class="yscale-btn" type="button" onclick="stepChartYZoom(-1, this)"
+              title="拉远纵轴视野（右侧价格轴滚轮亦可微调）">−</button>
+          <button class="yscale-btn" type="button" onclick="stepChartYZoom(1, this)" title="放大纵轴细节（双击图表复位）">+</button>
           <span class="yzoom-badge" data-yzoom-badge style="display:none;">1.0x</span>
         </div>
         <div class="chart-view-group">
@@ -850,7 +860,7 @@
 
       <div class="card-head" style="margin-top:8px;margin-bottom:0;">
         <span id="chartSourceFoot" class="sub">数据源：--</span>
-        <span class="sub">ESC关闭 · ←/→切周期 · 拖拽或Shift+←/→平移K线 · 滚轮/Shift+↑/↓缩放K线 · 右轴滚轮缩纵轴 · 0/双击复位</span>
+        <span class="sub">底轴滚轮调横轴 · 分时主图调双轴、价格轴调纵轴 · K线纵轴自适应 · 双击复位</span>
       </div>
     </div>
   </div>
