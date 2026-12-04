@@ -228,109 +228,119 @@ function lookupLiveItemBySymbol(symbol) {
 }
 
 function renderMonitorWall(fetchCharts) {
-  const preset = getActiveMonitorPreset();
-  const grid = document.getElementById("monGrid");
-  if (!grid || !preset) {
-    return;
-  }
-  grid.style.setProperty("--wall-cols", String(preset.cols || 3));
-  grid.style.setProperty("--wall-rows", String(preset.rows || 2));
+    const preset = getActiveMonitorPreset();
+    const grid = document.getElementById("monGrid");
+    if (!grid || !preset) {
+        return;
+    }
+    grid.style.setProperty("--wall-cols", String(preset.cols || 3));
+    grid.style.setProperty("--wall-rows", String(preset.rows || 2));
 
-  const specs = resolveMonitorTileSpecs(preset);
-  if (!specs.length) {
-    monitorState.lastLayoutSignature = "EMPTY";
-    monitorState.tileViews.clear();
-    const hint =
-      preset.source_mode === "custom"
-        ? "当前自定义监控墙尚无股票，可在上方输入代码或一键导入持仓 / 自选分组。"
-        : preset.source_mode === "watchlist_group"
-          ? "所选自选分组暂无股票，请切换分组或在「自选股分组」中添加。"
-          : "当前暂无持仓股票，可切换数据来源为「自选分组」或「自定义股票列表」。";
-    grid.innerHTML = `<div class="monitor-empty"><div style="font-size:14px;font-weight:700;margin-bottom:6px;">监控墙为空</div><div>${escapeHtml(hint)}</div></div>`;
-    return;
-  }
+    const specs = resolveMonitorTileSpecs(preset);
+    if (!specs.length) {
+        monitorState.lastLayoutSignature = "EMPTY";
+        monitorState.tileViews.clear();
+        const hint =
+            preset.source_mode === "custom"
+                ? "当前自定义监控墙尚无股票，可在上方输入代码或一键导入持仓 / 自选分组。"
+                : preset.source_mode === "watchlist_group"
+                    ? "所选自选分组暂无股票，请切换分组或在「自选股分组」中添加。"
+                    : "当前暂无持仓股票，可切换数据来源为「自选分组」或「自定义股票列表」。";
+        grid.innerHTML = `<div class="monitor-empty">` +
+            `<div style="font-size:14px;font-weight:700;margin-bottom:6px;">监控墙为空</div>` +
+            `<div>${escapeHtml(hint)}</div></div>`;
+        return;
+    }
 
-  const sig =
-    `${preset.preset_id}|${preset.rows}x${preset.cols}|` +
-    specs.map((s) => `${s.symbol}:${s.period}:${s.editable ? "1" : "0"}`).join(",");
+    const sig =
+        `${preset.preset_id}|${preset.rows}x${preset.cols}|` +
+        specs.map((s) => `${s.symbol}:${s.period}:${s.editable ? "1" : "0"}`).join(",");
 
-  if (sig !== monitorState.lastLayoutSignature) {
-    monitorState.lastLayoutSignature = sig;
-    const previous = monitorState.tileViews;
-    monitorState.tileViews = new Map();
-    const reuse = grid.dataset.preset === preset.preset_id;
-    grid.dataset.preset = preset.preset_id;
-    grid.replaceChildren();
+    if (sig !== monitorState.lastLayoutSignature) {
+        monitorState.lastLayoutSignature = sig;
+        const previous = monitorState.tileViews;
+        monitorState.tileViews = new Map();
+        const reuse = grid.dataset.preset === preset.preset_id;
+        grid.dataset.preset = preset.preset_id;
+        grid.replaceChildren();
 
-    specs.forEach((spec, idx) => {
-      // 自动列表按标的复用视图；自定义格的移动和删除按钮还依赖当前槽位。
-      const slot = spec.editable ? idx : "symbol";
-      const tileId = `monTile_${slot}_${sanitizeSymbolAttr(spec.symbol)}`;
-      const existing = reuse ? previous.get(tileId) : null;
-      const previousTile = existing?.canvas.closest(".monitor-tile");
-      if (previousTile?.dataset.period === spec.period && previousTile.dataset.editable === String(spec.editable)) {
-          grid.appendChild(previousTile);
-          monitorState.tileViews.set(tileId, existing);
-          return;
-      }
-      const tileEl = document.createElement("div");
-      tileEl.dataset.editable = String(spec.editable);
-      tileEl.className = "monitor-tile";
-      tileEl.dataset.tileId = tileId;
-      tileEl.dataset.symbol = spec.symbol;
-      tileEl.dataset.period = spec.period;
+        specs.forEach((spec, idx) => {
+            // 自动列表按标的复用视图；自定义格的移动和删除按钮还依赖当前槽位。
+            const slot = spec.editable ? idx : "symbol";
+            const tileId = `monTile_${slot}_${sanitizeSymbolAttr(spec.symbol)}`;
+            const existing = reuse ? previous.get(tileId) : null;
+            const previousTile = existing?.canvas.closest(".monitor-tile");
+            const samePeriod = previousTile?.dataset.period === spec.period;
+            const sameEditMode = previousTile?.dataset.editable === String(spec.editable);
+            if (samePeriod && sameEditMode) {
+                grid.appendChild(previousTile);
+                monitorState.tileViews.set(tileId, existing);
+                return;
+            }
+            const tileEl = document.createElement("div");
+            tileEl.dataset.editable = String(spec.editable);
+            tileEl.className = "monitor-tile";
+            tileEl.dataset.tileId = tileId;
+            tileEl.dataset.symbol = spec.symbol;
+            tileEl.dataset.period = spec.period;
 
-      const periodOpts = CHART_PERIODS.map(
-        (p) =>
-          `<option value="${p}" ${p === spec.period ? "selected" : ""}>${PERIOD_LABELS[p] || p}</option>`,
-      ).join("");
+            const periodOpts = CHART_PERIODS.map(
+                (p) =>
+                    `<option value="${p}" ${p === spec.period ? "selected" : ""}>${PERIOD_LABELS[p] || p}</option>`,
+            ).join("");
 
-      const editBtns = spec.editable
-        ? `<button class="ghost xs" type="button" title="前移" onclick="moveCustomMonitorTile(${spec.tileIndex}, -1)">←</button>` +
-          `<button class="ghost xs" type="button" title="后移" onclick="moveCustomMonitorTile(${spec.tileIndex}, 1)">→</button>` +
-          `<button class="danger-ghost xs" type="button" title="移除" onclick="removeCustomMonitorTile(${spec.tileIndex})">×</button>`
-        : "";
+            const editBtns = spec.editable
+                ? `<button class="ghost xs" type="button" title="前移" ` +
+                    `onclick="moveCustomMonitorTile(${spec.tileIndex}, -1)">←</button>` +
+                    `<button class="ghost xs" type="button" title="后移" ` +
+                    `onclick="moveCustomMonitorTile(${spec.tileIndex}, 1)">→</button>` +
+                    `<button class="danger-ghost xs" type="button" title="移除" ` +
+                    `onclick="removeCustomMonitorTile(${spec.tileIndex})">×</button>`
+                : "";
 
-      const safeSym = sanitizeSymbolAttr(spec.symbol);
-      tileEl.innerHTML =
-        `<div class="tile-head">` +
-        `  <div class="tile-title-box">` +
-        `    <span id="${tileId}_name" class="tile-name">--</span>` +
-        `    <span class="tile-code">${escapeHtml(spec.symbol)}</span>` +
-        `    <span id="${tileId}_val" class="tile-code"></span>` +
-        `  </div>` +
-        `  <div class="tile-price-box">` +
-        `    <span id="${tileId}_price" class="tile-price">--</span>` +
-        `    <span id="${tileId}_chg" class="chg-chip flat">--</span>` +
-        `  </div>` +
-        `</div>` +
-        `<div class="tile-subbar">` +
-        `  <div id="${tileId}_readout" class="tile-readout">加载中...</div>` +
-        `  <div class="tile-tools">` +
-        `    <select class="tile-period-sel" onchange="onTilePeriodChange('${safeSym}', ${spec.editable ? spec.tileIndex : -1}, this.value)">${periodOpts}</select>` +
-        `    <button class="ghost xs" type="button" title="放大全屏查看估值" onclick="openChartModal('${safeSym}', '${spec.period}')">⛶</button>` +
-        `    ${editBtns}` +
-        `  </div>` +
-        `</div>` +
-        `<div class="tile-canvas-wrap">` +
-        `  <canvas id="${tileId}_canvas" class="chart-canvas"></canvas>` +
-        `  <div id="${tileId}_msg" class="chart-overlay-msg">加载中...</div>` +
-        `</div>`;
+            const safeSym = sanitizeSymbolAttr(spec.symbol);
+            const editableIndex = spec.editable ? spec.tileIndex : -1;
+            tileEl.innerHTML =
+                `<div class="tile-head">` +
+                `  <div class="tile-title-box">` +
+                `    <span id="${tileId}_name" class="tile-name">--</span>` +
+                `    <span class="tile-code">${escapeHtml(spec.symbol)}</span>` +
+                `    <span id="${tileId}_val" class="tile-code"></span>` +
+                `  </div>` +
+                `  <div class="tile-price-box">` +
+                `    <span id="${tileId}_price" class="tile-price">--</span>` +
+                `    <span id="${tileId}_chg" class="chg-chip flat">--</span>` +
+                `  </div>` +
+                `</div>` +
+                `<div class="tile-subbar">` +
+                `  <div id="${tileId}_readout" class="tile-readout">加载中...</div>` +
+                `  <div class="tile-tools">` +
+                `    <select class="tile-period-sel" ` +
+                `onchange="onTilePeriodChange('${safeSym}', ${editableIndex}, this.value)">${periodOpts}</select>` +
+                `    <button class="ghost xs" type="button" title="放大全屏查看估值" ` +
+                `onclick="openChartModal('${safeSym}', '${spec.period}')">⛶</button>` +
+                `    ${editBtns}` +
+                `  </div>` +
+                `</div>` +
+                `<div class="tile-canvas-wrap">` +
+                `  <canvas id="${tileId}_canvas" class="chart-canvas"></canvas>` +
+                `  <div id="${tileId}_msg" class="chart-overlay-msg">加载中...</div>` +
+                `</div>`;
 
-      grid.appendChild(tileEl);
-      const view = new ChartView(tileEl.querySelector("canvas"), () => {
-          drawSingleMonitorTile(tileId, spec.symbol, spec.period);
-      });
-      monitorState.tileViews.set(tileId, view);
-    });
-  }
+            grid.appendChild(tileEl);
+            const view = new ChartView(tileEl.querySelector("canvas"), () => {
+                drawSingleMonitorTile(tileId, spec.symbol, spec.period);
+            }, loadDailyChart);
+            monitorState.tileViews.set(tileId, view);
+        });
+    }
 
-  updateMonitorTileHeaders();
-  redrawAllMonitorTiles();
+    updateMonitorTileHeaders();
+    redrawAllMonitorTiles();
 
-  if (fetchCharts) {
-    fetchMonitorWallCharts(specs, false);
-  }
+    if (fetchCharts) {
+        fetchMonitorWallCharts(specs, false);
+    }
 }
 
 function updateMonitorTileHeaders() {

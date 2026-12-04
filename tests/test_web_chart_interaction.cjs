@@ -6,7 +6,13 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const source = readFileSync(path.join(__dirname, "../src/carputer_stock/web/assets/charts.js"), "utf8");
-const ChartView = vm.runInNewContext(source + "\nChartView;");
+const { ChartView, chartTradeHit, hitTestChartX } = vm.runInNewContext(
+    source + "\n({ ChartView, chartTradeHit, hitTestChartX });",
+    {
+        document: { documentElement: { dataset: { webTheme: "terminal" } } },
+        getComputedStyle: () => ({ getPropertyValue: () => "#ffffff" }),
+    },
+);
 
 function makeKline() {
     const canvas = new EventTarget();
@@ -72,4 +78,399 @@ test("重合的买卖点能看到各组明细，重复的命中框只列一次",
     const found = hitAt([hit, second], { relX: 40, relY: 22 });
     assert.deepEqual(Array.from(found.groups), [buy, sell]);
     assert.equal(hitAt([hit], { relX: 20, relY: 22 }), null);
+});
+
+function makeIntraday(loadDailyChart, options = {}, canvasWidth = 640) {
+    const canvas = new EventTarget();
+    canvas.isConnected = true;
+    const classes = new Set();
+    canvas.classList = {
+        contains: name => classes.has(name),
+        toggle: (name, active) => active ? classes.add(name) : classes.delete(name),
+        add: name => classes.add(name),
+        remove: name => classes.delete(name),
+    };
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: canvasWidth, height: 260 });
+    canvas.setPointerCapture = () => {};
+    const noOp = () => {};
+    const context = {
+        setTransform: noOp, clearRect: noOp, fillRect: noOp, beginPath: noOp, closePath: noOp,
+        rect: noOp, clip: noOp, save: noOp, restore: noOp, arc: noOp, fillText: noOp,
+        setLineDash: noOp, moveTo: noOp, lineTo: noOp, stroke: noOp, fill: noOp,
+        createLinearGradient: () => ({ addColorStop: noOp }),
+        measureText: text => ({ width: text.length * 6 }),
+    };
+    canvas.getContext = () => context;
+
+    const data = {
+        symbol: "sh600000",
+        period: "intraday",
+        trading_date: "2026-12-04",
+        prev_close: "10.00",
+        intraday_points: ["09:30", "10:30", "11:30", "14:00", "15:00"].map((minute, index) => ({
+            minute,
+            price: 10 + index / 10,
+            volume: 100,
+        })),
+    };
+    const view = new ChartView(canvas, () => {
+        view.draw(data, { privacyMode: true, isPixelTheme: true, ...options });
+    }, loadDailyChart);
+    view.redraw();
+    return { view, data, context };
+}
+
+function sendChartEvent(view, type, fields) {
+    const event = new Event(type, { cancelable: true });
+    Object.assign(event, fields);
+    view.canvas.dispatchEvent(event);
+}
+
+function dragChart(view, dx = 140, dy = 0, startX = 100) {
+    const pointer = { pointerType: "mouse", button: 0, pointerId: 1, clientY: 100 };
+    sendChartEvent(view, "pointerdown", { ...pointer, clientX: startX });
+    sendChartEvent(view, "pointermove", { ...pointer, clientX: startX + dx, clientY: 100 + dy });
+    sendChartEvent(view, "pointerup", { ...pointer, clientX: startX + dx, clientY: 100 + dy });
+}
+
+function sampledDailyBars() {
+    const historyLength = 100;
+    const dates = Array.from({ length: historyLength }, (_, index) => {
+        return new Date(Date.UTC(2026, 11, 4 - historyLength + index));
+    });
+    dates.push(new Date("2026-12-04"), new Date("2026-12-07"));
+    return dates.map(date => ({
+        bar_time: date.toISOString().slice(0, 10), open: 10, high: 10.1, low: 9.7, close: 9.8, volume: 10000,
+    }));
+}
+
+test("拖入分时左侧才加载日 K，压缩间距并跳过分时所属日", async () => {
+    let requestCount = 0;
+    let completeRequest;
+    const { view } = makeIntraday(symbol => {
+        assert.equal(symbol, "sh600000");
+        requestCount += 1;
+        return new Promise(resolve => {
+            completeRequest = resolve;
+        });
+    });
+    assert.equal(view.meta.start, 0);
+    assert.equal(view.meta.historyCount, 0);
+    sendChartEvent(view, "wheel", { clientX: 280, clientY: 237, deltaY: 100, deltaX: 0, deltaMode: 0 });
+    assert.ok(view.meta.span > 240);
+    assert.equal(view.meta.start, 0);
+    assert.equal(requestCount, 0);
+    const zoomedSpan = view.meta.span;
+
+    dragChart(view);
+    dragChart(view, 0, 20, view.meta.junctionX - 12);
+    assert.equal(requestCount, 1);
+    assert.equal(view.meta.hasHistoryRegion, true);
+    const openedRightSpan = view.meta.span;
+    assert.ok(Math.abs(openedRightSpan + view.meta.historySpan - zoomedSpan) < 1e-8);
+    completeRequest({ period: "1D", symbol: "sh600000", bars: sampledDailyBars() });
+    await new Promise(setImmediate);
+    assert.ok(view.meta.historyCount > 1);
+    assert.equal(view.meta.slots[1] - view.meta.slots[0], 3);
+    assert.equal(view.meta.span, openedRightSpan);
+    assert.ok(view.meta.yMin < 9.7);
+
+    view.updateHover({ clientX: view.meta.junctionX - 1, clientY: 100 });
+    assert.match(view.meta.readoutHtml, /日 K .*2026-12-03.*开10\.00/);
+    view.updateHover({ clientX: view.meta.junctionX + 1, clientY: 100 });
+    assert.match(view.meta.readoutHtml, /^09:30 /);
+
+    const priorHistoryStart = view.meta.historyStart;
+    dragChart(view, 1800);
+    assert.ok(view.meta.historyStart < priorHistoryStart);
+    assert.equal(view.meta.span, openedRightSpan);
+    assert.equal(requestCount, 1);
+    view.apply("reset");
+    assert.equal(view.meta.historyCount, 0);
+    assert.equal(view.meta.hasHistoryRegion, false);
+    assert.equal(view.meta.start, 0);
+    assert.equal(view.meta.span, 240);
+});
+
+test("切换交易日后，迟到的历史数据不会进入新分时视野", async () => {
+    let completeRequest;
+    const { view, data } = makeIntraday(() => new Promise(resolve => {
+        completeRequest = resolve;
+    }));
+    dragChart(view);
+    data.trading_date = "2026-12-07";
+    view.redraw();
+    completeRequest({ period: "1D", symbol: "sh600000", bars: sampledDailyBars() });
+    await new Promise(setImmediate);
+    assert.equal(view.meta.historyCount, 0);
+    assert.equal(view.meta.start, 0);
+});
+
+function zoomChart(view, deltaY, repeat, clientX = 280) {
+    for (let index = 0; index < repeat; index += 1) {
+        sendChartEvent(view, "wheel", { clientX, clientY: 237, deltaY, deltaX: 0, deltaMode: 0 });
+    }
+}
+
+test("缩到窄窗仍能跨过分时空档，第一次拖动就显示历史日 K", async () => {
+    let requestCount = 0;
+    const { view, data } = makeIntraday(async () => {
+        requestCount += 1;
+        return { period: "1D", symbol: data.symbol, bars: sampledDailyBars() };
+    });
+    data.intraday_points.shift();
+    view.redraw();
+    zoomChart(view, -100, 180, 10);
+    assert.equal(view.meta.span, 10);
+
+    dragChart(view, 1100);
+    assert.equal(view.meta.span, 10);
+    dragChart(view, 4000);
+    await new Promise(setImmediate);
+    assert.equal(requestCount, 1);
+    assert.ok(view.meta.historyCount > 0);
+    assert.equal(view.meta.span, 10);
+});
+
+test("历史日 K 与分时各自使用价格轴，历史区的滚轮和纵向拖动不改变分时轴", async () => {
+    const bars = sampledDailyBars().map(bar => ({ ...bar, open: 34, high: 42, low: 29, close: 38 }));
+    for (const yScale of ["auto", "10"]) {
+        const { view, data } = makeIntraday(async () => ({ period: "1D", symbol: data.symbol, bars }), { yScale });
+        const initialRange = [view.meta.yMin, view.meta.yMax];
+        dragChart(view);
+        await new Promise(setImmediate);
+        assert.ok(view.meta.historyCount > 0 && view.meta.historyCount < view.meta.slots.length);
+        assert.deepEqual([view.meta.yMin, view.meta.yMax], initialRange);
+        assert.ok(view.meta.historyYMin < 29 && view.meta.historyYMax > 42);
+
+        const historyX = (view.meta.layout.padLeft + view.meta.junctionX) / 2;
+        const daySpan = view.meta.span;
+        const historySpan = view.meta.historySpan;
+        dragChart(view, 0, 1500, historyX);
+        assert.deepEqual([view.meta.yMin, view.meta.yMax], initialRange);
+        sendChartEvent(view, "wheel", { clientX: historyX, clientY: 100, deltaY: -100, deltaX: 0, deltaMode: 0 });
+        assert.ok(view.meta.historySpan < historySpan);
+        assert.equal(view.meta.span, daySpan);
+        assert.deepEqual([view.meta.yMin, view.meta.yMax], initialRange);
+
+        sendChartEvent(view, "wheel", { clientX: 620, clientY: 100, deltaY: -100, deltaX: 0, deltaMode: 0 });
+        assert.ok(view.meta.yMin > initialRange[0] && view.meta.yMax < initialRange[1]);
+        assert.ok(view.meta.historyYMin < 29 && view.meta.historyYMax > 42);
+        const zoomedRange = [view.meta.yMin, view.meta.yMax];
+
+        dragChart(view, 1800, 0, historyX);
+        assert.equal(view.meta.hasIntradayRegion, true);
+        assert.equal(view.meta.span, daySpan);
+        assert.deepEqual([view.meta.yMin, view.meta.yMax], zoomedRange);
+    }
+});
+
+test("日 K 接口返回仅含当天的陈旧结果时，提示读取失败并限制重复请求", async () => {
+    let requestCount = 0;
+    const { view, data } = makeIntraday(async () => {
+        requestCount += 1;
+        const bars = sampledDailyBars().filter(bar => bar.bar_time === data.trading_date);
+        return { period: "1D", symbol: data.symbol, bars, error_message: "数据源超时" };
+    });
+    dragChart(view, 20);
+    await new Promise(setImmediate);
+    assert.match(view.meta.readoutHtml, /^历史日 K 加载失败/);
+    assert.doesNotMatch(view.meta.readoutHtml, /暂无历史日 K/);
+    assert.equal(view.meta.historyCount, 0);
+    dragChart(view, 400);
+    assert.equal(requestCount, 1);
+});
+
+test("重新打开同一分时图时，默认视野沿用已保存的纵轴偏好", () => {
+    const { view } = makeIntraday(null, { yScale: "10", yZoom: 1.4 });
+    dragChart(view);
+    assert.equal(view.meta.hasHistoryRegion, true);
+    view.selectSeries(true);
+    view.redraw();
+    assert.equal(view.meta.start, 0);
+    assert.equal(view.meta.hasHistoryRegion, false);
+    assert.equal(view.meta.yScale, "10");
+    assert.equal(view.meta.yZoom, 1.4);
+});
+
+test("窄窗移向尾盘时，依据可见成交价对纵向偏移限位", () => {
+    const { view, data } = makeIntraday(null);
+    data.intraday_points = [{ minute: "09:30", price: 9 }, { minute: "15:00", price: 11 }];
+    view.redraw();
+    zoomChart(view, -100, 180, 10);
+    dragChart(view, 0, -90);
+    assert.ok(view.meta.priceOffset < -1.1);
+
+    dragChart(view, -18000);
+    assert.deepEqual(Array.from(view.meta.slots), [240]);
+    assert.ok(view.meta.yMax > 11);
+});
+
+test("分时图纵向拖到上下两端时停在边界，继续拖动也不会回到中间", () => {
+    const { view } = makeIntraday(null);
+    const defaultTop = view.meta.yMax;
+    const defaultBottom = view.meta.yMin;
+
+    dragChart(view, 0, -1500);
+    const upperOffset = view.meta.priceOffset;
+    assert.ok(upperOffset < 0);
+    assert.ok(view.meta.yMax > 10 && view.meta.yMax < defaultTop);
+    dragChart(view, 0, -3000);
+    assert.equal(view.meta.priceOffset, upperOffset);
+
+    dragChart(view, 0, 1500);
+    const lowerOffset = view.meta.priceOffset;
+    assert.ok(lowerOffset > 0);
+    assert.ok(view.meta.yMin > defaultBottom && view.meta.yMin < 10.4);
+    dragChart(view, 0, 3000);
+    assert.equal(view.meta.priceOffset, lowerOffset);
+});
+
+test("拼接区的命中按分界归属，窄分时区的成交标记不能跨入历史区", async () => {
+    const { view, data, context } = makeIntraday(async () => ({
+        period: "1D", symbol: data.symbol, bars: sampledDailyBars(),
+    }), { privacyMode: false }, 100);
+    const fill = { day: data.trading_date, time: "09:30:00", quantity: 100, price: "10.00" };
+    const buy = { anchor: "09:30", side: "BUY", quantity: 100, average_price: "10.00", fills: [fill] };
+    data.trade_markers = [buy, { ...buy, anchor: "" }];
+    view.redraw();
+    const plotWidth = view.meta.layout.plotW;
+
+    const mouseX = view.meta.layout.padLeft + 7;
+    dragChart(view, plotWidth - 2, 0, mouseX);
+    assert.equal(view.meta.historyCount, 0);
+    assert.equal(hitTestChartX(view.canvas, view.meta, view.meta.junctionX - 1), -1);
+    await new Promise(setImmediate);
+    assert.ok(view.meta.historyCount > 0);
+    assert.ok(view.meta.tradeHits.every(hit => hit.width <= view.meta.liveWidth));
+
+    view.apply("reset");
+    dragChart(view, plotWidth - 18, 0, mouseX);
+    assert.equal(view.meta.tradeHits.length, 1);
+    const [hit] = view.meta.tradeHits;
+    assert.equal(hit.groups[0].anchor, "09:30");
+    assert.ok(chartTradeHit(view.meta, { relX: hit.x, relY: hit.y }));
+    assert.equal(chartTradeHit(view.meta, { relX: view.meta.junctionX - 0.5, relY: hit.y }), null);
+
+    buy.average_price = "30.00";
+    view.apply("reset");
+    const labels = [];
+    context.fillText = text => labels.push(text);
+    dragChart(view, plotWidth - 9, 0, mouseX);
+    assert.equal(view.meta.tradeHits.length, 1);
+    assert.ok(view.meta.tradeHits[0].width < context.measureText("B↑").width);
+    assert.ok(!labels.includes("B↑"));
+});
+
+test("拼接后两侧只拖动和缩放自己的时间轴，鼠标越过分界也不切换目标", async () => {
+    const { view, data } = makeIntraday(async () => ({
+        period: "1D", symbol: data.symbol, bars: sampledDailyBars(),
+    }));
+    dragChart(view, 220);
+    await new Promise(setImmediate);
+    const junction = view.meta.junctionX;
+    const historyX = junction - 12;
+    const intradayX = junction + 12;
+    const intradayWindow = [view.meta.start, view.meta.span];
+    const initialHistoryStart = view.meta.historyStart;
+    const initialHistorySpan = view.meta.historySpan;
+
+    zoomChart(view, -100, 6, historyX);
+    assert.ok(view.meta.historySpan < initialHistorySpan);
+    dragChart(view, 80, 0, historyX);
+    assert.ok(view.meta.historyStart < initialHistoryStart);
+    assert.deepEqual([view.meta.start, view.meta.span], intradayWindow);
+    const historyWindow = [view.meta.historyStart, view.meta.historySpan];
+    const historyPositions = Array.from(view.meta.xs.slice(0, view.meta.historyCount));
+
+    zoomChart(view, 100, 4, intradayX);
+    assert.ok(view.meta.span > intradayWindow[1]);
+    dragChart(view, -80, 0, intradayX);
+    assert.ok(view.meta.start > 0);
+    assert.deepEqual([view.meta.historyStart, view.meta.historySpan], historyWindow);
+    assert.deepEqual(Array.from(view.meta.xs.slice(0, view.meta.historyCount)), historyPositions);
+    assert.equal(view.meta.junctionX, junction);
+});
+
+test("拖出历史后在同一次拖动中退回，迟到的日 K 不会重新打开左区", async () => {
+    let completeRequest;
+    const { view, data } = makeIntraday(() => new Promise(resolve => {
+        completeRequest = resolve;
+    }));
+    const pointer = { pointerType: "mouse", button: 0, pointerId: 1, clientY: 100 };
+    sendChartEvent(view, "pointerdown", { ...pointer, clientX: 100 });
+    sendChartEvent(view, "pointermove", { ...pointer, clientX: 240 });
+    assert.equal(view.meta.hasHistoryRegion, true);
+    sendChartEvent(view, "pointermove", { ...pointer, clientX: 100 });
+    sendChartEvent(view, "pointerup", { ...pointer, clientX: 100 });
+    assert.equal(view.meta.hasHistoryRegion, false);
+    completeRequest({ period: "1D", symbol: data.symbol, bars: sampledDailyBars() });
+    await new Promise(setImmediate);
+    assert.equal(view.meta.hasHistoryRegion, false);
+    assert.equal(view.meta.span, 240);
+});
+
+test("历史加载期间可先平移左区，返回后保留该位置及右区视野", async () => {
+    let completeRequest;
+    const { view, data } = makeIntraday(() => new Promise(resolve => {
+        completeRequest = resolve;
+    }));
+    dragChart(view, 180);
+    const junction = view.meta.junctionX;
+    const initialHistoryStart = view.meta.historyStart;
+    dragChart(view, 75, 0, junction - 12);
+    assert.ok(view.meta.historyStart < initialHistoryStart);
+    const targetHistoryStart = view.meta.historyStart;
+    zoomChart(view, -100, 5, junction + 30);
+    dragChart(view, -65, 0, junction + 30);
+    const minuteWindow = [view.meta.start, view.meta.span];
+
+    completeRequest({ period: "1D", symbol: data.symbol, bars: sampledDailyBars() });
+    await new Promise(setImmediate);
+    assert.ok(view.meta.historyCount > 0);
+    assert.equal(view.meta.historyStart, targetHistoryStart);
+    assert.deepEqual([view.meta.start, view.meta.span], minuteWindow);
+});
+
+test("纵向拖动的小幅横向抖动不会开窗，按住拖动时滚轮不会改动拖动基准", async () => {
+    const { view, data } = makeIntraday(async () => ({
+        period: "1D", symbol: data.symbol, bars: sampledDailyBars(),
+    }));
+    dragChart(view, 2, 100);
+    assert.equal(view.meta.hasHistoryRegion, false);
+    assert.ok(view.meta.priceOffset > 0);
+    dragChart(view, 150);
+    await new Promise(setImmediate);
+    const historySpan = view.meta.historySpan;
+    const mouseX = view.meta.junctionX - 20;
+    const pointer = { pointerType: "mouse", button: 0, pointerId: 1, clientY: 100 };
+    sendChartEvent(view, "pointerdown", { ...pointer, clientX: mouseX });
+    zoomChart(view, 100, 8, mouseX);
+    assert.equal(view.meta.historySpan, historySpan);
+    sendChartEvent(view, "pointermove", { ...pointer, clientX: mouseX - 80 });
+    sendChartEvent(view, "pointerup", { ...pointer, clientX: mouseX - 80 });
+    assert.ok(view.meta.historyStart + view.meta.historySpan <= 0);
+    zoomChart(view, 100, 8, mouseX);
+    assert.ok(view.meta.historySpan > historySpan);
+});
+
+test("窄分时窗的时间标签留在分界右侧并且互不重叠", () => {
+    const { view, context } = makeIntraday(null, {}, 320);
+    dragChart(view, 350);
+    zoomChart(view, 100, 35, view.meta.junctionX + 12);
+    const labels = [];
+    context.fillText = (text, x) => {
+        if (/^\d{2}:\d{2}/.test(text)) {
+            labels.push({ x, width: context.measureText(text).width });
+        }
+    };
+    view.redraw();
+    const plotRight = view.meta.junctionX + view.meta.liveWidth;
+    assert.ok(labels.length > 0);
+    let previousRight = view.meta.junctionX;
+    for (const label of labels) {
+        assert.ok(label.x >= previousRight);
+        assert.ok(label.x + label.width <= plotRight);
+        previousRight = label.x + label.width;
+    }
 });

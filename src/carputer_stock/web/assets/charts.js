@@ -95,40 +95,40 @@ function resolveChartPriceDecimals(data) {
 }
 
 function minuteToSlot(hhmm) {
-  const text = String(hhmm || "").trim();
-  const parts = text.split(":");
-  if (parts.length < 2) {
-    return 0;
-  }
-  const mins = Number(parts[0]) * 60 + Number(parts[1]);
-  if (!Number.isFinite(mins)) {
-    return 0;
-  }
-  const amStart = 9 * 60 + 30;
-  const amEnd = 11 * 60 + 30;
-  const pmStart = 13 * 60;
-  const pmEnd = 15 * 60;
-  if (mins <= amStart) {
-    return 0;
-  }
-  if (mins <= amEnd) {
-    return mins - amStart;
-  }
-  if (mins < pmStart) {
-    return 120;
-  }
-  if (mins <= pmEnd) {
-    return 120 + (mins - pmStart);
-  }
-  return 240;
+    const text = String(hhmm || "").trim();
+    const parts = text.split(":");
+    if (parts.length < 2) {
+        return 0;
+    }
+    const mins = Number(parts[0]) * 60 + Number(parts[1]);
+    if (!Number.isFinite(mins)) {
+        return 0;
+    }
+    const amStart = 9 * 60 + 30;
+    const amEnd = 11 * 60 + 30;
+    const pmStart = 13 * 60;
+    const pmEnd = 15 * 60;
+    if (mins <= amStart) {
+        return 0;
+    }
+    if (mins <= amEnd) {
+        return mins - amStart;
+    }
+    if (mins < pmStart) {
+        return 120;
+    }
+    if (mins <= pmEnd) {
+        return 120 + (mins - pmStart);
+    }
+    return INTRADAY_SESSION_SLOTS;
 }
 
 function slotToMinute(slot) {
-  const s = Math.max(0, Math.min(240, Math.round(Number(slot) || 0)));
-  const totalMins = s <= 120 ? 9 * 60 + 30 + s : 13 * 60 + (s - 120);
-  const hh = String(Math.floor(totalMins / 60)).padStart(2, "0");
-  const mm = String(totalMins % 60).padStart(2, "0");
-  return `${hh}:${mm}`;
+    const s = Math.max(0, Math.min(INTRADAY_SESSION_SLOTS, Math.round(Number(slot) || 0)));
+    const totalMins = s <= 120 ? 9 * 60 + 30 + s : 13 * 60 + (s - 120);
+    const hh = String(Math.floor(totalMins / 60)).padStart(2, "0");
+    const mm = String(totalMins % 60).padStart(2, "0");
+    return `${hh}:${mm}`;
 }
 
 function normalizeYScaleOption(raw) {
@@ -163,7 +163,9 @@ function tradePalette() {
 /** B/S 表示成交方向；日期摘要放在独立栏，不占用虚构的分钟坐标。 */
 function drawTradeMarkers(ctx, data, layout, options, locate, visibleDays) {
     const hits = [];
-    if (options.privacyMode || !data.trade_markers?.length) {
+    const minMarkerWidth = 3;
+    const markerWidthLimit = options.tradeMarkerWidthLimit ?? Infinity;
+    if (options.privacyMode || !data.trade_markers?.length || markerWidthLimit < minMarkerWidth) {
         return hits;
     }
     ctx.save();
@@ -193,13 +195,14 @@ function drawTradeMarkers(ctx, data, layout, options, locate, visibleDays) {
             continue;
         }
         const glyph = (buy ? "B" : "S") + (point.edge || "");
-        const width = Math.min(point.edge ? 24 : 14, Math.max(3, point.spacing));
+        const width = Math.min(markerWidthLimit, point.edge ? 24 : 14, Math.max(minMarkerWidth, point.spacing));
         const x = Math.min(layout.padLeft + layout.plotW - width / 2, Math.max(layout.padLeft + width / 2, point.x));
         const labelY = point.y + (buy ? 9 : -9);
         const y = Math.max(layout.mainTop + 6, Math.min(layout.mainBottom - 6, labelY));
         ctx.fillStyle = color;
         ctx.fillRect(x - width / 2, y - 6, width, 12);
-        if (width >= 8) {
+        const glyphFits = markerWidthLimit === Infinity || ctx.measureText(glyph).width <= width;
+        if (width >= 8 && glyphFits) {
             ctx.fillStyle = palette.bg;
             ctx.fillText(glyph, x, y);
         }
@@ -212,13 +215,15 @@ function drawTradeMarkers(ctx, data, layout, options, locate, visibleDays) {
         const dateLabel = dates.length === 1 ? dates[0].slice(5) : `${dates.length}日`;
         const label = `${dateLabel} ${directions}·按日汇总`;
         const width = ctx.measureText(label).width + 8;
-        const x = layout.padLeft + layout.plotW / 2;
-        const y = layout.mainTop - 10;
-        ctx.fillStyle = palette.card;
-        ctx.fillRect(x - width / 2, y - 7, width, 14);
-        ctx.fillStyle = palette.text;
-        ctx.fillText(label, x, y);
-        hits.push({ x, y, width, height: 14, groups });
+        if (width <= markerWidthLimit) {
+            const x = layout.padLeft + layout.plotW / 2;
+            const y = layout.mainTop - 10;
+            ctx.fillStyle = palette.card;
+            ctx.fillRect(x - width / 2, y - 7, width, 14);
+            ctx.fillStyle = palette.text;
+            ctx.fillText(label, x, y);
+            hits.push({ x, y, width, height: 14, groups });
+        }
     }
     ctx.restore();
     return hits;
@@ -246,6 +251,13 @@ function tradeHitAt(hits, point) {
         }
     }
     return closest && { ...closest, groups: [...groups] };
+}
+
+function chartTradeHit(meta, point) {
+    if (meta?.mode === "intraday" && point && !isIntradayRegion(meta, point.relX)) {
+        return null;
+    }
+    return tradeHitAt(meta?.tradeHits, point);
 }
 
 function tradeDetailText(groups) {
@@ -301,9 +313,11 @@ function onSparkClick(event, canvas) {
 
 /** 一个交互画布一个实例；宿主提供重绘回调并持有实例，行情刷新不重建视图。 */
 class ChartView {
-    constructor(canvas, redraw) {
+    /** 可选 loadDailyChart 接收规范证券代码，返回同标的含 bars 的日 K 快照，失败时拒绝 Promise。 */
+    constructor(canvas, redraw, loadDailyChart) {
         this.canvas = canvas;
         this.redraw = redraw;
+        this.loadDailyChart = loadDailyChart;
         this.meta = null;
         this.hover = null;
         this.visibleBars = null;
@@ -318,8 +332,10 @@ class ChartView {
             this.tradeDialog.close();
         }
         this.snapCrosshair = options.snapCrosshair !== false;
+        const intradayView = data?.period === "intraday" ? getIntradayView(this.canvas, data) : null;
         const meta = drawChartCanvas(this.canvas, data, {
             ...options,
+            intradayView,
             hoverIdx: this.hover?.idx ?? -1,
             hoverActive: Boolean(this.hover),
             hoverX: this.hover?.relX,
@@ -328,10 +344,12 @@ class ChartView {
             klinePanOffset: this.panOffset,
         });
         this.meta = meta;
-        this.showTradeDetail(tradeHitAt(meta?.tradeHits, this.hover));
+        this.showTradeDetail(chartTradeHit(meta, this.hover));
         this.canvas.classList.toggle("chart-pannable", Boolean(meta?.layout));
         if (meta?.mode === "kline") {
             this.panOffset = meta.panOffset;
+        } else if (meta?.mode === "intraday") {
+            intradayView.priceOffset = meta.priceOffset;
         }
         return meta;
     }
@@ -379,6 +397,7 @@ class ChartView {
         this.panOffset = 0;
         if (resetZoom) {
             this.visibleBars = null;
+            intradayViews.delete(this.canvas);
         }
     }
 
@@ -386,6 +405,32 @@ class ChartView {
         this.visibleBars = count;
         this.panOffset = pan;
         this.redraw();
+    }
+
+    /** 拖入历史区时按需加载。请求结果只更新发起请求的标的和交易日视野。 */
+    async loadIntradayHistory(view) {
+        if (!this.loadDailyChart || view.history || view.historyLoading || Date.now() < (view.historyRetryAt ?? 0)) {
+            return;
+        }
+
+        view.historyLoading = true;
+        try {
+            const daily = await this.loadDailyChart(view.symbol);
+            view.history = historicalDailyBars(daily, view);
+        } catch {
+            view.historyRetryAt = Date.now() + HISTORY_RETRY_MS;
+        } finally {
+            view.historyLoading = false;
+        }
+
+        const historyWindow = view.historyWindow;
+        if (historyWindow && view.history) {
+            historyWindow.start = clampHistoryStart(historyWindow.start, historyWindow.span, view.history.length);
+        }
+        const isCurrentView = this.meta?.mode === "intraday" && intradayViews.get(this.canvas) === view;
+        if (this.canvas.isConnected && isCurrentView && historyWindow) {
+            this.redraw();
+        }
     }
 
     apply(action) {
@@ -426,7 +471,7 @@ class ChartView {
         const next = hit?.active ? hit : null;
         const previous = this.hover;
         this.hover = next;
-        this.showTradeDetail(tradeHitAt(this.meta?.tradeHits, next));
+        this.showTradeDetail(chartTradeHit(this.meta, next));
         // 吸附模式按数据点重绘，自由模式按画布像素重绘。
         const indexChanged = previous?.idx !== next?.idx;
         const moved = previous && next && (Math.round(previous.relX) !== Math.round(next.relX)
@@ -448,7 +493,7 @@ class ChartView {
         canvas.addEventListener("click", event => {
             if (press && Math.hypot(press[0] - event.clientX, press[1] - event.clientY) <= 4) {
                 const point = hitTestChartPointer(canvas, this.meta, event.clientX, event.clientY);
-                const hit = tradeHitAt(this.meta?.tradeHits, point);
+                const hit = chartTradeHit(this.meta, point);
                 if (hit) {
                     this.tradeDialog = openTradeDetail(hit.groups);
                 }
@@ -526,13 +571,25 @@ function syncKlineToolbar(group, view) {
 
 // 每个画布独立保留分时视野，服务端轮询重绘时继续使用当前视野。
 const intradayViews = new WeakMap();
+const INTRADAY_SESSION_SLOTS = 240;
+const INTRADAY_MIN_SPAN = 10;
+const INTRADAY_MAX_SPAN = INTRADAY_SESSION_SLOTS * 2;
+// 历史日 K 每根占 3 个分时槽，缩短历史段以保留当天分时的显示空间。
+const HISTORY_BAR_SLOTS = 3;
+const HISTORY_MIN_SPAN = HISTORY_BAR_SLOTS * 3;
+const MIN_HISTORY_FRACTION = 0.2;
+const MAX_HISTORY_FRACTION = 0.75;
+const HISTORY_REVEAL_DRAG_PX = 12;
+const TIME_TICK_SPACING_PX = 72;
+const TIME_LABEL_GAP_PX = 4;
+const HISTORY_RETRY_MS = 5000;
 const WHEEL_ZOOM_RATIO = 1.02;
+const CHART_MIN_PRICE = 0.0001;
 
 function getIntradayView(canvas, data) {
-    const key = `${data.symbol}|${data.trading_date}`;
     let view = intradayViews.get(canvas);
-    if (!view || view.key !== key) {
-        view = { key, start: 0, span: 240 };
+    if (!view || view.symbol !== data.symbol || view.tradingDate !== data.trading_date) {
+        view = { symbol: data.symbol, tradingDate: data.trading_date, start: 0, span: INTRADAY_SESSION_SLOTS };
         intradayViews.set(canvas, view);
     }
     return view;
@@ -541,23 +598,89 @@ function getIntradayView(canvas, data) {
 function resetIntradayView(canvas) {
     const view = intradayViews.get(canvas);
     if (view) {
-        Object.assign(view, { start: 0, span: 240, yZoom: 1, yScale: "auto", priceOffset: 0 });
+        Object.assign(view, {
+            start: 0, span: INTRADAY_SESSION_SLOTS, yZoom: 1, yScale: "auto", priceOffset: 0, historyWindow: null,
+        });
     }
 }
 
-// 允许左右留出少量空白，全天视图也能跟手移动，同时至少保留一个交易点。
-function clampIntradayStart(start, span, meta) {
-    const earliest = Math.max(-span / 4, meta.firstSlot - span);
-    const latest = Math.min(240 - span + span / 4, meta.lastSlot);
+/** 以当天开盘为零点，历史蜡烛占负槽位。排除分时所属日，盘中与节假日都不会重复当天。 */
+function historicalDailyBars(daily, view) {
+    if (daily?.symbol !== view.symbol || daily.period !== "1D" || !Array.isArray(daily.bars)) {
+        throw new Error("日 K 数据与当前标的或周期不一致");
+    }
+    const barsByDay = new Map();
+    for (const rawBar of daily.bars) {
+        const time = rawBar?.bar_time;
+        if (typeof time !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(time) || time >= view.tradingDate) {
+            continue;
+        }
+        const open = Number(rawBar.open);
+        const high = Number(rawBar.high);
+        const low = Number(rawBar.low);
+        const close = Number(rawBar.close);
+        const volume = Number(rawBar.volume);
+        const validPrices = [open, high, low, close].every(price => Number.isFinite(price) && price > 0);
+        if (!validPrices || low > Math.min(open, close) || high < Math.max(open, close)) {
+            continue;
+        }
+        const vol = Number.isFinite(volume) ? Math.max(0, volume) : 0;
+        barsByDay.set(time, { time, open, high, low, close, vol });
+    }
+
+    const bars = [...barsByDay.values()].sort((left, right) => left.time.localeCompare(right.time));
+    if (!bars.length && daily.error_message) {
+        throw new Error(daily.error_message);
+    }
+    return bars.map((bar, index) => ({
+        ...bar,
+        slot: (index + 0.5 - bars.length) * HISTORY_BAR_SLOTS,
+        prevClose: bars[index - 1]?.close ?? bar.open,
+    }));
+}
+
+function clampIntradayStart(start, span, lastSlot) {
+    const latest = Math.min(Math.max(0, INTRADAY_SESSION_SLOTS - span * 0.75), lastSlot);
+    return Math.max(0, Math.min(latest, start));
+}
+
+function clampHistoryStart(start, span, historyCount) {
+    const latest = -span;
+    // 历史范围尚未返回时先保留用户拖动的目标，响应到达后再限位。
+    if (historyCount === undefined) {
+        return Math.min(latest, start);
+    }
+    const earliest = Math.min(latest, -historyCount * HISTORY_BAR_SLOTS);
     return Math.max(earliest, Math.min(latest, start));
 }
 
-/** 左右鼠标键共享拖动原点；指针离开画布后继续接收移动，触屏仍使用十字光标。 */
-function bindChartDrag(canvas, getMeta, setKlineWindow, redraw) {
+/** 初次拖过开盘时按拖动量确定宽度，同一手势结束后两段各自保留时间视野。 */
+function revealIntradayHistory(view, start, fullSpan) {
+    const fraction = Math.max(MIN_HISTORY_FRACTION, Math.min(MAX_HISTORY_FRACTION, -start / fullSpan));
+    const historySpan = Math.max(HISTORY_MIN_SPAN, fullSpan * fraction);
+    view.historyWindow = { fraction, start: -historySpan, span: historySpan, initialSpan: historySpan };
+    view.start = 0;
+    view.span = Math.max(INTRADAY_MIN_SPAN, fullSpan * (1 - fraction));
+}
+
+function zoomedWindowStart(viewport, span, relX, left, width, nearest) {
+    const anchor = Math.max(0, Math.min(1, (relX - left) / width));
+    const start = viewport.start + (viewport.span - span) * anchor;
+    // 指针落在空白区时，尽量保留本段离指针最近的采样点。
+    return Number.isFinite(nearest) ? Math.min(nearest, Math.max(nearest - span, start)) : start;
+}
+
+function isIntradayRegion(meta, relX) {
+    return Boolean(meta.hasIntradayRegion) && (!meta.hasHistoryRegion || relX >= meta.junctionX);
+}
+
+/** 鼠标按下即锁定区域；初次开窗的拖动可调宽或撤回，后续拖动沿用分界。 */
+function bindChartDrag(chart) {
+    const { canvas, redraw } = chart;
     let drag = null;
     let rightDragged = false;
     canvas.addEventListener("pointerdown", event => {
-        const meta = getMeta();
+        const meta = chart.meta;
         if (event.pointerType !== "mouse" || ![0, 2].includes(event.button) || !meta?.layout) {
             return;
         }
@@ -566,9 +689,14 @@ function bindChartDrag(canvas, getMeta, setKlineWindow, redraw) {
             return;
         }
         const view = intradayViews.get(canvas);
+        const relX = event.clientX - canvas.getBoundingClientRect().left;
+        const inIntradayRegion = isIntradayRegion(meta, relX);
+        const historyWindow = meta.mode === "intraday" && !inIntradayRegion ? view?.historyWindow : null;
+        const viewport = historyWindow || view;
         drag = {
             id: event.pointerId, right: event.button === 2, x: event.clientX, y: event.clientY,
-            meta, view, start: view?.start, offset: view?.priceOffset || 0,
+            meta, view, historyWindow, start: viewport?.start, span: viewport?.span,
+            offset: view?.priceOffset || 0, inIntradayRegion,
         };
         canvas.setPointerCapture(event.pointerId);
     });
@@ -582,7 +710,7 @@ function bindChartDrag(canvas, getMeta, setKlineWindow, redraw) {
             return;
         }
         const meta = drag.meta;
-        if (getMeta()?.mode !== meta.mode) {
+        if (chart.meta?.mode !== meta.mode) {
             return;
         }
         canvas.classList.add("chart-dragging");
@@ -590,8 +718,8 @@ function bindChartDrag(canvas, getMeta, setKlineWindow, redraw) {
         if (meta.mode === "kline") {
             const pan = Math.round(meta.panOffset + dx / meta.step);
             const next = Math.max(0, Math.min(meta.maxPan, pan));
-            if (next !== getMeta().panOffset) {
-                setKlineWindow(meta.visibleCount, next);
+            if (next !== chart.meta.panOffset) {
+                chart.setKlineWindow(meta.visibleCount, next);
             }
             return;
         }
@@ -600,11 +728,32 @@ function bindChartDrag(canvas, getMeta, setKlineWindow, redraw) {
         if (!view || view !== intradayViews.get(canvas)) {
             return;
         }
-        view.start = clampIntradayStart(drag.start - dx * view.span / meta.layout.plotW, view.span, meta);
-        const shift = dy * (meta.yMax - meta.yMin) / meta.layout.mainH;
-        const minMove = Math.max(0.0001 - meta.yMin, meta.minPrice - meta.yMax);
-        const maxMove = meta.maxPrice - meta.yMin;
-        view.priceOffset = drag.offset + Math.max(minMove, Math.min(maxMove, shift));
+
+        const viewportWidth = drag.historyWindow ? meta.historyWidth : meta.liveWidth;
+        const proposedStart = drag.start - dx * drag.span / viewportWidth;
+        const revealThreshold = Math.min(HISTORY_REVEAL_DRAG_PX, viewportWidth * 0.1);
+        const crossedOpenBy = -proposedStart * viewportWidth / drag.span;
+        if (drag.historyWindow) {
+            if (view.historyWindow !== drag.historyWindow) {
+                return;
+            }
+            view.historyWindow.start = clampHistoryStart(proposedStart, drag.span, view.history?.length);
+            chart.loadIntradayHistory(view);
+        } else if (!meta.hasHistoryRegion && crossedOpenBy >= revealThreshold) {
+            revealIntradayHistory(view, proposedStart, drag.span);
+            chart.loadIntradayHistory(view);
+        } else {
+            if (!meta.hasHistoryRegion) {
+                view.historyWindow = null;
+            }
+            view.start = clampIntradayStart(proposedStart, drag.span, meta.lastSlot);
+            view.span = drag.span;
+        }
+
+        if (drag.inIntradayRegion) {
+            const shift = dy * (meta.yMax - meta.yMin) / meta.layout.mainH;
+            view.priceOffset = drag.offset + shift;
+        }
         redraw();
     });
     const finish = event => {
@@ -623,16 +772,21 @@ function bindChartDrag(canvas, getMeta, setKlineWindow, redraw) {
             event.preventDefault();
         }
     });
+    return () => drag !== null;
 }
 
-/** 时间轴只调横轴，分时主区联动两轴，K 线纵轴始终由可见蜡烛和均线决定。 */
+/** 拼接后各区域只缩放自己的时间轴；分时主区也可调整分时纵轴。 */
 function bindChartNavigation(chart) {
     const { canvas, redraw } = chart;
     const getMeta = () => chart.meta;
     const setKlineWindow = (count, pan) => chart.setKlineWindow(count, pan);
-    bindChartDrag(canvas, getMeta, setKlineWindow, redraw);
+    const isDragActive = bindChartDrag(chart);
     let barRemainder = 0;
     canvas.addEventListener("wheel", (event) => {
+        if (isDragActive()) {
+            event.preventDefault();
+            return;
+        }
         const meta = getMeta();
         if (!meta || meta.empty || !meta.layout) {
             return;
@@ -640,8 +794,10 @@ function bindChartNavigation(chart) {
         const hit = hitTestChartPointer(canvas, meta, event.clientX, event.clientY);
         const layout = meta.layout;
         const bottom = hit.relY >= layout.mainBottom && !hit.inRightAxis;
-        const leftAxis = hit.relX <= layout.padLeft + (meta.mode === "intraday" ? 34 : 0);
-        const priceAxis = !bottom && (hit.inRightAxis || leftAxis);
+        const leftAxisWidth = meta.mode === "intraday" ? 34 : 0;
+        const leftAxis = !meta.hasHistoryRegion && hit.relX <= layout.padLeft + leftAxisWidth;
+        const rightPriceAxis = hit.inRightAxis && (meta.mode === "kline" || meta.hasIntradayRegion);
+        const priceAxis = !bottom && (rightPriceAxis || leftAxis);
         if (meta.mode === "kline" && !priceAxis && Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
             event.preventDefault();
             const move = Math.round(event.deltaX / Math.max(meta.step, 4));
@@ -657,8 +813,6 @@ function bindChartNavigation(chart) {
         const unit = event.deltaMode === 1 ? 3 : event.deltaMode === 2 ? 1 : 100;
         const steps = Math.sign(event.deltaY) * Math.min(1, Math.abs(event.deltaY) / unit);
         const factor = WHEEL_ZOOM_RATIO ** steps;
-        const anchor = Math.max(0, Math.min(1, (hit.relX - layout.padLeft) / layout.plotW));
-
         if (meta.mode === "kline") {
             if (priceAxis) {
                 return;
@@ -670,6 +824,7 @@ function bindChartNavigation(chart) {
             }
             barRemainder -= bars;
             const count = Math.max(Math.min(12, meta.totalBars), Math.min(meta.totalBars, meta.visibleCount + bars));
+            const anchor = Math.max(0, Math.min(1, (hit.relX - layout.padLeft) / layout.plotW));
             const pan = Math.round(meta.panOffset + (meta.visibleCount - count) * (1 - anchor));
             setKlineWindow(count, Math.max(0, Math.min(meta.totalBars - count, pan)));
             return;
@@ -679,17 +834,27 @@ function bindChartNavigation(chart) {
         if (!view) {
             return;
         }
+        const inIntraday = isIntradayRegion(meta, hit.relX);
+        const historyWindow = view.historyWindow;
         if (!priceAxis) {
-            const span = Math.min(240, Math.max(10, view.span * factor));
-            const cursorSlot = view.start + anchor * view.span;
-            const start = cursorSlot - span * anchor;
-            // 指针落在尚未开市的空白区时，窗口内至少保留距离指针最近的成交点。
             const nearest = meta.slots[hit.idx];
-            const startWithTrade = Math.min(nearest, Math.max(nearest - span, start));
-            view.start = clampIntradayStart(startWithTrade, span, meta);
-            view.span = span;
+            if (historyWindow && !inIntraday) {
+                const historyCount = view.history?.length;
+                const maxSpan = Math.max(historyWindow.initialSpan, (historyCount ?? 0) * HISTORY_BAR_SLOTS);
+                const span = Math.min(maxSpan, Math.max(HISTORY_MIN_SPAN, historyWindow.span * factor));
+                const start = zoomedWindowStart(historyWindow, span, hit.relX, layout.padLeft, meta.historyWidth,
+                    nearest);
+                historyWindow.start = clampHistoryStart(start, span, historyCount);
+                historyWindow.span = span;
+                chart.loadIntradayHistory(view);
+            } else {
+                const span = Math.min(INTRADAY_MAX_SPAN, Math.max(INTRADAY_MIN_SPAN, view.span * factor));
+                const start = zoomedWindowStart(view, span, hit.relX, meta.junctionX, meta.liveWidth, nearest);
+                view.start = clampIntradayStart(start, span, meta.lastSlot);
+                view.span = span;
+            }
         }
-        if (!bottom) {
+        if (!bottom && inIntraday) {
             view.yZoom = normalizeYZoomOption(meta.yZoom / factor);
         }
         redraw();
@@ -849,7 +1014,7 @@ function drawRightPricePill(ctx, x, y, width, maxH, text, bgColor, textColor, is
   ctx.restore();
 }
 
-function drawLeftPctPill(ctx, x, y, maxH, text, bgColor, textColor, isPixel) {
+function drawLeftAxisPill(ctx, x, y, maxH, text, bgColor, textColor, isPixel) {
   const h = 15;
   const top = Math.max(2, Math.min(maxH - h - 2, Math.round(y - h / 2)));
   const rx = Math.round(x);
@@ -1037,320 +1202,558 @@ function drawChartCost(ctx, data, opts, layout, yMin, yMax, priceToY, decimals) 
     return label;
 }
 
-/** 在任意尺寸 Canvas 上渲染分时图（返回 renderMeta 与当前读数摘要）。 */
-function drawIntradayCanvas(ctx, data, layout, opts) {
-  const points = (data && data.intraday_points) || [];
-  const decimals = resolveChartPriceDecimals(data);
-  if (!points.length) {
-    return {
-      empty: true,
-      emptyMessage: (data && data.error_message) || "暂无当日分时走势数据",
-      readoutHtml: "暂无分时数据",
-      legendHtml: "",
-    };
-  }
-
-  let prevClose = Number((data && data.prev_close) || 0);
-  if (!Number.isFinite(prevClose) || prevClose <= 0) {
-    prevClose = Number(points[0].price || 1);
-  }
-  let maxDiff = 0;
-  let minPrice = Infinity;
-  let maxPrice = -Infinity;
-  let maxVol = 1;
-  const allPoints = points.map((pt) => {
-    const price = Number(pt.price);
-    const avg = Number(pt.avg_price || pt.price);
-    const vol = Math.max(0, Number(pt.volume || 0));
-    const slot = minuteToSlot(pt.minute);
-    maxDiff = Math.max(maxDiff, Math.abs(price - prevClose), Math.abs(avg - prevClose));
-    minPrice = Math.min(minPrice, price, avg);
-    maxPrice = Math.max(maxPrice, price, avg);
-    maxVol = Math.max(maxVol, vol);
-    return { minute: pt.minute, price, avg, vol, slot };
-  });
-
-  const view = opts.intradayView;
-  let parsed = allPoints.filter(pt => pt.slot >= view.start - 1e-7 && pt.slot <= view.start + view.span + 1e-7);
-  if (!parsed.length) {
-      view.start = 0;
-      view.span = 240;
-      parsed = allPoints;
-  }
-  const { start, span } = view;
-  const yScale = normalizeYScaleOption(opts.intradayView.yScale ?? opts.yScale);
-  const yZoom = normalizeYZoomOption(opts.intradayView.yZoom ?? opts.yZoom);
-  let baseHalf;
-  if (yScale === "5") {
-    baseHalf = prevClose * 0.05;
-  } else if (yScale === "10") {
-    baseHalf = prevClose * 0.1;
-  } else if (yScale === "20") {
-    baseHalf = prevClose * 0.2;
-  } else {
-    baseHalf = Math.max(maxDiff * 1.08, prevClose * 0.005, 0.01);
-  }
-  const halfSpan = Math.max(baseHalf / yZoom, prevClose * 0.002, 0.005);
-  const center = prevClose + (view.priceOffset || 0);
-  const yMax = center + halfSpan;
-  const yMin = Math.max(0.0001, center - halfSpan);
-  const yRange = Math.max(yMax - yMin, 0.0001);
-  const priceToY = (p) => layout.mainTop + ((yMax - p) / yRange) * layout.mainH;
-  const slotToX = (s) => layout.padLeft + ((s - start) / span) * layout.plotW;
-
-  const isPixel = Boolean(opts && opts.isPixelTheme);
-  const compact = Boolean(opts && opts.compact);
-  const showFiveLevels = !compact && (yScale === "10" || yScale === "20" || halfSpan / Math.max(prevClose, 0.0001) >= 0.075);
-  const levels = showFiveLevels ? 4 : 2;
-  const gridLevels = Array.from({ length: levels + 1 }, (_, i) => {
-      const price = yMax - (i / levels) * yRange;
-      const zero = Math.abs(price - prevClose) < yRange * 1e-8;
-      return {
-          p: price, color: zero ? "#475569" : "#1c283d",
-          pctColor: zero ? "#8ea0b8" : price > prevClose ? "#ef4444" : "#22c55e",
-          edge: i === 0 ? "top" : i === levels ? "bottom" : zero ? "zero" : "mid",
-      };
-  });
-  if (view.priceOffset && yMin < prevClose && prevClose < yMax) {
-      drawDashedLine(ctx, layout.padLeft, priceToY(prevClose), layout.padLeft + layout.plotW,
-          priceToY(prevClose), "#475569", [2, 3], isPixel);
-  }
-
-  ctx.font = isPixel
-    ? '10px "FusionPixel10", ui-monospace, monospace'
-    : compact
-      ? "10px ui-monospace, SFMono-Regular, Menlo, monospace"
-      : "11px ui-monospace, SFMono-Regular, Menlo, monospace";
-  gridLevels.forEach((lv) => {
-    const gy = priceToY(lv.p);
-    drawDashedLine(ctx, layout.padLeft, gy, layout.padLeft + layout.plotW, gy, lv.color, [2, 3], isPixel);
-    ctx.fillStyle = lv.pctColor;
-    ctx.textAlign = "right";
-    ctx.textBaseline = "middle";
-    ctx.fillText(lv.p.toFixed(decimals), layout.w - 3, gy);
-    if (!compact || lv.edge !== "zero") {
-      const pct = prevClose > 0 ? ((lv.p - prevClose) / prevClose) * 100 : 0;
-      const offsetY = lv.edge === "top" ? 7 : lv.edge === "bottom" ? -7 : 0;
-      ctx.textAlign = "left";
-      ctx.fillText(
-        (pct > 0 ? "+" : "") + pct.toFixed(2) + "%",
-        layout.padLeft + 3,
-        gy + offsetY,
-      );
+function drawCandle(ctx, bar, x, width, priceToY, isPixel) {
+    const color = bar.close >= bar.open ? (isPixel ? "#ff2e4c" : "#ef4444") : (isPixel ? "#00e676" : "#22c55e");
+    const highY = priceToY(bar.high);
+    const lowY = priceToY(bar.low);
+    const openY = priceToY(bar.open);
+    const closeY = priceToY(bar.close);
+    ctx.fillStyle = color;
+    if (isPixel) {
+        ctx.fillRect(Math.round(x), Math.round(highY), 1, Math.max(1, Math.round(lowY - highY)));
+    } else {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(x) + 0.5, highY);
+        ctx.lineTo(Math.round(x) + 0.5, lowY);
+        ctx.stroke();
     }
-  });
+    const bodyHeight = Math.max(1, Math.round(Math.abs(closeY - openY)));
+    ctx.fillRect(Math.round(x - width / 2), Math.round(Math.min(openY, closeY)), width, bodyHeight);
+}
 
-  const intervals = compact ? 2 : 4;
-  const timeMarks = Array.from({ length: intervals + 1 }, (_, i) => {
-      const slot = start + span * i / intervals;
-      const label = Math.round(slot) === 120 && !compact ? "11:30/13:00" : slotToMinute(slot);
-      return { slot, label };
-  }).filter(mark => mark.slot >= 0 && mark.slot <= 240);
-  timeMarks.forEach((tm, i) => {
-    const gx = slotToX(tm.slot);
-    if (i > 0 && i < timeMarks.length - 1) {
-      drawDashedLine(ctx, gx, layout.mainTop, gx, layout.volBottom, tm.slot === 120 ? "#334155" : "#1c283d", [2, 3], isPixel);
+function drawKlineVolume(ctx, bar, x, width, layout, maxVolume) {
+    const height = Math.max(1, Math.round(bar.vol * layout.volH / maxVolume));
+    ctx.fillStyle = bar.close >= bar.open ? "rgba(239, 68, 68, 0.52)" : "rgba(34, 197, 94, 0.52)";
+    ctx.fillRect(Math.round(x - width / 2), layout.volBottom - height, width, height);
+}
+
+/** 使用可见蜡烛的价格极值，和独立 K 线共用纵轴留白。 */
+function paddedKlinePriceRange(low, high) {
+    const range = high - low;
+    const rawRange = Math.max(range, high * 0.01, 0.01);
+    const center = (high + low) / 2;
+    const half = Math.max(range / 2 + rawRange * 0.06, center * 0.005, 0.005);
+    return { yMin: Math.max(CHART_MIN_PRICE, center - half), yMax: center + half };
+}
+
+function historicalPriceAxis(history, layout) {
+    if (!history.length) {
+        return null;
+    }
+    const low = Math.min(...history.map(bar => bar.low));
+    const high = Math.max(...history.map(bar => bar.high));
+    const { yMin, yMax } = paddedKlinePriceRange(low, high);
+    const range = Math.max(yMax - yMin, CHART_MIN_PRICE);
+    const priceToY = price => layout.mainTop + (yMax - price) / range * layout.mainH;
+    return { yMin, yMax, priceToY };
+}
+
+function intradayHistoryStatus(view) {
+    if (view.historyLoading) {
+        return "历史日 K 加载中";
+    }
+    if (!view.history && view.historyRetryAt) {
+        return "历史日 K 加载失败";
+    }
+    return view.history?.length === 0 ? "暂无历史日 K" : "";
+}
+
+/** 左侧历史蜡烛、价格刻度和日成交量均只使用历史区的取值。 */
+function drawIntradayHistory(ctx, history, layout, opts, junctionX, slotToX, axis, decimals) {
+    const { intradayView: { historyWindow }, isPixelTheme: isPixel } = opts;
+    const right = Math.min(layout.padLeft + layout.plotW, junctionX);
+    const width = right - layout.padLeft;
+    if (width <= 0) {
+        return;
+    }
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(layout.padLeft, layout.mainTop, width, layout.volBottom - layout.mainTop);
+    ctx.clip();
+    ctx.fillStyle = "rgba(85, 102, 126, 0.14)";
+    ctx.fillRect(layout.padLeft, layout.mainTop, width, layout.volBottom - layout.mainTop);
+
+    if (axis) {
+        const step = HISTORY_BAR_SLOTS * width / historyWindow.span;
+        const candleWidth = Math.max(1, Math.min(18, Math.floor(step * 0.68)));
+        const maxVolume = Math.max(1, ...history.map(bar => bar.vol));
+        for (const bar of history) {
+            drawKlineVolume(ctx, bar, slotToX(bar.slot), candleWidth, layout, maxVolume);
+        }
+
+        ctx.beginPath();
+        ctx.rect(layout.padLeft, layout.mainTop, width, layout.mainH);
+        ctx.clip();
+        const levels = [axis.yMax, (axis.yMax + axis.yMin) / 2, axis.yMin];
+        for (const price of levels) {
+            const y = axis.priceToY(price);
+            drawDashedLine(ctx, layout.padLeft, y, right, y, "#35465f", [2, 3], isPixel);
+        }
+        for (const bar of history) {
+            drawCandle(ctx, bar, slotToX(bar.slot), candleWidth, axis.priceToY, isPixel);
+        }
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        for (const price of levels) {
+            const label = price.toFixed(decimals);
+            const labelWidth = ctx.measureText(label).width + 6;
+            if (width >= labelWidth + 8) {
+                const y = Math.max(layout.mainTop + 7, Math.min(layout.mainBottom - 7, axis.priceToY(price)));
+                ctx.fillStyle = "#101827";
+                ctx.fillRect(layout.padLeft + 2, y - 6, labelWidth, 12);
+                ctx.fillStyle = "#aebed4";
+                ctx.fillText(label, layout.padLeft + 5, y);
+            }
+        }
+    }
+    ctx.restore();
+
+    if (junctionX < layout.padLeft + layout.plotW) {
+        drawDashedLine(ctx, junctionX, layout.mainTop, junctionX, layout.volBottom, "#64748b", [3, 3], isPixel);
     }
     ctx.fillStyle = "#7c8fa8";
-    ctx.textAlign = i === 0 ? "left" : i === timeMarks.length - 1 ? "right" : "center";
+    ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    ctx.fillText(tm.label, gx, layout.volBottom + 4);
-  });
-
-  drawDashedLine(ctx, layout.padLeft, layout.volTop - 3, layout.padLeft + layout.plotW, layout.volTop - 3, "#1c283d", [2, 2], isPixel);
-  const barW = isPixel ? Math.max(1, Math.floor(layout.plotW / span)) : Math.max(1.2, layout.plotW / span * 0.92);
-  parsed.forEach((pt, idx) => {
-    const vx = slotToX(pt.slot);
-    const vh = Math.max(1, Math.round((pt.vol / maxVol) * layout.volH));
-    const prevPrice = idx > 0 ? parsed[idx - 1].price : prevClose;
-    ctx.fillStyle = pt.price >= prevPrice ? "rgba(239, 68, 68, 0.55)" : "rgba(34, 197, 94, 0.55)";
-    ctx.fillRect(Math.round(vx - barW / 2), Math.round(layout.volBottom - vh), barW, vh);
-  });
-
-  const lastPt = parsed[parsed.length - 1];
-  const isUp = allPoints[allPoints.length - 1].price >= prevClose;
-  const lineColor = isUp ? (isPixel ? "#ff2e4c" : "#f87171") : (isPixel ? "#00e676" : "#4ade80");
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(layout.padLeft, layout.mainTop, layout.plotW, layout.mainH);
-  ctx.clip();
-  if (isPixel) {
-    // 真·零抗锯齿 Bresenham 像素折线（现价 2px 硬块 + 均价 1px 黄色硬块）
-    const avgCoords = parsed.map((pt) => [slotToX(pt.slot), priceToY(pt.avg)]);
-    const priceCoords = parsed.map((pt) => [slotToX(pt.slot), priceToY(pt.price)]);
-    drawPixelPolyline(ctx, avgCoords, "#ffe135", 1);
-    drawPixelPolyline(ctx, priceCoords, lineColor, compact ? 1 : 2);
-  } else {
-    const grad = ctx.createLinearGradient(0, layout.mainTop, 0, layout.mainBottom);
-    grad.addColorStop(0, isUp ? "rgba(239, 68, 68, 0.22)" : "rgba(34, 197, 94, 0.22)");
-    grad.addColorStop(1, "rgba(6, 9, 16, 0.0)");
-    ctx.beginPath();
-    parsed.forEach((pt, idx) => {
-      const px = slotToX(pt.slot);
-      const py = priceToY(pt.price);
-      if (idx === 0) {
-        ctx.moveTo(px, py);
-      } else {
-        ctx.lineTo(px, py);
-      }
-    });
-    ctx.lineTo(slotToX(lastPt.slot), layout.mainBottom);
-    ctx.lineTo(slotToX(parsed[0].slot), layout.mainBottom);
-    ctx.closePath();
-    ctx.fillStyle = grad;
-    ctx.fill();
-
-    ctx.beginPath();
-    parsed.forEach((pt, idx) => {
-      const px = slotToX(pt.slot);
-      const py = priceToY(pt.price);
-      if (idx === 0) {
-        ctx.moveTo(px, py);
-      } else {
-        ctx.lineTo(px, py);
-      }
-    });
-    ctx.strokeStyle = lineColor;
-    ctx.lineWidth = 1.7;
-    ctx.stroke();
-
-    if (parsed.length === 1) {
-      ctx.fillStyle = lineColor;
-      ctx.beginPath();
-      ctx.arc(slotToX(parsed[0].slot), priceToY(parsed[0].price), 2.5, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // 黄色均价线 (VWAP)
-    ctx.beginPath();
-    parsed.forEach((pt, idx) => {
-      const px = slotToX(pt.slot);
-      const py = priceToY(pt.avg);
-      if (idx === 0) {
-        ctx.moveTo(px, py);
-      } else {
-        ctx.lineTo(px, py);
-      }
-    });
-    ctx.strokeStyle = "#facc15";
-    ctx.lineWidth = 1.2;
-    ctx.stroke();
-  }
-
-  const costLabel = drawChartCost(ctx, data, opts, layout, yMin, yMax, priceToY, decimals);
-  ctx.restore();
-
-  const lastY = priceToY(lastPt.price);
-  const clampedLastY = Math.max(layout.mainTop, Math.min(layout.mainBottom, lastY));
-  if (lastY >= layout.mainTop && lastY <= layout.mainBottom) {
-    drawDashedLine(ctx, layout.padLeft, lastY, layout.padLeft + layout.plotW, lastY, "#475569", [2, 4], isPixel);
-  }
-  drawRightPricePill(
-    ctx,
-    layout.padLeft + layout.plotW + 2,
-    clampedLastY,
-    layout.padRight - 3,
-    layout.h,
-    lastPt.price.toFixed(decimals),
-    isUp ? "#dc2626" : "#16a34a",
-    "#ffffff",
-    isPixel,
-  );
-
-  const snap = opts ? opts.snapCrosshair !== false : true;
-  const hoverIdx = opts && typeof opts.hoverIdx === "number" ? opts.hoverIdx : -1;
-  const hasFreeHover =
-    !snap &&
-    Boolean(opts && opts.hoverActive) &&
-    Number.isFinite(opts && opts.hoverX) &&
-    Number.isFinite(opts && opts.hoverY);
-  const activeIdx = hoverIdx >= 0 && hoverIdx < parsed.length ? hoverIdx : parsed.length - 1;
-  const activePt = parsed[activeIdx];
-  let readoutHtml;
-
-  if (hasFreeHover) {
-    const hx = Math.max(layout.padLeft, Math.min(layout.padLeft + layout.plotW, opts.hoverX));
-    const hy = Math.max(layout.mainTop, Math.min(layout.mainBottom, opts.hoverY));
-    const cursorPrice = yMax - ((hy - layout.mainTop) / Math.max(layout.mainH, 1)) * yRange;
-    const cursorPct = prevClose > 0 ? ((cursorPrice - prevClose) / prevClose) * 100 : 0;
-    const cursorSlot = start + ((hx - layout.padLeft) / Math.max(layout.plotW, 1)) * span;
-    const cursorTime = cursorSlot < 0 || cursorSlot > 240 ? "交易时段外" : slotToMinute(cursorSlot);
-    const curSign = cursorPct > 0 ? "+" : "";
-    const curCls = cursorPct > 0 ? "up" : cursorPct < 0 ? "down" : "";
-    const pctText = `${curSign}${cursorPct.toFixed(2)}%`;
-
-    drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#facc15", [3, 3], isPixel);
-    drawDashedLine(ctx, layout.padLeft, hy, layout.padLeft + layout.plotW, hy, "#facc15", [3, 3], isPixel);
-    drawRightPricePill(
-      ctx,
-      layout.padLeft + layout.plotW + 2,
-      hy,
-      layout.padRight - 3,
-      layout.h,
-      cursorPrice.toFixed(decimals),
-      "#facc15",
-      "#161100",
-      isPixel,
-    );
-    drawLeftPctPill(ctx, layout.padLeft + 2, hy, layout.h, pctText, "#facc15", "#161100", isPixel);
-
-    const nearCurve =
-      hoverIdx >= 0 &&
-      hoverIdx < parsed.length &&
-      Math.abs(slotToX(activePt.slot) - hx) <= Math.max(10, layout.plotW / 24);
-    const curveHint = nearCurve ? ` · 线 ${activePt.price.toFixed(decimals)}` : "";
-    readoutHtml =
-      `自由 ${escapeHtml(cursorTime)} · ` +
-      `<strong class="${curCls}">${cursorPrice.toFixed(decimals)} (${pctText})</strong>${curveHint}`;
-  } else {
-    if (hoverIdx >= 0 && hoverIdx < parsed.length) {
-      const hx = slotToX(activePt.slot);
-      const rawHy = priceToY(activePt.price);
-      const hy = Math.max(layout.mainTop, Math.min(layout.mainBottom, rawHy));
-      drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#94a3b8", [3, 3], isPixel);
-      if (rawHy >= layout.mainTop && rawHy <= layout.mainBottom) {
-        drawDashedLine(ctx, layout.padLeft, hy, layout.padLeft + layout.plotW, hy, "#94a3b8", [3, 3], isPixel);
-        if (isPixel) {
-          ctx.fillStyle = "#000000";
-          ctx.fillRect(Math.round(hx) - 3, Math.round(hy) - 3, 7, 7);
-          ctx.fillStyle = "#ffffff";
-          ctx.fillRect(Math.round(hx) - 2, Math.round(hy) - 2, 5, 5);
-        } else {
-          ctx.fillStyle = "#ffffff";
-          ctx.beginPath();
-          ctx.arc(hx, hy, 2.8, 0, Math.PI * 2);
-          ctx.fill();
+    let previousLabelX = layout.padLeft - 16;
+    for (const bar of history) {
+        const x = slotToX(bar.slot);
+        if (x - previousLabelX >= 36 && x <= right - 20) {
+            ctx.fillText(bar.time.slice(5), x, layout.volBottom + 4);
+            previousLabelX = x;
         }
-      }
-      drawRightPricePill(
-        ctx,
-        layout.padLeft + layout.plotW + 2,
-        hy,
-        layout.padRight - 3,
-        layout.h,
-        activePt.price.toFixed(decimals),
-        "#38bdf8",
-        "#062236",
-        isPixel,
-      );
+    }
+}
+
+function formatKlineReadout(bar, prevClose, decimals) {
+    const change = prevClose > 0 ? (bar.close - prevClose) / prevClose * 100 : 0;
+    const sign = change > 0 ? "+" : "";
+    const direction = change > 0 ? "up" : change < 0 ? "down" : "";
+    return `<strong>${escapeHtml(bar.time)}</strong> ` +
+        `开${bar.open.toFixed(decimals)} 高<span class="up">${bar.high.toFixed(decimals)}</span> ` +
+        `低<span class="down">${bar.low.toFixed(decimals)}</span> ` +
+        `收<strong class="${direction}">${bar.close.toFixed(decimals)}(${sign}${change.toFixed(2)}%)</strong> ` +
+        `量${fmtChartVol(bar.vol)}`;
+}
+
+function drawHistoricalHover(ctx, bar, layout, opts, x, axis, right, decimals) {
+    if (!opts.hoverActive) {
+        return;
+    }
+    const snap = opts.snapCrosshair !== false;
+    const crossX = snap ? x : Math.max(layout.padLeft, Math.min(right, opts.hoverX));
+    const targetY = snap ? axis.priceToY(bar.close) : opts.hoverY;
+    const crossY = Math.max(layout.mainTop, Math.min(layout.mainBottom, targetY));
+    const color = snap ? "#38bdf8" : "#facc15";
+    const price = snap ? bar.close : axis.yMax - (crossY - layout.mainTop) / layout.mainH * (axis.yMax - axis.yMin);
+    const isPixel = opts.isPixelTheme;
+    drawDashedLine(ctx, crossX, layout.mainTop, crossX, layout.volBottom, color, [3, 3], isPixel);
+    drawDashedLine(ctx, layout.padLeft, crossY, right, crossY, color, [3, 3], isPixel);
+    if (right - layout.padLeft >= 52) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(layout.padLeft, 0, right - layout.padLeft, layout.volBottom);
+        ctx.clip();
+        drawLeftAxisPill(ctx, layout.padLeft + 2, crossY, layout.h, price.toFixed(decimals), color, "#062236", isPixel);
+        ctx.restore();
+    }
+}
+
+/** 分时刻度限定在右窗内，空间不足时保留能完整显示且不重叠的标签。 */
+function drawIntradayTimeAxis(ctx, layout, view, slotToX, { compact, isPixelTheme: isPixel }) {
+    const { start, span, historyWindow } = view;
+    const end = Math.min(INTRADAY_SESSION_SLOTS, start + span);
+    const preferredIntervals = compact ? 2 : 4;
+    const fittedIntervals = Math.max(1, Math.floor(layout.plotW / TIME_TICK_SPACING_PX));
+    const intervals = historyWindow ? Math.min(preferredIntervals, fittedIntervals) : preferredIntervals;
+    const timeMarks = Array.from({ length: intervals + 1 }, (_, index) => {
+        const slot = start + span * index / intervals;
+        const label = Math.round(slot) === 120 && !compact ? "11:30/13:00" : slotToMinute(slot);
+        return { slot, label };
+    }).filter(mark => mark.slot <= end);
+
+    const right = layout.padLeft + layout.plotW;
+    let nextLabelX = layout.padLeft;
+    for (const [index, mark] of timeMarks.entries()) {
+        const x = slotToX(mark.slot);
+        if (index > 0 && index < timeMarks.length - 1) {
+            const lineColor = mark.slot === 120 ? "#334155" : "#1c283d";
+            drawDashedLine(ctx, x, layout.mainTop, x, layout.volBottom, lineColor, [2, 3], isPixel);
+        }
+        const alignment = index === 0 ? "left" : index === timeMarks.length - 1 ? "right" : "center";
+        ctx.fillStyle = "#7c8fa8";
+        ctx.textBaseline = "top";
+        if (historyWindow) {
+            const width = ctx.measureText(mark.label).width;
+            const offset = alignment === "right" ? width : alignment === "center" ? width / 2 : 0;
+            const left = Math.max(layout.padLeft, Math.min(right - width, x - offset));
+            if (width > layout.plotW || left < nextLabelX) {
+                continue;
+            }
+            ctx.textAlign = "left";
+            ctx.fillText(mark.label, left, layout.volBottom + 4);
+            nextLabelX = left + width + TIME_LABEL_GAP_PX;
+        } else {
+            ctx.textAlign = alignment;
+            ctx.fillText(mark.label, x, layout.volBottom + 4);
+        }
+    }
+}
+
+/** 在任意尺寸 Canvas 上渲染分时图（返回 renderMeta 与当前读数摘要）。 */
+function drawIntradayCanvas(ctx, data, layout, opts) {
+    const points = (data && data.intraday_points) || [];
+    const decimals = resolveChartPriceDecimals(data);
+    if (!points.length) {
+        return {
+            empty: true,
+            emptyMessage: (data && data.error_message) || "暂无当日分时走势数据",
+            readoutHtml: "暂无分时数据",
+            legendHtml: "",
+        };
     }
 
-    const pctVal = prevClose > 0 ? ((activePt.price - prevClose) / prevClose) * 100 : 0;
-    const pctSign = pctVal > 0 ? "+" : "";
-    const pctCls = pctVal > 0 ? "up" : pctVal < 0 ? "down" : "";
-    readoutHtml =
-      `${escapeHtml(activePt.minute)} · ` +
-      `<strong class="${pctCls}">${activePt.price.toFixed(decimals)} (${pctSign}${pctVal.toFixed(2)}%)</strong> · ` +
-      `均 <span class="leg-ma5">${activePt.avg.toFixed(decimals)}</span> · ` +
-      `量 ${fmtChartVol(activePt.vol)}`;
-  }
-  const legendHtml =
-    `<span style="color:${lineColor}">—现价</span>` +
-    `<span class="leg-ma5">—均价</span>` +
-    (costLabel ? `<span class="leg-cost">${costLabel}</span>` : "");
+    let prevClose = Number((data && data.prev_close) || 0);
+    if (!Number.isFinite(prevClose) || prevClose <= 0) {
+        prevClose = Number(points[0].price || 1);
+    }
+    let maxDiff = 0;
+    let maxVol = 1;
+    const allPoints = points.map((pt) => {
+        const price = Number(pt.price);
+        const avg = Number(pt.avg_price || pt.price);
+        const vol = Math.max(0, Number(pt.volume || 0));
+        const slot = minuteToSlot(pt.minute);
+        maxDiff = Math.max(maxDiff, Math.abs(price - prevClose), Math.abs(avg - prevClose));
+        maxVol = Math.max(maxVol, vol);
+        return { minute: pt.minute, price, avg, vol, slot };
+    });
 
-    const visibleDays = new Set([data.trading_date]);
-    const tradeHits = drawTradeMarkers(ctx, data, layout, opts, group => {
+    const view = opts.intradayView;
+    const { start, span, historyWindow } = view;
+    const end = start + span;
+    const parsed = allPoints.filter(point => point.slot >= start - 1e-7 && point.slot <= end + 1e-7);
+    const history = historyWindow ? (view.history ?? []).filter(bar => (
+        bar.slot >= historyWindow.start && bar.slot <= historyWindow.start + historyWindow.span
+    )) : [];
+    const pricesForPan = parsed.length ? parsed : allPoints;
+    let minPrice = Infinity;
+    let maxPrice = -Infinity;
+    for (const { price } of pricesForPan) {
+        minPrice = Math.min(minPrice, price);
+        maxPrice = Math.max(maxPrice, price);
+    }
+    const yScale = normalizeYScaleOption(opts.intradayView.yScale ?? opts.yScale);
+    const yZoom = normalizeYZoomOption(opts.intradayView.yZoom ?? opts.yZoom);
+    let baseHalf;
+    if (yScale === "5") {
+        baseHalf = prevClose * 0.05;
+    } else if (yScale === "10") {
+        baseHalf = prevClose * 0.1;
+    } else if (yScale === "20") {
+        baseHalf = prevClose * 0.2;
+    } else {
+        baseHalf = Math.max(maxDiff * 1.08, prevClose * 0.005, 0.01);
+    }
+    const halfSpan = Math.max(baseHalf / yZoom, prevClose * 0.002, 0.005);
+    const baseTop = prevClose + halfSpan;
+    const baseBottom = prevClose - halfSpan;
+    // 到边界时停在最近的有效位置，保留一小段边距让可见分时价格不会完全贴边。
+    const edgeMargin = halfSpan * 0.1;
+    const minOffset = Math.min(0, Math.max(CHART_MIN_PRICE - baseBottom, minPrice + edgeMargin - baseTop));
+    const maxOffset = Math.max(0, maxPrice - edgeMargin - baseBottom);
+    const priceOffset = Math.max(minOffset, Math.min(maxOffset, view.priceOffset || 0));
+    const yMax = baseTop + priceOffset;
+    const yMin = Math.max(CHART_MIN_PRICE, baseBottom + priceOffset);
+    const yRange = Math.max(yMax - yMin, CHART_MIN_PRICE);
+    const priceToY = (p) => layout.mainTop + ((yMax - p) / yRange) * layout.mainH;
+
+    const historyWidth = (historyWindow?.fraction ?? 0) * layout.plotW;
+    const junctionX = layout.padLeft + historyWidth;
+    const plotRight = layout.padLeft + layout.plotW;
+    const liveLeft = junctionX;
+    const liveWidth = layout.plotW - historyWidth;
+    const slotToX = slot => {
+        return liveLeft + (slot - start) / span * liveWidth;
+    };
+    const historySlotToX = slot => {
+        return layout.padLeft + (slot - historyWindow.start) / historyWindow.span * historyWidth;
+    };
+    const liveLayout = { ...layout, padLeft: junctionX, plotW: liveWidth };
+    const hasIntradayRegion = liveWidth > 0;
+    const hasHistoryRegion = Boolean(historyWindow);
+    const intradayRegion = { hasIntradayRegion, hasHistoryRegion, junctionX, historyWidth, liveWidth };
+    const historyAxis = historicalPriceAxis(history, layout);
+
+    const isPixel = Boolean(opts && opts.isPixelTheme);
+    const compact = Boolean(opts && opts.compact);
+    const showWideScale = yScale === "10" || yScale === "20" || halfSpan / Math.max(prevClose, 0.0001) >= 0.075;
+    const showFiveLevels = !compact && showWideScale;
+    const levels = showFiveLevels ? 4 : 2;
+    const gridLevels = Array.from({ length: levels + 1 }, (_, i) => {
+        const price = yMax - (i / levels) * yRange;
+        const zero = Math.abs(price - prevClose) < yRange * 1e-8;
+        return {
+            p: price, color: zero ? "#475569" : "#1c283d",
+            pctColor: zero ? "#8ea0b8" : price > prevClose ? "#ef4444" : "#22c55e",
+            edge: i === 0 ? "top" : i === levels ? "bottom" : zero ? "zero" : "mid",
+        };
+    });
+    ctx.font = isPixel
+        ? '10px "FusionPixel10", ui-monospace, monospace'
+        : compact
+        ? "10px ui-monospace, SFMono-Regular, Menlo, monospace"
+        : "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    if (hasIntradayRegion) {
+        if (priceOffset && yMin < prevClose && prevClose < yMax) {
+            const prevCloseY = priceToY(prevClose);
+            drawDashedLine(ctx, liveLeft, prevCloseY, plotRight, prevCloseY, "#475569", [2, 3], isPixel);
+        }
+        for (const level of gridLevels) {
+            const y = priceToY(level.p);
+            drawDashedLine(ctx, liveLeft, y, plotRight, y, level.color, [2, 3], isPixel);
+            ctx.fillStyle = level.pctColor;
+            ctx.textAlign = "right";
+            ctx.textBaseline = "middle";
+            ctx.fillText(level.p.toFixed(decimals), layout.w - 3, y);
+            if (!hasHistoryRegion && (!compact || level.edge !== "zero")) {
+                const pct = prevClose > 0 ? (level.p - prevClose) / prevClose * 100 : 0;
+                const offsetY = level.edge === "top" ? 7 : level.edge === "bottom" ? -7 : 0;
+                ctx.textAlign = "left";
+                ctx.fillText((pct > 0 ? "+" : "") + pct.toFixed(2) + "%", liveLeft + 3, y + offsetY);
+            }
+        }
+    }
+
+    drawIntradayTimeAxis(ctx, liveLayout, view, slotToX, opts);
+
+    const volumeDivider = layout.volTop - 3;
+    drawDashedLine(ctx, layout.padLeft, volumeDivider, layout.padLeft + layout.plotW, volumeDivider,
+        "#1c283d", [2, 2], isPixel);
+    if (historyWindow) {
+        drawIntradayHistory(ctx, history, layout, opts, junctionX, historySlotToX, historyAxis, decimals);
+    }
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(liveLeft, layout.mainTop, liveWidth, layout.volBottom - layout.mainTop);
+    ctx.clip();
+    const barW = isPixel ? Math.max(1, Math.floor(liveWidth / span)) : Math.max(1.2, liveWidth / span * 0.92);
+    parsed.forEach((pt, idx) => {
+        const vx = slotToX(pt.slot);
+        const vh = Math.max(1, Math.round((pt.vol / maxVol) * layout.volH));
+        const prevPrice = idx > 0 ? parsed[idx - 1].price : prevClose;
+        ctx.fillStyle = pt.price >= prevPrice ? "rgba(239, 68, 68, 0.55)" : "rgba(34, 197, 94, 0.55)";
+        ctx.fillRect(Math.round(vx - barW / 2), Math.round(layout.volBottom - vh), barW, vh);
+    });
+
+    const lastPt = parsed[parsed.length - 1];
+    const isUp = allPoints[allPoints.length - 1].price >= prevClose;
+    const lineColor = isUp ? (isPixel ? "#ff2e4c" : "#f87171") : (isPixel ? "#00e676" : "#4ade80");
+    ctx.beginPath();
+    ctx.rect(liveLeft, layout.mainTop, liveWidth, layout.mainH);
+    ctx.clip();
+    if (isPixel) {
+        // 真·零抗锯齿 Bresenham 像素折线（现价 2px 硬块 + 均价 1px 黄色硬块）
+        const avgCoords = parsed.map((pt) => [slotToX(pt.slot), priceToY(pt.avg)]);
+        const priceCoords = parsed.map((pt) => [slotToX(pt.slot), priceToY(pt.price)]);
+        drawPixelPolyline(ctx, avgCoords, "#ffe135", 1);
+        drawPixelPolyline(ctx, priceCoords, lineColor, compact ? 1 : 2);
+    } else if (lastPt) {
+        const grad = ctx.createLinearGradient(0, layout.mainTop, 0, layout.mainBottom);
+        grad.addColorStop(0, isUp ? "rgba(239, 68, 68, 0.22)" : "rgba(34, 197, 94, 0.22)");
+        grad.addColorStop(1, "rgba(6, 9, 16, 0.0)");
+        ctx.beginPath();
+        parsed.forEach((pt, idx) => {
+            const px = slotToX(pt.slot);
+            const py = priceToY(pt.price);
+            if (idx === 0) {
+                ctx.moveTo(px, py);
+            } else {
+                ctx.lineTo(px, py);
+            }
+        });
+        ctx.lineTo(slotToX(lastPt.slot), layout.mainBottom);
+        ctx.lineTo(slotToX(parsed[0].slot), layout.mainBottom);
+        ctx.closePath();
+        ctx.fillStyle = grad;
+        ctx.fill();
+
+        ctx.beginPath();
+        parsed.forEach((pt, idx) => {
+            const px = slotToX(pt.slot);
+            const py = priceToY(pt.price);
+            if (idx === 0) {
+                ctx.moveTo(px, py);
+            } else {
+                ctx.lineTo(px, py);
+            }
+        });
+        ctx.strokeStyle = lineColor;
+        ctx.lineWidth = 1.7;
+        ctx.stroke();
+
+        if (parsed.length === 1) {
+            ctx.fillStyle = lineColor;
+            ctx.beginPath();
+            ctx.arc(slotToX(parsed[0].slot), priceToY(parsed[0].price), 2.5, 0, Math.PI * 2);
+            ctx.fill();
+        }
+
+        // 黄色均价线 (VWAP)
+        ctx.beginPath();
+        parsed.forEach((pt, idx) => {
+            const px = slotToX(pt.slot);
+            const py = priceToY(pt.avg);
+            if (idx === 0) {
+                ctx.moveTo(px, py);
+            } else {
+                ctx.lineTo(px, py);
+            }
+        });
+        ctx.strokeStyle = "#facc15";
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+    }
+
+    const costLabel = hasIntradayRegion
+        ? drawChartCost(ctx, data, opts, liveLayout, yMin, yMax, priceToY, decimals)
+        : "";
+    ctx.restore();
+
+    if (hasIntradayRegion && lastPt) {
+        const lastY = priceToY(lastPt.price);
+        const clampedLastY = Math.max(layout.mainTop, Math.min(layout.mainBottom, lastY));
+        if (lastY >= layout.mainTop && lastY <= layout.mainBottom) {
+            drawDashedLine(ctx, liveLeft, lastY, plotRight, lastY, "#475569", [2, 4], isPixel);
+        }
+        drawRightPricePill(ctx, layout.padLeft + layout.plotW + 2, clampedLastY, layout.padRight - 3,
+            layout.h, lastPt.price.toFixed(decimals), isUp ? "#dc2626" : "#16a34a", "#ffffff", isPixel);
+    }
+
+    const snap = opts ? opts.snapCrosshair !== false : true;
+    const historyXs = history.map(bar => historySlotToX(bar.slot));
+    const minuteXs = parsed.map(point => slotToX(point.slot));
+    const hoverX = opts.hoverX;
+    const hoversIntraday = opts.hoverActive && isIntradayRegion(intradayRegion, hoverX);
+    const readHistory = opts.hoverActive ? !hoversIntraday : !lastPt || !hasIntradayRegion;
+    const hoverIdx = hoversIntraday ? nearestChartIndex(minuteXs, hoverX) : -1;
+    const hasFreeHover =
+        !snap &&
+        hoversIntraday &&
+        Number.isFinite(opts && opts.hoverX) &&
+        Number.isFinite(opts && opts.hoverY);
+    const activeIdx = hoverIdx >= 0 && hoverIdx < parsed.length ? hoverIdx : parsed.length - 1;
+    const activePt = parsed[activeIdx];
+    let readoutHtml;
+
+    if (historyAxis && readHistory) {
+        const historyIndex = opts.hoverActive ? nearestChartIndex(historyXs, hoverX) : history.length - 1;
+        const bar = history[historyIndex];
+        drawHistoricalHover(ctx, bar, layout, opts, historyXs[historyIndex], historyAxis, liveLeft, decimals);
+        readoutHtml = `日 K ${formatKlineReadout(bar, bar.prevClose, decimals)}`;
+    } else if (hasFreeHover) {
+        const hx = Math.max(liveLeft, Math.min(plotRight, opts.hoverX));
+        const hy = Math.max(layout.mainTop, Math.min(layout.mainBottom, opts.hoverY));
+        const cursorPrice = yMax - ((hy - layout.mainTop) / Math.max(layout.mainH, 1)) * yRange;
+        const cursorPct = prevClose > 0 ? ((cursorPrice - prevClose) / prevClose) * 100 : 0;
+        const cursorSlot = start + (hx - liveLeft) / liveWidth * span;
+        const cursorTime = cursorSlot < 0 || cursorSlot > INTRADAY_SESSION_SLOTS ? "交易时段外" : slotToMinute(cursorSlot);
+        const curSign = cursorPct > 0 ? "+" : "";
+        const curCls = cursorPct > 0 ? "up" : cursorPct < 0 ? "down" : "";
+        const pctText = `${curSign}${cursorPct.toFixed(2)}%`;
+
+        drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#facc15", [3, 3], isPixel);
+        drawDashedLine(ctx, liveLeft, hy, plotRight, hy, "#facc15", [3, 3], isPixel);
+        drawRightPricePill(
+            ctx,
+            layout.padLeft + layout.plotW + 2,
+            hy,
+            layout.padRight - 3,
+            layout.h,
+            cursorPrice.toFixed(decimals),
+            "#facc15",
+            "#161100",
+            isPixel,
+        );
+        if (liveWidth >= 52) {
+            drawLeftAxisPill(ctx, liveLeft + 2, hy, layout.h, pctText, "#facc15", "#161100", isPixel);
+        }
+
+        const nearCurve =
+            hoverIdx >= 0 &&
+            hoverIdx < parsed.length &&
+            Math.abs(slotToX(activePt.slot) - hx) <= Math.max(10, liveWidth / 24);
+        const curveHint = nearCurve ? ` · 线 ${activePt.price.toFixed(decimals)}` : "";
+        readoutHtml =
+            `自由 ${escapeHtml(cursorTime)} · ` +
+            `<strong class="${curCls}">${cursorPrice.toFixed(decimals)} (${pctText})</strong>${curveHint}`;
+    } else if (lastPt) {
+        if (hoverIdx >= 0 && hoverIdx < parsed.length) {
+            const hx = slotToX(activePt.slot);
+            const rawHy = priceToY(activePt.price);
+            const hy = Math.max(layout.mainTop, Math.min(layout.mainBottom, rawHy));
+            drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#94a3b8", [3, 3], isPixel);
+            if (rawHy >= layout.mainTop && rawHy <= layout.mainBottom) {
+                drawDashedLine(ctx, liveLeft, hy, plotRight, hy, "#94a3b8", [3, 3], isPixel);
+                ctx.save();
+                ctx.beginPath();
+                ctx.rect(liveLeft, layout.mainTop, liveWidth, layout.mainH);
+                ctx.clip();
+                if (isPixel) {
+                    ctx.fillStyle = "#000000";
+                    ctx.fillRect(Math.round(hx) - 3, Math.round(hy) - 3, 7, 7);
+                    ctx.fillStyle = "#ffffff";
+                    ctx.fillRect(Math.round(hx) - 2, Math.round(hy) - 2, 5, 5);
+                } else {
+                    ctx.fillStyle = "#ffffff";
+                    ctx.beginPath();
+                    ctx.arc(hx, hy, 2.8, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+                ctx.restore();
+            }
+            drawRightPricePill(
+                ctx,
+                layout.padLeft + layout.plotW + 2,
+                hy,
+                layout.padRight - 3,
+                layout.h,
+                activePt.price.toFixed(decimals),
+                "#38bdf8",
+                "#062236",
+                isPixel,
+            );
+        }
+
+        const pctVal = prevClose > 0 ? ((activePt.price - prevClose) / prevClose) * 100 : 0;
+        const pctSign = pctVal > 0 ? "+" : "";
+        const pctCls = pctVal > 0 ? "up" : pctVal < 0 ? "down" : "";
+        const livePrice = activePt.price.toFixed(decimals);
+        const change = `${pctSign}${pctVal.toFixed(2)}%`;
+        readoutHtml =
+            `${escapeHtml(activePt.minute)} · ` +
+            `<strong class="${pctCls}">${livePrice} (${change})</strong> · ` +
+            `均 <span class="leg-ma5">${activePt.avg.toFixed(decimals)}</span> · ` +
+            `量 ${fmtChartVol(activePt.vol)}`;
+    } else {
+        readoutHtml = "当前视野暂无成交数据";
+    }
+    const historyStatus = historyWindow ? intradayHistoryStatus(view) : "";
+    if (historyStatus) {
+        readoutHtml = `${historyStatus} · ${readoutHtml}`;
+    }
+    const legendHtml =
+        `<span style="color:${lineColor}">—现价</span>` +
+        `<span class="leg-ma5">—均价</span>` +
+        (costLabel ? `<span class="leg-cost">${costLabel}</span>` : "") +
+        (history.length ? "<span>历史日 K</span>" : "");
+
+    const visibleDays = new Set(lastPt ? [data.trading_date] : []);
+    const markerOptions = historyWindow ? { ...opts, tradeMarkerWidthLimit: liveWidth } : opts;
+    const tradeHits = hasIntradayRegion ? drawTradeMarkers(ctx, data, liveLayout, markerOptions, group => {
         const slot = minuteToSlot(group.anchor);
         if (slot < start || slot > start + span) {
             return null;
@@ -1358,333 +1761,301 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
         const price = Number(group.average_price);
         const y = Math.max(layout.mainTop + 6, Math.min(layout.mainBottom - 6, priceToY(price)));
         return { x: slotToX(slot), y, spacing: 24, edge: price > yMax ? "↑" : price < yMin ? "↓" : "" };
-    }, visibleDays);
+    }, visibleDays) : [];
 
-  return {
-    empty: false,
-    mode: "intraday",
-    tradeHits,
-    layout,
-    yZoom, yScale, yMin, yMax, minPrice, maxPrice,
-    firstSlot: allPoints[0].slot,
-    lastSlot: allPoints[allPoints.length - 1].slot,
-    slots: parsed.map(pt => pt.slot),
-    xs: parsed.map((pt) => slotToX(pt.slot)),
-    readoutHtml,
-    legendHtml,
-  };
+    return {
+        empty: false,
+        mode: "intraday",
+        tradeHits,
+        layout,
+        ...intradayRegion,
+        historyCount: history.length,
+        historyStart: historyWindow?.start,
+        historySpan: historyWindow?.span,
+        start,
+        span,
+        priceOffset,
+        yZoom, yScale, yMin, yMax,
+        historyYMin: historyAxis?.yMin,
+        historyYMax: historyAxis?.yMax,
+        lastSlot: allPoints[allPoints.length - 1].slot,
+        slots: [...history.map(bar => bar.slot), ...parsed.map(pt => pt.slot)],
+        xs: [...historyXs, ...minuteXs],
+        readoutHtml,
+        legendHtml,
+    };
 }
 
 /** 在任意尺寸 Canvas 上渲染多周期 K 线图（返回 renderMeta 与当前读数摘要）。 */
 function drawKlineCanvas(ctx, data, layout, opts) {
-  const rawBars = (data && data.bars) || [];
-  const decimals = resolveChartPriceDecimals(data);
-  if (!rawBars.length) {
-    return {
-      empty: true,
-      emptyMessage: (data && data.error_message) || "暂无该周期 K 线数据",
-      readoutHtml: "暂无 K 线数据",
-      legendHtml: "",
-    };
-  }
+    const rawBars = (data && data.bars) || [];
+    const decimals = resolveChartPriceDecimals(data);
+    if (!rawBars.length) {
+        return {
+            empty: true,
+            emptyMessage: (data && data.error_message) || "暂无该周期 K 线数据",
+            readoutHtml: "暂无 K 线数据",
+            legendHtml: "",
+        };
+    }
 
-  const compact = Boolean(opts && opts.compact);
-  const showMa = opts ? opts.showMa !== false : true;
-  const totalBars = rawBars.length;
-  const defaultVisible = compact ? (layout.plotW < 260 ? 36 : 52) : (layout.plotW < 420 ? 55 : 92);
-  const reqVisible = opts && Number.isFinite(opts.klineVisibleBars) && opts.klineVisibleBars > 0
-    ? Math.round(opts.klineVisibleBars)
-    : defaultVisible;
-  const minVisible = Math.min(totalBars, 12);
-  const maxVisible = Math.max(minVisible, Math.min(totalBars, reqVisible));
-  const maxPan = Math.max(0, totalBars - maxVisible);
-  const rawPan = opts && Number.isFinite(opts.klinePanOffset) ? Math.round(opts.klinePanOffset) : 0;
-  const panOffset = Math.max(0, Math.min(maxPan, rawPan));
-  const endIdx = Math.max(0, totalBars - panOffset);
-  const startIdx = Math.max(0, endIdx - maxVisible);
-  const bars = rawBars.slice(startIdx, endIdx).map((b) => ({
-    time: b.bar_time,
-    open: Number(b.open),
-    high: Number(b.high),
-    low: Number(b.low),
-    close: Number(b.close),
-    vol: Math.max(0, Number(b.volume || 0)),
-  }));
-  const maObj = (data && data.ma) || {};
-  const sliceMa = (arr) =>
-    Array.isArray(arr)
-      ? arr.slice(startIdx, endIdx).map((v) => (v === null || v === undefined ? null : Number(v)))
-      : [];
-  const ma5 = sliceMa(maObj.ma5);
-  const ma10 = sliceMa(maObj.ma10);
-  const ma20 = sliceMa(maObj.ma20);
+    const compact = Boolean(opts && opts.compact);
+    const showMa = opts ? opts.showMa !== false : true;
+    const totalBars = rawBars.length;
+    const defaultVisible = compact ? (layout.plotW < 260 ? 36 : 52) : (layout.plotW < 420 ? 55 : 92);
+    const reqVisible = opts && Number.isFinite(opts.klineVisibleBars) && opts.klineVisibleBars > 0
+        ? Math.round(opts.klineVisibleBars)
+        : defaultVisible;
+    const minVisible = Math.min(totalBars, 12);
+    const maxVisible = Math.max(minVisible, Math.min(totalBars, reqVisible));
+    const maxPan = Math.max(0, totalBars - maxVisible);
+    const rawPan = opts && Number.isFinite(opts.klinePanOffset) ? Math.round(opts.klinePanOffset) : 0;
+    const panOffset = Math.max(0, Math.min(maxPan, rawPan));
+    const endIdx = Math.max(0, totalBars - panOffset);
+    const startIdx = Math.max(0, endIdx - maxVisible);
+    const bars = rawBars.slice(startIdx, endIdx).map((b) => ({
+        time: b.bar_time,
+        open: Number(b.open),
+        high: Number(b.high),
+        low: Number(b.low),
+        close: Number(b.close),
+        vol: Math.max(0, Number(b.volume || 0)),
+    }));
+    const maObj = (data && data.ma) || {};
+    const sliceMa = (arr) =>
+        Array.isArray(arr)
+            ? arr.slice(startIdx, endIdx).map((v) => (v === null || v === undefined ? null : Number(v)))
+            : [];
+    const ma5 = sliceMa(maObj.ma5);
+    const ma10 = sliceMa(maObj.ma10);
+    const ma20 = sliceMa(maObj.ma20);
 
-  let yMax = -Infinity;
-  let yMin = Infinity;
-  let maxVol = 1;
-  bars.forEach((b, idx) => {
-    yMax = Math.max(yMax, b.high);
-    yMin = Math.min(yMin, b.low);
-    maxVol = Math.max(maxVol, b.vol);
+    let yMax = -Infinity;
+    let yMin = Infinity;
+    let maxVol = 1;
+    bars.forEach((b, idx) => {
+        yMax = Math.max(yMax, b.high);
+        yMin = Math.min(yMin, b.low);
+        maxVol = Math.max(maxVol, b.vol);
+        if (showMa) {
+            [ma5[idx], ma10[idx], ma20[idx]].forEach((mv) => {
+                if (mv !== null && Number.isFinite(mv)) {
+                    yMax = Math.max(yMax, mv);
+                    yMin = Math.min(yMin, mv);
+                }
+            });
+        }
+    });
+    if (!Number.isFinite(yMax) || !Number.isFinite(yMin)) {
+        return { empty: true, emptyMessage: "K 线价格数据异常", readoutHtml: "--", legendHtml: "" };
+    }
+
+    const lastBar = bars[bars.length - 1];
+    const refClose = lastBar.close;
+    // 只根据当前可见 K 线及已开启的均线留白，忽略分时图的纵轴偏好。
+    ({ yMin, yMax } = paddedKlinePriceRange(yMin, yMax));
+    const yRange = Math.max(yMax - yMin, CHART_MIN_PRICE);
+    const priceToY = (p) => layout.mainTop + ((yMax - p) / yRange) * layout.mainH;
+
+    const count = bars.length;
+    const step = layout.plotW / Math.max(count, 1);
+    const candleW = Math.max(1, Math.min(18, Math.floor(step * 0.68)));
+    const barCenterX = (i) => layout.padLeft + (i + 0.5) * step;
+
+    const isPixel = Boolean(opts && opts.isPixelTheme);
+    ctx.font = isPixel
+        ? '10px "FusionPixel10", ui-monospace, monospace'
+        : compact
+        ? "10px ui-monospace, SFMono-Regular, Menlo, monospace"
+        : "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    const midPrice = (yMax + yMin) / 2;
+    for (const price of [yMax, midPrice, yMin]) {
+        const y = priceToY(price);
+        drawDashedLine(ctx, layout.padLeft, y, layout.padLeft + layout.plotW, y, "#1c283d", [2, 3], isPixel);
+        ctx.fillStyle = "#8ea0b8";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText(price.toFixed(decimals), layout.w - 3, y);
+    }
+
+    const volumeDivider = layout.volTop - 3;
+    drawDashedLine(ctx, layout.padLeft, volumeDivider, layout.padLeft + layout.plotW, volumeDivider,
+        "#1c283d", [2, 2], isPixel);
+    if (totalBars > count) {
+        const trackY = Math.round(layout.volTop - 5);
+        const thumbX = Math.round(layout.padLeft + (layout.plotW * startIdx) / totalBars);
+        const thumbW = Math.max(10, Math.round((layout.plotW * count) / totalBars));
+        ctx.fillStyle = "rgba(30, 41, 59, 0.9)";
+        ctx.fillRect(layout.padLeft, trackY, layout.plotW, 2);
+        ctx.fillStyle = panOffset > 0 ? "#facc15" : "#38bdf8";
+        ctx.fillRect(thumbX, trackY, Math.min(layout.padLeft + layout.plotW - thumbX, thumbW), 2);
+    }
+    const tickIndices = compact
+        ? [...new Set([0, count - 1])]
+        : [...new Set([0, Math.floor(count / 3), Math.floor((count * 2) / 3), count - 1])];
+    tickIndices.forEach((ti) => {
+        const tx = barCenterX(ti);
+        const rawTime = String(bars[ti].time || "");
+        const shortLabel = rawTime.length > 10 ? rawTime.slice(5, 16) : rawTime.slice(2);
+        ctx.fillStyle = "#7c8fa8";
+        ctx.textAlign = ti === 0 ? "left" : ti === count - 1 ? "right" : "center";
+        ctx.textBaseline = "top";
+        ctx.fillText(shortLabel, tx, layout.volBottom + 4);
+    });
+
+    // 成交量柱绘制在独立副图区
+    bars.forEach((bar, index) => {
+        drawKlineVolume(ctx, bar, barCenterX(index), candleW, layout, maxVol);
+    });
+
+    // 裁剪主图区域，防止纵轴放大/固定比例时蜡烛与均线越界遮挡副图
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(layout.padLeft, layout.mainTop, layout.plotW, layout.mainH);
+    ctx.clip();
+
+    bars.forEach((bar, index) => {
+        drawCandle(ctx, bar, barCenterX(index), candleW, priceToY, isPixel);
+    });
+
     if (showMa) {
-      [ma5[idx], ma10[idx], ma20[idx]].forEach((mv) => {
-        if (mv !== null && Number.isFinite(mv)) {
-          yMax = Math.max(yMax, mv);
-          yMin = Math.min(yMin, mv);
-        }
-      });
-    }
-  });
-  if (!Number.isFinite(yMax) || !Number.isFinite(yMin)) {
-    return { empty: true, emptyMessage: "K 线价格数据异常", readoutHtml: "--", legendHtml: "" };
-  }
-
-  const lastBar = bars[bars.length - 1];
-  const refClose = lastBar.close;
-  // 只根据当前可见 K 线及已开启的均线留白，忽略分时图的纵轴偏好。
-  const rawRange = Math.max(yMax - yMin, yMax * 0.01, 0.01);
-  const mid = (yMax + yMin) / 2;
-  const half = Math.max((yMax - yMin) / 2 + rawRange * 0.06, mid * 0.005, 0.005);
-  yMax = mid + half;
-  yMin = Math.max(0.0001, mid - half);
-  const yRange = Math.max(yMax - yMin, 0.0001);
-  const priceToY = (p) => layout.mainTop + ((yMax - p) / yRange) * layout.mainH;
-
-  const count = bars.length;
-  const step = layout.plotW / Math.max(count, 1);
-  const candleW = Math.max(1, Math.min(18, Math.floor(step * 0.68)));
-  const barCenterX = (i) => layout.padLeft + (i + 0.5) * step;
-
-  const isPixel = Boolean(opts && opts.isPixelTheme);
-  ctx.font = isPixel
-    ? '10px "FusionPixel10", ui-monospace, monospace'
-    : compact
-      ? "10px ui-monospace, SFMono-Regular, Menlo, monospace"
-      : "11px ui-monospace, SFMono-Regular, Menlo, monospace";
-  const midPrice = (yMax + yMin) / 2;
-  for (const price of [yMax, midPrice, yMin]) {
-      const y = priceToY(price);
-      drawDashedLine(ctx, layout.padLeft, y, layout.padLeft + layout.plotW, y, "#1c283d", [2, 3], isPixel);
-      ctx.fillStyle = "#8ea0b8";
-      ctx.textAlign = "right";
-      ctx.textBaseline = "middle";
-      ctx.fillText(price.toFixed(decimals), layout.w - 3, y);
-  }
-
-  drawDashedLine(ctx, layout.padLeft, layout.volTop - 3, layout.padLeft + layout.plotW, layout.volTop - 3, "#1c283d", [2, 2], isPixel);
-  if (totalBars > count) {
-    const trackY = Math.round(layout.volTop - 5);
-    const thumbX = Math.round(layout.padLeft + (layout.plotW * startIdx) / totalBars);
-    const thumbW = Math.max(10, Math.round((layout.plotW * count) / totalBars));
-    ctx.fillStyle = "rgba(30, 41, 59, 0.9)";
-    ctx.fillRect(layout.padLeft, trackY, layout.plotW, 2);
-    ctx.fillStyle = panOffset > 0 ? "#facc15" : "#38bdf8";
-    ctx.fillRect(thumbX, trackY, Math.min(layout.padLeft + layout.plotW - thumbX, thumbW), 2);
-  }
-  const tickIndices = compact
-    ? [...new Set([0, count - 1])]
-    : [...new Set([0, Math.floor(count / 3), Math.floor((count * 2) / 3), count - 1])];
-  tickIndices.forEach((ti) => {
-    const tx = barCenterX(ti);
-    const rawTime = String(bars[ti].time || "");
-    const shortLabel = rawTime.length > 10 ? rawTime.slice(5, 16) : rawTime.slice(2);
-    ctx.fillStyle = "#7c8fa8";
-    ctx.textAlign = ti === 0 ? "left" : ti === count - 1 ? "right" : "center";
-    ctx.textBaseline = "top";
-    ctx.fillText(shortLabel, tx, layout.volBottom + 4);
-  });
-
-  const upCol = isPixel ? "#ff2e4c" : "#ef4444";
-  const dnCol = isPixel ? "#00e676" : "#22c55e";
-
-  // 成交量柱绘制在独立副图区
-  bars.forEach((b, idx) => {
-    const cx = barCenterX(idx);
-    const isUp = b.close >= b.open;
-    const vh = Math.max(1, Math.round((b.vol / maxVol) * layout.volH));
-    ctx.fillStyle = isUp ? "rgba(239, 68, 68, 0.52)" : "rgba(34, 197, 94, 0.52)";
-    ctx.fillRect(Math.round(cx - candleW / 2), Math.round(layout.volBottom - vh), candleW, vh);
-  });
-
-  // 裁剪主图区域，防止纵轴放大/固定比例时蜡烛与均线越界遮挡副图
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(layout.padLeft, layout.mainTop, layout.plotW, layout.mainH);
-  ctx.clip();
-
-  bars.forEach((b, idx) => {
-    const cx = barCenterX(idx);
-    const isUp = b.close >= b.open;
-    const color = isUp ? upCol : dnCol;
-    const yHigh = priceToY(b.high);
-    const yLow = priceToY(b.low);
-    const yOpen = priceToY(b.open);
-    const yClose = priceToY(b.close);
-
-    if (isPixel) {
-      ctx.fillStyle = color;
-      ctx.fillRect(Math.round(cx), Math.round(yHigh), 1, Math.max(1, Math.round(yLow - yHigh)));
-    } else {
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(Math.round(cx) + 0.5, yHigh);
-      ctx.lineTo(Math.round(cx) + 0.5, yLow);
-      ctx.stroke();
-    }
-
-    const bodyTop = Math.min(yOpen, yClose);
-    const bodyH = Math.max(1, Math.abs(yClose - yOpen));
-    ctx.fillStyle = color;
-    ctx.fillRect(Math.round(cx - candleW / 2), Math.round(bodyTop), candleW, Math.round(bodyH));
-  });
-
-  if (showMa) {
-    const drawMaSeries = (series, color) => {
-      if (isPixel) {
-        let seg = [];
-        series.forEach((mv, idx) => {
-          if (mv === null || !Number.isFinite(mv)) {
-            if (seg.length) {
-              drawPixelPolyline(ctx, seg, color, 1);
-              seg = [];
+        const drawMaSeries = (series, color) => {
+            if (isPixel) {
+                let seg = [];
+                series.forEach((mv, idx) => {
+                    if (mv === null || !Number.isFinite(mv)) {
+                        if (seg.length) {
+                            drawPixelPolyline(ctx, seg, color, 1);
+                            seg = [];
+                        }
+                        return;
+                    }
+                    seg.push([barCenterX(idx), priceToY(mv)]);
+                });
+                if (seg.length) {
+                    drawPixelPolyline(ctx, seg, color, 1);
+                }
+                return;
             }
-            return;
-          }
-          seg.push([barCenterX(idx), priceToY(mv)]);
-        });
-        if (seg.length) {
-          drawPixelPolyline(ctx, seg, color, 1);
-        }
-        return;
-      }
-      ctx.beginPath();
-      let started = false;
-      series.forEach((mv, idx) => {
-        if (mv === null || !Number.isFinite(mv)) {
-          started = false;
-          return;
-        }
-        const mx = barCenterX(idx);
-        const my = priceToY(mv);
-        if (!started) {
-          ctx.moveTo(mx, my);
-          started = true;
-        } else {
-          ctx.lineTo(mx, my);
-        }
-      });
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-    };
-    drawMaSeries(ma5, "#facc15");
-    drawMaSeries(ma10, "#d87cff");
-    drawMaSeries(ma20, "#38bdf8");
-  }
+            ctx.beginPath();
+            let started = false;
+            series.forEach((mv, idx) => {
+                if (mv === null || !Number.isFinite(mv)) {
+                    started = false;
+                    return;
+                }
+                const mx = barCenterX(idx);
+                const my = priceToY(mv);
+                if (!started) {
+                    ctx.moveTo(mx, my);
+                    started = true;
+                } else {
+                    ctx.lineTo(mx, my);
+                }
+            });
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+        };
+        drawMaSeries(ma5, "#facc15");
+        drawMaSeries(ma10, "#d87cff");
+        drawMaSeries(ma20, "#38bdf8");
+    }
 
-  const costLabel = drawChartCost(ctx, data, opts, layout, yMin, yMax, priceToY, decimals);
-  ctx.restore();
+    const costLabel = drawChartCost(ctx, data, opts, layout, yMin, yMax, priceToY, decimals);
+    ctx.restore();
 
-  const lastY = priceToY(lastBar.close);
-  const clampedLastY = Math.max(layout.mainTop, Math.min(layout.mainBottom, lastY));
-  if (lastY >= layout.mainTop && lastY <= layout.mainBottom) {
-    drawDashedLine(ctx, layout.padLeft, lastY, layout.padLeft + layout.plotW, lastY, "#475569", [2, 4], isPixel);
-  }
-  drawRightPricePill(
-    ctx,
-    layout.padLeft + layout.plotW + 2,
-    clampedLastY,
-    layout.padRight - 3,
-    layout.h,
-    lastBar.close.toFixed(decimals),
-    lastBar.close >= lastBar.open ? "#dc2626" : "#16a34a",
-    "#ffffff",
-    isPixel,
-  );
-
-  const snap = opts ? opts.snapCrosshair !== false : true;
-  const hoverIdx = opts && typeof opts.hoverIdx === "number" ? opts.hoverIdx : -1;
-  const hasFreeHover =
-    !snap &&
-    Boolean(opts && opts.hoverActive) &&
-    Number.isFinite(opts && opts.hoverX) &&
-    Number.isFinite(opts && opts.hoverY);
-  const activeIdx = hoverIdx >= 0 && hoverIdx < bars.length ? hoverIdx : bars.length - 1;
-  const activeBar = bars[activeIdx];
-  const shortTime = compact && String(activeBar.time).length > 10 ? String(activeBar.time).slice(5, 16) : activeBar.time;
-  let readoutHtml;
-
-  if (hasFreeHover) {
-    const hx = Math.max(layout.padLeft, Math.min(layout.padLeft + layout.plotW, opts.hoverX));
-    const hy = Math.max(layout.mainTop, Math.min(layout.mainBottom, opts.hoverY));
-    const cursorPrice = yMax - ((hy - layout.mainTop) / Math.max(layout.mainH, 1)) * yRange;
-    const cursorPct = refClose > 0 ? ((cursorPrice - refClose) / refClose) * 100 : 0;
-    const curSign = cursorPct > 0 ? "+" : "";
-    const curCls = cursorPct > 0 ? "up" : cursorPct < 0 ? "down" : "";
-    const pctText = `${curSign}${cursorPct.toFixed(2)}%`;
-
-    drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#facc15", [3, 3], isPixel);
-    drawDashedLine(ctx, layout.padLeft, hy, layout.padLeft + layout.plotW, hy, "#facc15", [3, 3], isPixel);
+    const lastY = priceToY(lastBar.close);
+    const clampedLastY = Math.max(layout.mainTop, Math.min(layout.mainBottom, lastY));
+    if (lastY >= layout.mainTop && lastY <= layout.mainBottom) {
+        drawDashedLine(ctx, layout.padLeft, lastY, layout.padLeft + layout.plotW, lastY, "#475569", [2, 4], isPixel);
+    }
     drawRightPricePill(
-      ctx,
-      layout.padLeft + layout.plotW + 2,
-      hy,
-      layout.padRight - 3,
-      layout.h,
-      cursorPrice.toFixed(decimals),
-      "#facc15",
-      "#161100",
-      isPixel,
-    );
-    drawLeftPctPill(ctx, layout.padLeft + 2, hy, layout.h, pctText, "#facc15", "#161100", isPixel);
-    readoutHtml =
-      `自由 <strong class="${curCls}">${cursorPrice.toFixed(decimals)} (${pctText} 较现价)</strong>` +
-      ` · ${escapeHtml(shortTime)} 收${activeBar.close.toFixed(decimals)}`;
-  } else {
-    if (hoverIdx >= 0 && hoverIdx < bars.length) {
-      const hx = barCenterX(activeIdx);
-      const rawHy = priceToY(activeBar.close);
-      const hy = Math.max(layout.mainTop, Math.min(layout.mainBottom, rawHy));
-      drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#94a3b8", [3, 3], isPixel);
-      if (rawHy >= layout.mainTop && rawHy <= layout.mainBottom) {
-        drawDashedLine(ctx, layout.padLeft, hy, layout.padLeft + layout.plotW, hy, "#94a3b8", [3, 3], isPixel);
-      }
-      drawRightPricePill(
         ctx,
         layout.padLeft + layout.plotW + 2,
-        hy,
+        clampedLastY,
         layout.padRight - 3,
         layout.h,
-        activeBar.close.toFixed(decimals),
-        "#38bdf8",
-        "#062236",
+        lastBar.close.toFixed(decimals),
+        lastBar.close >= lastBar.open ? "#dc2626" : "#16a34a",
+        "#ffffff",
         isPixel,
-      );
+    );
+
+    const snap = opts ? opts.snapCrosshair !== false : true;
+    const hoverIdx = opts && typeof opts.hoverIdx === "number" ? opts.hoverIdx : -1;
+    const hasFreeHover =
+        !snap &&
+        Boolean(opts && opts.hoverActive) &&
+        Number.isFinite(opts && opts.hoverX) &&
+        Number.isFinite(opts && opts.hoverY);
+    const activeIdx = hoverIdx >= 0 && hoverIdx < bars.length ? hoverIdx : bars.length - 1;
+    const activeBar = bars[activeIdx];
+    const hasTime = String(activeBar.time).length > 10;
+    const shortTime = compact && hasTime ? String(activeBar.time).slice(5, 16) : activeBar.time;
+    let readoutHtml;
+
+    if (hasFreeHover) {
+        const hx = Math.max(layout.padLeft, Math.min(layout.padLeft + layout.plotW, opts.hoverX));
+        const hy = Math.max(layout.mainTop, Math.min(layout.mainBottom, opts.hoverY));
+        const cursorPrice = yMax - ((hy - layout.mainTop) / Math.max(layout.mainH, 1)) * yRange;
+        const cursorPct = refClose > 0 ? ((cursorPrice - refClose) / refClose) * 100 : 0;
+        const curSign = cursorPct > 0 ? "+" : "";
+        const curCls = cursorPct > 0 ? "up" : cursorPct < 0 ? "down" : "";
+        const pctText = `${curSign}${cursorPct.toFixed(2)}%`;
+
+        drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#facc15", [3, 3], isPixel);
+        drawDashedLine(ctx, layout.padLeft, hy, layout.padLeft + layout.plotW, hy, "#facc15", [3, 3], isPixel);
+        drawRightPricePill(
+            ctx,
+            layout.padLeft + layout.plotW + 2,
+            hy,
+            layout.padRight - 3,
+            layout.h,
+            cursorPrice.toFixed(decimals),
+            "#facc15",
+            "#161100",
+            isPixel,
+        );
+        drawLeftAxisPill(ctx, layout.padLeft + 2, hy, layout.h, pctText, "#facc15", "#161100", isPixel);
+        readoutHtml =
+            `自由 <strong class="${curCls}">${cursorPrice.toFixed(decimals)} (${pctText} 较现价)</strong>` +
+            ` · ${escapeHtml(shortTime)} 收${activeBar.close.toFixed(decimals)}`;
+    } else {
+        if (hoverIdx >= 0 && hoverIdx < bars.length) {
+            const hx = barCenterX(activeIdx);
+            const rawHy = priceToY(activeBar.close);
+            const hy = Math.max(layout.mainTop, Math.min(layout.mainBottom, rawHy));
+            drawDashedLine(ctx, hx, layout.mainTop, hx, layout.volBottom, "#94a3b8", [3, 3], isPixel);
+            if (rawHy >= layout.mainTop && rawHy <= layout.mainBottom) {
+                drawDashedLine(ctx, layout.padLeft, hy, layout.padLeft + layout.plotW, hy, "#94a3b8", [3, 3], isPixel);
+            }
+            drawRightPricePill(
+                ctx,
+                layout.padLeft + layout.plotW + 2,
+                hy,
+                layout.padRight - 3,
+                layout.h,
+                activeBar.close.toFixed(decimals),
+                "#38bdf8",
+                "#062236",
+                isPixel,
+            );
+        }
+
+        const prevRef = bars[activeIdx - 1]?.close ?? activeBar.open;
+        readoutHtml = formatKlineReadout({ ...activeBar, time: shortTime }, prevRef, decimals);
     }
 
-    const prevRef = activeIdx > 0 ? bars[activeIdx - 1].close : activeBar.open;
-    const chgPct = prevRef > 0 ? ((activeBar.close - prevRef) / prevRef) * 100 : 0;
-    const chgSign = chgPct > 0 ? "+" : "";
-    const chgCls = chgPct > 0 ? "up" : chgPct < 0 ? "down" : "";
-    readoutHtml =
-      `<strong>${escapeHtml(shortTime)}</strong> ` +
-      `开${activeBar.open.toFixed(decimals)} ` +
-      `高<span class="up">${activeBar.high.toFixed(decimals)}</span> ` +
-      `低<span class="down">${activeBar.low.toFixed(decimals)}</span> ` +
-      `收<strong class="${chgCls}">${activeBar.close.toFixed(decimals)}(${chgSign}${chgPct.toFixed(2)}%)</strong> ` +
-      `量${fmtChartVol(activeBar.vol)}`;
-  }
-
-  const legParts = [];
-  if (showMa) {
-    legParts.push(`<span class="leg-ma5">M5 ${fmtOptNum(ma5[activeIdx], decimals)}</span>`);
-    legParts.push(`<span class="leg-ma10">M10 ${fmtOptNum(ma10[activeIdx], decimals)}</span>`);
-    legParts.push(`<span class="leg-ma20">M20 ${fmtOptNum(ma20[activeIdx], decimals)}</span>`);
-  }
-  if (costLabel) {
-    legParts.push(`<span class="leg-cost">${costLabel}</span>`);
-  }
+    const legParts = [];
+    if (showMa) {
+        legParts.push(`<span class="leg-ma5">M5 ${fmtOptNum(ma5[activeIdx], decimals)}</span>`);
+        legParts.push(`<span class="leg-ma10">M10 ${fmtOptNum(ma10[activeIdx], decimals)}</span>`);
+        legParts.push(`<span class="leg-ma20">M20 ${fmtOptNum(ma20[activeIdx], decimals)}</span>`);
+    }
+    if (costLabel) {
+        legParts.push(`<span class="leg-cost">${costLabel}</span>`);
+    }
 
     const indexByTime = new Map(bars.map((bar, idx) => [bar.time, idx]));
     const visibleDays = new Set(bars.map(bar => bar.time.slice(0, 10)));
@@ -1697,113 +2068,120 @@ function drawKlineCanvas(ctx, data, layout, opts) {
         return { x: barCenterX(idx), y: priceToY(price), spacing: 14 };
     }, visibleDays);
 
-  return {
-    empty: false,
-    mode: "kline",
-    tradeHits,
-    layout,
-    count,
-    step,
-    totalBars,
-    defaultVisible,
-    visibleCount: count,
-    yMin, yMax,
-    startIdx,
-    endIdx,
-    panOffset,
-    maxPan,
-    readoutHtml,
-    legendHtml: legParts.join(""),
-  };
+    return {
+        empty: false,
+        mode: "kline",
+        tradeHits,
+        layout,
+        count,
+        step,
+        totalBars,
+        defaultVisible,
+        visibleCount: count,
+        yMin, yMax,
+        startIdx,
+        endIdx,
+        panOffset,
+        maxPan,
+        readoutHtml,
+        legendHtml: legParts.join(""),
+    };
 }
 
 /** 高 DPI 通用图表绘制入口（自动适配容器尺寸与分时/K 线模式）。 */
 function drawChartCanvas(canvas, data, opts) {
-  if (!canvas || !data) {
-    return null;
-  }
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width < 40 || rect.height < 40) {
-    return null;
-  }
-  const isPixel = Boolean(opts && opts.isPixelTheme);
-  const dpr = isPixel ? 1 : Math.max(1, Math.min(window.devicePixelRatio || 1, 3));
-  const cssW = Math.floor(rect.width);
-  const cssH = Math.floor(rect.height);
-  if (canvas.width !== Math.floor(cssW * dpr) || canvas.height !== Math.floor(cssH * dpr)) {
-    canvas.width = Math.floor(cssW * dpr);
-    canvas.height = Math.floor(cssH * dpr);
-  }
-  const ctx = canvas.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  if (isPixel) {
-    ctx.imageSmoothingEnabled = false;
-  }
-  ctx.clearRect(0, 0, cssW, cssH);
-  ctx.fillStyle = isPixel ? "#04070d" : "#060910";
-  ctx.fillRect(0, 0, cssW, cssH);
-
-  // 像素模式下叠加克制的 16px 点阵锚点底纹
-  if (isPixel) {
-    ctx.fillStyle = "rgba(56, 217, 255, 0.08)";
-    for (let gy = 8; gy < cssH; gy += 16) {
-      for (let gx = 8; gx < cssW; gx += 16) {
-        ctx.fillRect(gx, gy, 1, 1);
-      }
+    if (!canvas || !data) {
+        return null;
     }
-  }
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 40 || rect.height < 40) {
+        return null;
+    }
+    const isPixel = Boolean(opts && opts.isPixelTheme);
+    const dpr = isPixel ? 1 : Math.max(1, Math.min(window.devicePixelRatio || 1, 3));
+    const cssW = Math.floor(rect.width);
+    const cssH = Math.floor(rect.height);
+    if (canvas.width !== Math.floor(cssW * dpr) || canvas.height !== Math.floor(cssH * dpr)) {
+        canvas.width = Math.floor(cssW * dpr);
+        canvas.height = Math.floor(cssH * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (isPixel) {
+        ctx.imageSmoothingEnabled = false;
+    }
+    ctx.clearRect(0, 0, cssW, cssH);
+    ctx.fillStyle = isPixel ? "#04070d" : "#060910";
+    ctx.fillRect(0, 0, cssW, cssH);
 
-  const compact = Boolean(opts && opts.compact);
-  const layout = {
-    w: cssW,
-    h: cssH,
-    padLeft: compact ? 6 : 10,
-    padRight: compact ? 52 : 62,
-    padTop: compact ? 8 : 12,
-    padBottom: compact ? 18 : 22,
-  };
-  layout.plotW = Math.max(36, cssW - layout.padLeft - layout.padRight);
+    // 像素模式下叠加克制的 16px 点阵锚点底纹
+    if (isPixel) {
+        ctx.fillStyle = "rgba(56, 217, 255, 0.08)";
+        for (let gy = 8; gy < cssH; gy += 16) {
+            for (let gx = 8; gx < cssW; gx += 16) {
+                ctx.fillRect(gx, gy, 1, 1);
+            }
+        }
+    }
+
+    const compact = Boolean(opts && opts.compact);
+    const layout = {
+        w: cssW,
+        h: cssH,
+        padLeft: compact ? 6 : 10,
+        padRight: compact ? 52 : 62,
+        padTop: compact ? 8 : 12,
+        padBottom: compact ? 18 : 22,
+    };
+    layout.plotW = Math.max(36, cssW - layout.padLeft - layout.padRight);
     if (!opts?.privacyMode && data.trade_markers?.some(group => !group.anchor)) {
         layout.padTop += 18;
     }
-  const totalPlotH = Math.max(50, cssH - layout.padTop - layout.padBottom);
-  layout.mainTop = layout.padTop;
-  layout.mainH = Math.floor(totalPlotH * 0.73);
-  layout.mainBottom = layout.mainTop + layout.mainH;
-  layout.volTop = layout.mainBottom + (compact ? 7 : 10);
-  layout.volBottom = layout.padTop + totalPlotH;
-  layout.volH = Math.max(14, layout.volBottom - layout.volTop);
+    const totalPlotH = Math.max(50, cssH - layout.padTop - layout.padBottom);
+    layout.mainTop = layout.padTop;
+    layout.mainH = Math.floor(totalPlotH * 0.73);
+    layout.mainBottom = layout.mainTop + layout.mainH;
+    layout.volTop = layout.mainBottom + (compact ? 7 : 10);
+    layout.volBottom = layout.padTop + totalPlotH;
+    layout.volH = Math.max(14, layout.volBottom - layout.volTop);
 
-  if (data.period === "intraday") {
-    return drawIntradayCanvas(ctx, data, layout, { ...opts, intradayView: getIntradayView(canvas, data) });
-  }
-  return drawKlineCanvas(ctx, data, layout, opts);
+    if (data.period === "intraday") {
+        return drawIntradayCanvas(ctx, data, layout, opts);
+    }
+    return drawKlineCanvas(ctx, data, layout, opts);
 }
 
-/** 将鼠标/触屏客户端 X 坐标映射为最近的分时点或 K 线柱索引。 */
+function nearestChartIndex(positions, x, start = 0, end = positions.length) {
+    let nearest = -1;
+    let minDistance = Infinity;
+    for (let index = start; index < end; index += 1) {
+        const distance = Math.abs(positions[index] - x);
+        if (distance < minDistance) {
+            nearest = index;
+            minDistance = distance;
+        }
+    }
+    return nearest;
+}
+
+/** 将鼠标/触屏客户端 X 坐标映射到鼠标所在区域的最近数据点。 */
 function hitTestChartX(canvas, renderMeta, clientX) {
-  if (!canvas || !renderMeta || renderMeta.empty) {
+    if (!canvas || !renderMeta || renderMeta.empty) {
+        return -1;
+    }
+    const rect = canvas.getBoundingClientRect();
+    const relX = clientX - rect.left;
+    if (renderMeta.mode === "intraday" && renderMeta.xs?.length) {
+        const { xs, historyCount } = renderMeta;
+        return isIntradayRegion(renderMeta, relX)
+            ? nearestChartIndex(xs, relX, historyCount)
+            : nearestChartIndex(xs, relX, 0, historyCount);
+    }
+    if (renderMeta.mode === "kline" && renderMeta.count > 0) {
+        const rawIdx = Math.floor((relX - renderMeta.layout.padLeft) / renderMeta.step);
+        return Math.max(0, Math.min(renderMeta.count - 1, rawIdx));
+    }
     return -1;
-  }
-  const rect = canvas.getBoundingClientRect();
-  const relX = clientX - rect.left;
-  if (renderMeta.mode === "intraday" && Array.isArray(renderMeta.xs) && renderMeta.xs.length) {
-    let bestIdx = 0;
-    let bestDist = Infinity;
-    renderMeta.xs.forEach((px, idx) => {
-      const dist = Math.abs(px - relX);
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestIdx = idx;
-      }
-    });
-    return bestIdx;
-  }
-  if (renderMeta.mode === "kline" && renderMeta.count > 0) {
-    const rawIdx = Math.floor((relX - renderMeta.layout.padLeft) / renderMeta.step);
-    return Math.max(0, Math.min(renderMeta.count - 1, rawIdx));
-  }
-  return -1;
 }
 
 /** 计算指针在图表 Canvas 内的完整命中信息（支持吸附点与自由坐标双模式）。 */

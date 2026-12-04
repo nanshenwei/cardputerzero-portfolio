@@ -32,25 +32,25 @@ const chartViewPrefs = (() => {
 })();
 
 const inspectorState = {
-  symbol: "",
-  period: "intraday",
-  showMa: true,
-  showCost: true,
-  data: null,
-  view: new ChartView(document.getElementById("inspectorChartCanvas"), drawInspectorChart),
-  reqSeq: 0,
-  hasInit: false,
+    symbol: "",
+    period: "intraday",
+    showMa: true,
+    showCost: true,
+    data: null,
+    view: new ChartView(document.getElementById("inspectorChartCanvas"), drawInspectorChart, loadDailyChart),
+    reqSeq: 0,
+    hasInit: false,
 };
 
 const modalChartState = {
-  open: false,
-  symbol: "",
-  period: "intraday",
-  showMa: true,
-  showCost: true,
-  data: null,
-  view: new ChartView(document.getElementById("stockChartCanvas"), drawModalChart),
-  reqSeq: 0,
+    open: false,
+    symbol: "",
+    period: "intraday",
+    showMa: true,
+    showCost: true,
+    data: null,
+    view: new ChartView(document.getElementById("stockChartCanvas"), drawModalChart, loadDailyChart),
+    reqSeq: 0,
 };
 
 function saveChartViewPrefs() {
@@ -572,61 +572,75 @@ function renderInspectorMeta(data) {
   fillChartHeaderFields("insp", data);
 }
 
+function fetchChart(symbol, period, forceRefresh = false) {
+    const query = new URLSearchParams({ symbol, period, force: forceRefresh ? "1" : "0" });
+    return fetch(`/api/chart?${query}`);
+}
+
+function chartMatchesSelection(state) {
+    return state.data?.symbol === state.symbol && state.data?.period === state.period;
+}
+
+/** 历史区与独立日 K 共用行情接口，由分时视野决定何时读取。 */
+async function loadDailyChart(symbol) {
+    const response = await fetchChart(symbol, "1D");
+    const data = await response.json();
+    if (!response.ok || !data.ok) {
+        throw new Error(data.message || "日 K 数据读取失败");
+    }
+    return data;
+}
+
 function drawInspectorChart() {
-  const canvas = document.getElementById("inspectorChartCanvas");
-  if (!canvas || !inspectorState.data) {
-    return;
-  }
-  const view = inspectorState.view;
-  const meta = view.draw(inspectorState.data, {
-    ...chartViewPrefs.inspector,
-    showMa: inspectorState.showMa,
-    showCost: inspectorState.showCost,
-    privacyMode,
-    isPixelTheme: isWebPixelTheme(),
-  });
-  if (!meta) {
-    return;
-  }
-  syncYControls(document.querySelector('[data-y-controls="inspector"]'), meta);
-  syncKlineToolbar(document.getElementById("inspKlineRangeGroup"), view);
-  setInspectorOverlay(meta.empty ? meta.emptyMessage : "");
-  document.getElementById("inspReadout").innerHTML = meta.readoutHtml || "--";
-  document.getElementById("inspLegend").innerHTML = meta.legendHtml || "";
+    const canvas = document.getElementById("inspectorChartCanvas");
+    if (!canvas || !chartMatchesSelection(inspectorState)) {
+        return;
+    }
+    const view = inspectorState.view;
+    const meta = view.draw(inspectorState.data, {
+        ...chartViewPrefs.inspector,
+        showMa: inspectorState.showMa,
+        showCost: inspectorState.showCost,
+        privacyMode,
+        isPixelTheme: isWebPixelTheme(),
+    });
+    if (!meta) {
+        return;
+    }
+    syncYControls(document.querySelector('[data-y-controls="inspector"]'), meta);
+    syncKlineToolbar(document.getElementById("inspKlineRangeGroup"), view);
+    setInspectorOverlay(meta.empty ? meta.emptyMessage : "");
+    document.getElementById("inspReadout").innerHTML = meta.readoutHtml || "--";
+    document.getElementById("inspLegend").innerHTML = meta.legendHtml || "";
 }
 
 async function refreshInspectorChart(forceRefresh) {
-  if (!inspectorState.symbol) {
-    return;
-  }
-  const seq = ++inspectorState.reqSeq;
-    const sameSeries = inspectorState.data?.symbol === inspectorState.symbol
-        && inspectorState.data?.period === inspectorState.period;
+    if (!inspectorState.symbol) {
+        return;
+    }
+    const seq = ++inspectorState.reqSeq;
+    const sameSeries = chartMatchesSelection(inspectorState);
     if (forceRefresh || !sameSeries || !inspectorState.view.meta || inspectorState.view.meta.empty) {
         setInspectorOverlay(forceRefresh ? "正在强制刷新走势..." : "加载走势数据中...");
     }
-  try {
-    const url =
-      `/api/chart?symbol=${encodeURIComponent(inspectorState.symbol)}` +
-      `&period=${encodeURIComponent(inspectorState.period)}` +
-      `&force=${forceRefresh ? "1" : "0"}`;
-    const res = await fetch(url);
-    const data = await res.json();
-    if (seq !== inspectorState.reqSeq) {
-      return;
+    try {
+        const res = await fetchChart(inspectorState.symbol, inspectorState.period, forceRefresh);
+        const data = await res.json();
+        if (seq !== inspectorState.reqSeq) {
+            return;
+        }
+        if (!res.ok || !data.ok) {
+            setInspectorOverlay(data.message || "走势数据获取失败");
+            return;
+        }
+        inspectorState.data = data;
+        renderInspectorMeta(data);
+        drawInspectorChart();
+    } catch (err) {
+        if (seq === inspectorState.reqSeq) {
+            setInspectorOverlay("网络异常，未能读取本地行情接口");
+        }
     }
-    if (!res.ok || !data.ok) {
-      setInspectorOverlay(data.message || "走势数据获取失败");
-      return;
-    }
-    inspectorState.data = data;
-    renderInspectorMeta(data);
-    drawInspectorChart();
-  } catch (err) {
-    if (seq === inspectorState.reqSeq) {
-      setInspectorOverlay("网络异常，未能读取本地行情接口");
-    }
-  }
 }
 
 function addInspectorSymbolToMonitor() {
@@ -729,56 +743,52 @@ function renderModalMeta(data) {
 }
 
 function drawModalChart() {
-  const canvas = document.getElementById("stockChartCanvas");
-  if (!canvas || !modalChartState.data) {
-    return;
-  }
-  const view = modalChartState.view;
-  const meta = view.draw(modalChartState.data, {
-    ...chartViewPrefs.modal,
-    showMa: modalChartState.showMa,
-    showCost: modalChartState.showCost,
-    privacyMode,
-    isPixelTheme: isWebPixelTheme(),
-  });
-  if (!meta) {
-    return;
-  }
-  syncYControls(document.querySelector('[data-y-controls="modal"]'), meta);
-  syncKlineToolbar(document.getElementById("modalKlineRangeGroup"), view);
-  setModalOverlay(meta.empty ? meta.emptyMessage : "");
-  document.getElementById("chartReadout").innerHTML = meta.readoutHtml || "--";
-  document.getElementById("chartLegend").innerHTML = meta.legendHtml || "";
+    const canvas = document.getElementById("stockChartCanvas");
+    if (!canvas || !modalChartState.open || !chartMatchesSelection(modalChartState)) {
+        return;
+    }
+    const view = modalChartState.view;
+    const meta = view.draw(modalChartState.data, {
+        ...chartViewPrefs.modal,
+        showMa: modalChartState.showMa,
+        showCost: modalChartState.showCost,
+        privacyMode,
+        isPixelTheme: isWebPixelTheme(),
+    });
+    if (!meta) {
+        return;
+    }
+    syncYControls(document.querySelector('[data-y-controls="modal"]'), meta);
+    syncKlineToolbar(document.getElementById("modalKlineRangeGroup"), view);
+    setModalOverlay(meta.empty ? meta.emptyMessage : "");
+    document.getElementById("chartReadout").innerHTML = meta.readoutHtml || "--";
+    document.getElementById("chartLegend").innerHTML = meta.legendHtml || "";
 }
 
 async function refreshActiveChart(forceRefresh) {
-  if (!modalChartState.open || !modalChartState.symbol) {
-    return;
-  }
-  const seq = ++modalChartState.reqSeq;
-  setModalOverlay(forceRefresh ? "正在强制刷新最新走势..." : "加载走势数据中...");
-  try {
-    const url =
-      `/api/chart?symbol=${encodeURIComponent(modalChartState.symbol)}` +
-      `&period=${encodeURIComponent(modalChartState.period)}` +
-      `&force=${forceRefresh ? "1" : "0"}`;
-    const res = await fetch(url);
-    const data = await res.json();
-    if (seq !== modalChartState.reqSeq || !modalChartState.open) {
-      return;
+    if (!modalChartState.open || !modalChartState.symbol) {
+        return;
     }
-    if (!res.ok || !data.ok) {
-      setModalOverlay(data.message || "走势数据获取失败");
-      return;
+    const seq = ++modalChartState.reqSeq;
+    setModalOverlay(forceRefresh ? "正在强制刷新最新走势..." : "加载走势数据中...");
+    try {
+        const res = await fetchChart(modalChartState.symbol, modalChartState.period, forceRefresh);
+        const data = await res.json();
+        if (seq !== modalChartState.reqSeq || !modalChartState.open) {
+            return;
+        }
+        if (!res.ok || !data.ok) {
+            setModalOverlay(data.message || "走势数据获取失败");
+            return;
+        }
+        modalChartState.data = data;
+        renderModalMeta(data);
+        drawModalChart();
+    } catch (err) {
+        if (seq === modalChartState.reqSeq && modalChartState.open) {
+            setModalOverlay("网络异常，未能读取本地行情接口");
+        }
     }
-    modalChartState.data = data;
-    renderModalMeta(data);
-    drawModalChart();
-  } catch (err) {
-    if (seq === modalChartState.reqSeq && modalChartState.open) {
-      setModalOverlay("网络异常，未能读取本地行情接口");
-    }
-  }
 }
 
 function addModalSymbolToMonitor() {
