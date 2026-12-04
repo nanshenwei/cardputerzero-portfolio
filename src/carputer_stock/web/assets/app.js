@@ -244,10 +244,11 @@ function applyWebThemeDom(themeName) {
 }
 
 function toggleWebTheme() {
-  const nextTheme = isWebPixelTheme() ? "terminal" : "pixel";
-  applyWebThemeDom(nextTheme);
-  monitorState.config.web_theme = nextTheme;
-  persistMonitorConfig({ web_theme: nextTheme }, `界面风格已切换为${nextTheme === "pixel" ? "像素终端风" : "专业暗色终端风"}`);
+    const nextTheme = isWebPixelTheme() ? "terminal" : "pixel";
+    applyWebThemeDom(nextTheme);
+    monitorState.config.web_theme = nextTheme;
+    const themeLabel = nextTheme === "pixel" ? "像素终端风" : "专业暗色终端风";
+    persistMonitorConfig({ web_theme: nextTheme }, `界面风格已切换为${themeLabel}`);
 }
 
 function setSidebarCollapsed(isCollapsed) {

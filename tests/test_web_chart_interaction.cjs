@@ -605,7 +605,21 @@ test("连续排序按操作顺序提交，最新排序失败时回到已确认�
 
 test("紧接着保存主题也会回退并提示失败的排序，启动读配置不会被写入吞掉", async () => {
     const requests = [];
-    const status = { style: {}, textContent: "" };
+    const statusClasses = new Set();
+    const status = {
+        textContent: "",
+        classList: {
+            toggle: (name, enabled) => {
+                if (enabled) {
+                    statusClasses.add(name);
+                } else {
+                    statusClasses.delete(name);
+                }
+            },
+        },
+    };
+    const statusTimers = new Map();
+    let nextTimerId = 0;
     const context = {
         latestSnapshot: null,
         activeWorkspace: "dashboard",
@@ -615,6 +629,14 @@ test("紧接着保存主题也会回退并提示失败的排序，启动读配�
         },
         authHeaders: () => ({}),
         applyWebThemeDom: () => {},
+        setTimeout: (callback, duration) => {
+            const timerId = ++nextTimerId;
+            statusTimers.set(timerId, { callback, duration });
+            return timerId;
+        },
+        clearTimeout: timerId => {
+            statusTimers.delete(timerId);
+        },
         fetch: (url, request) => new Promise(resolve => {
             requests.push({ request, resolve });
         }),
@@ -635,6 +657,9 @@ test("紧接着保存主题也会回退并提示失败的排序，启动读配�
     requests[1].resolve({ ok: false, json: async () => ({ ok: false, message: "PIN 无效" }) });
     assert.equal(await firstTheme, false);
     assert.equal(monitorState.config.presets, presets);
+    assert.equal(status.textContent, "PIN 无效");
+    assert.equal(statusClasses.has("is-error"), true);
+    const [firstErrorTimer] = statusTimers.keys();
 
     const tentative = [{ preset_id: "test", tile_order: ["sh600001", "sh600000"] }];
     monitorState.config.presets = tentative;
@@ -651,6 +676,10 @@ test("紧接着保存主题也会回退并提示失败的排序，启动读配�
     assert.equal(monitorState.config.presets, presets);
     assert.equal(monitorState.config.web_theme, "pixel");
     assert.match(status.textContent, /卡片排序未保存/);
+    assert.equal(statusTimers.size, 1);
+    assert.equal(statusTimers.has(firstErrorTimer), false);
+    const [errorTimerId] = statusTimers.keys();
+    const errorDuration = statusTimers.get(errorTimerId).duration;
 
     const manySymbols = Array.from({ length: 31 }, (_, index) => `sh${600000 + index}`);
     const settings = [{ preset_id: "test", cols: 3, tile_order: manySymbols }];
@@ -662,6 +691,16 @@ test("紧接着保存主题也会回退并提示失败的排序，启动读配�
     assert.equal(settings[0].tile_order, manySymbols);
     requests[4].resolve({ ok: true, json: async () => ({ ok: true, monitor_config: initial }) });
     assert.equal(await settingsSave, true);
+    assert.equal(status.textContent, "已保存布局");
+    assert.equal(statusClasses.has("is-error"), false);
+    assert.equal(statusTimers.size, 1);
+    assert.equal(statusTimers.has(errorTimerId), false);
+    const [successTimerId] = statusTimers.keys();
+    const successTimer = statusTimers.get(successTimerId);
+    assert.ok(successTimer.duration < errorDuration);
+    statusTimers.delete(successTimerId);
+    successTimer.callback();
+    assert.equal(status.textContent, "");
 
     const provisional = {
         preset_id: "test", source_mode: "custom", rows: 5, cols: 6,

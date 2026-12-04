@@ -24,6 +24,9 @@ const MONITOR_DRAG_PREVIEW_SCALE = 0.72;
 const MONITOR_DRAG_PREVIEW_MAX_WIDTH_PX = 320;
 const MONITOR_DRAG_PREVIEW_MAX_HEIGHT_PX = 192;
 const monitorDragCancels = new WeakMap();
+const MONITOR_STATUS_DURATION_MS = 2500;
+const MONITOR_ERROR_DURATION_MS = 5500;
+let monitorStatusTimer;
 
 function getActiveMonitorPreset() {
   const presets = (monitorState.config && monitorState.config.presets) || [];
@@ -35,13 +38,26 @@ function getActiveMonitorPreset() {
   );
 }
 
-function setMonitorStatusMsg(text, isErr) {
-  const el = document.getElementById("monStatusMsg");
-  if (!el) {
-    return;
-  }
-  el.textContent = text;
-  el.style.color = isErr ? "var(--up)" : "var(--muted)";
+/** 最新的消息拥有自己的显示时间。传空字符串立即清除提示。 */
+function setMonitorStatusMsg(text, isError) {
+    const message = document.getElementById("monStatusMsg");
+    if (!message) {
+        return;
+    }
+
+    clearTimeout(monitorStatusTimer);
+    monitorStatusTimer = undefined;
+    message.classList.toggle("is-error", isError);
+    message.textContent = text;
+    if (!text) {
+        return;
+    }
+
+    const duration = isError ? MONITOR_ERROR_DURATION_MS : MONITOR_STATUS_DURATION_MS;
+    monitorStatusTimer = setTimeout(() => {
+        message.textContent = "";
+        monitorStatusTimer = undefined;
+    }, duration);
 }
 
 function renderConfirmedMonitorConfig(config, fetchCharts) {
@@ -80,7 +96,7 @@ function loadMonitorConfig() {
     return monitorState.saveQueue;
 }
 
-/** 队列逐个提交配置补丁，返回提交是否成功。未保存的排序在较新的设置完成后集中反馈。 */
+/** 依次提交配置补丁并返回成功与否。空字符串在成功后清空提示，未保存的排序优先反馈。 */
 function persistMonitorConfig(patchObj, statusText) {
     const seq = ++monitorState.saveSeq;
     const payload = { ...patchObj };
@@ -140,7 +156,7 @@ function reportMonitorSaveStatus(statusText, failed) {
     monitorState.orderFailures.clear();
     if (orderFailure) {
         setMonitorStatusMsg(`卡片排序未保存。${orderFailure}`, true);
-    } else if (statusText) {
+    } else if (statusText !== undefined) {
         setMonitorStatusMsg(statusText, failed);
     }
 }
