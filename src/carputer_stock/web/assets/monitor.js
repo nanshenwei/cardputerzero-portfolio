@@ -1,18 +1,29 @@
 /* carputerStock 宽屏多图实时监控墙引擎（多方案服务端同步 + 自由行列 + 独立单格周期 + 十字光标） */
 
 const monitorState = {
-  config: {
-    active_preset_id: "preset_positions",
-    web_theme: "terminal",
-    presets: [],
-  },
-  tileCache: new Map(), // key: "symbol:period" -> chart payload
-  tileViews: new Map(), // 仅持有当前方案中各画布自己的 ChartView
-  tileLocalPeriods: new Map(), // 针对 positions / watchlist_group 模式的临时单格周期覆写
-  focusFallback: false,
-  reqSeq: 0,
-  lastLayoutSignature: "",
+    config: {
+        active_preset_id: "preset_positions",
+        web_theme: "terminal",
+        presets: [],
+    },
+    tileCache: new Map(), // key: "symbol:period" -> chart payload
+    tileViews: new Map(), // 当前方案中各画布自己的 ChartView
+    tileLocalPeriods: new Map(), // 自动来源的临时单格周期设置
+    focusFallback: false,
+    reqSeq: 0,
+    lastLayoutSignature: "",
+    saveQueue: Promise.resolve(),
+    saveSeq: 0,
+    confirmedConfig: null,
+    orderFailures: new Map(),
 };
+
+const MONITOR_DRAG_THRESHOLD_PX = 5;
+const MONITOR_DRAG_EDGE_PX = 48;
+const MONITOR_DRAG_PREVIEW_SCALE = 0.72;
+const MONITOR_DRAG_PREVIEW_MAX_WIDTH_PX = 320;
+const MONITOR_DRAG_PREVIEW_MAX_HEIGHT_PX = 192;
+const monitorDragCancels = new WeakMap();
 
 function getActiveMonitorPreset() {
   const presets = (monitorState.config && monitorState.config.presets) || [];
@@ -33,47 +44,105 @@ function setMonitorStatusMsg(text, isErr) {
   el.style.color = isErr ? "var(--up)" : "var(--muted)";
 }
 
-async function loadMonitorConfig() {
-  try {
-    const res = await fetch("/api/monitor-config");
-    const data = await res.json();
-    if (res.ok && data.ok && data.monitor_config) {
-      monitorState.config = data.monitor_config;
-      applyWebThemeDom(monitorState.config.web_theme || "terminal");
-      syncMonitorToolbar();
-      if (activeWorkspace === "monitor") {
-        renderMonitorWall(true);
-      }
+function renderConfirmedMonitorConfig(config, fetchCharts) {
+    monitorState.config = { ...config };
+    applyWebThemeDom(config.web_theme || "terminal");
+    syncMonitorToolbar();
+    if (activeWorkspace === "monitor") {
+        const specs = resolveMonitorTileSpecs(getActiveMonitorPreset());
+        const needsCharts = specs.some(spec => !monitorState.tileCache.has(`${spec.symbol}:${spec.period}`));
+        renderMonitorWall(fetchCharts || needsCharts);
     }
-  } catch (err) {
-    setMonitorStatusMsg("读取监控墙配置失败", true);
-  }
 }
 
-async function persistMonitorConfig(patchObj, statusText) {
-  const payload = Object.assign({}, monitorState.config, patchObj || {});
-  try {
-    const res = await fetch("/api/monitor-config", {
-      method: "POST",
-      headers: authHeaders(),
-      body: JSON.stringify(payload),
+function loadMonitorConfig() {
+    const seq = monitorState.saveSeq;
+    const operation = monitorState.saveQueue.then(async () => {
+        try {
+            const response = await fetch("/api/monitor-config");
+            const data = await response.json();
+            if (response.ok && data.ok && data.monitor_config) {
+                monitorState.confirmedConfig = data.monitor_config;
+                if (seq === monitorState.saveSeq || !monitorState.config.presets.length) {
+                    renderConfirmedMonitorConfig(data.monitor_config, true);
+                }
+                return true;
+            }
+        } catch {
+            // 读配置失败时保留最后一次可用的方案。
+        }
+        if (seq === monitorState.saveSeq) {
+            setMonitorStatusMsg("读取监控墙配置失败", true);
+        }
+        return false;
     });
-    const data = await res.json();
-    if (!res.ok || !data.ok) {
-      setMonitorStatusMsg(data.message || "保存监控墙配置失败（请检查 PIN）", true);
-      return false;
+    monitorState.saveQueue = operation.catch(() => false);
+    return monitorState.saveQueue;
+}
+
+/** 队列逐个提交配置补丁，返回提交是否成功。未保存的排序在较新的设置完成后集中反馈。 */
+function persistMonitorConfig(patchObj, statusText) {
+    const seq = ++monitorState.saveSeq;
+    const payload = { ...patchObj };
+    if (patchObj.presets) {
+        payload.presets = patchObj.presets.map(preset => {
+            const settings = { ...preset };
+            delete settings.tile_order;
+            return settings;
+        });
+        payload.preserve_tile_order = true;
     }
-    monitorState.config = data.monitor_config;
-    applyWebThemeDom(monitorState.config.web_theme || "terminal");
-    syncMonitorToolbar();
-    if (statusText) {
-      setMonitorStatusMsg(statusText, false);
+    const body = JSON.stringify(payload);
+    const headers = authHeaders();
+    const reorderedPreset = patchObj.preset_reorder?.preset_id;
+    const operation = monitorState.saveQueue.then(async () => {
+        let failureMessage = "网络异常，未能保存至服务端";
+        try {
+            const response = await fetch("/api/monitor-config", { method: "POST", headers, body });
+            const data = await response.json();
+            if (response.ok && data.ok && data.monitor_config) {
+                monitorState.confirmedConfig = data.monitor_config;
+                if (reorderedPreset) {
+                    monitorState.orderFailures.delete(reorderedPreset);
+                }
+                if (seq === monitorState.saveSeq) {
+                    renderConfirmedMonitorConfig(data.monitor_config, false);
+                    reportMonitorSaveStatus(statusText, false);
+                }
+                return true;
+            }
+            failureMessage = data.message || "保存监控墙配置失败（请检查 PIN）";
+        } catch {
+            // 网络错误沿用统一的保存失败提示。
+        }
+
+        if (reorderedPreset) {
+            monitorState.orderFailures.set(reorderedPreset, failureMessage);
+        }
+        if (seq === monitorState.saveSeq) {
+            if (monitorState.orderFailures.size && monitorState.confirmedConfig) {
+                monitorState.config.presets = monitorState.confirmedConfig.presets;
+                syncMonitorToolbar();
+                if (activeWorkspace === "monitor") {
+                    renderMonitorWall(true);
+                }
+            }
+            reportMonitorSaveStatus(failureMessage, true);
+        }
+        return false;
+    });
+    monitorState.saveQueue = operation.catch(() => false);
+    return monitorState.saveQueue;
+}
+
+function reportMonitorSaveStatus(statusText, failed) {
+    const orderFailure = monitorState.orderFailures.values().next().value;
+    monitorState.orderFailures.clear();
+    if (orderFailure) {
+        setMonitorStatusMsg(`卡片排序未保存。${orderFailure}`, true);
+    } else if (statusText) {
+        setMonitorStatusMsg(statusText, failed);
     }
-    return true;
-  } catch (err) {
-    setMonitorStatusMsg("网络异常，未能保存至服务端", true);
-    return false;
-  }
 }
 
 /** 行情轮询中复用未变化的原生 option，避免关闭用户正在展开的下拉框。 */
@@ -172,47 +241,49 @@ function syncMonitorToolbar() {
 
 /** 根据当前方案解析监控墙应展示的标的与周期列表。 */
 function resolveMonitorTileSpecs(preset) {
-  if (!preset) {
-    return [];
-  }
-  const maxTiles = Math.max(1, (preset.rows || 2) * (preset.cols || 3));
-  const defaultPeriod = preset.default_period || "intraday";
-  const rawList = [];
+    if (!preset) {
+        return [];
+    }
+    const maxTiles = Math.max(1, (preset.rows || 2) * (preset.cols || 3));
+    const defaultPeriod = preset.default_period || "intraday";
+    if (preset.source_mode === "custom") {
+        return (preset.tiles || []).slice(0, maxTiles).map(tile => ({
+            symbol: tile.symbol,
+            period: tile.period || defaultPeriod,
+            note: tile.note || "",
+            editable: true,
+        }));
+    }
 
-  if (preset.source_mode === "positions") {
-    const positions = sortItems((latestSnapshot && latestSnapshot.positions) || [], posSort);
-    positions.forEach((p) => {
-      const localKey = `${preset.preset_id}:${p.symbol}`;
-      rawList.push({
-        symbol: p.symbol,
-        period: monitorState.tileLocalPeriods.get(localKey) || defaultPeriod,
-        editable: false,
-      });
+    let items;
+    if (preset.source_mode === "positions") {
+        items = sortItems(latestSnapshot?.positions || [], posSort);
+    } else {
+        items = getMonitorWatchlistGroup(preset)?.items || [];
+    }
+    const specs = items.map(item => {
+        const localKey = `${preset.preset_id}:${item.symbol}`;
+        return {
+            symbol: item.symbol,
+            period: monitorState.tileLocalPeriods.get(localKey) || defaultPeriod,
+            editable: false,
+        };
     });
-  } else if (preset.source_mode === "watchlist_group") {
-    const groups = (latestSnapshot && latestSnapshot.watchlist_groups) || [];
-    const target = groups.find((g) => g.group_id === preset.watchlist_group_id) || groups[0];
-    ((target && target.items) || []).forEach((it) => {
-      const localKey = `${preset.preset_id}:${it.symbol}`;
-      rawList.push({
-        symbol: it.symbol,
-        period: monitorState.tileLocalPeriods.get(localKey) || defaultPeriod,
-        editable: false,
-      });
-    });
-  } else {
-    (preset.tiles || []).forEach((t, idx) => {
-      rawList.push({
-        symbol: t.symbol,
-        period: t.period || defaultPeriod,
-        note: t.note || "",
-        tileIndex: idx,
-        editable: true,
-      });
-    });
-  }
+    return applyMonitorTileOrder(specs, preset.tile_order).slice(0, maxTiles);
+}
 
-  return rawList.slice(0, maxTiles);
+/** 当前来源仍决定成员，手动顺序只优先显示当前来源内已排过的标的。 */
+function applyMonitorTileOrder(specs, order = []) {
+    const remaining = new Map(specs.map(spec => [spec.symbol, spec]));
+    const preferred = [];
+    for (const symbol of order) {
+        const spec = remaining.get(symbol);
+        if (spec) {
+            preferred.push(spec);
+            remaining.delete(symbol);
+        }
+    }
+    return [...preferred, ...remaining.values()];
 }
 
 function lookupLiveItemBySymbol(symbol) {
@@ -232,17 +303,288 @@ function lookupLiveItemBySymbol(symbol) {
   return null;
 }
 
+function monitorSourceKey(preset) {
+    const group = preset.source_mode === "watchlist_group" ? preset.watchlist_group_id : null;
+    return JSON.stringify([preset.preset_id, preset.source_mode, group]);
+}
+
+function getMonitorWatchlistGroup(preset) {
+    const groups = latestSnapshot?.watchlist_groups || [];
+    return groups.find(group => group.group_id === preset.watchlist_group_id) || groups[0];
+}
+
+function monitorDragScope(preset) {
+    const group = preset.source_mode === "watchlist_group" ? getMonitorWatchlistGroup(preset)?.group_id : null;
+    return JSON.stringify([monitorSourceKey(preset), group]);
+}
+
+/** 缩放源卡片快照并锚定按下点。画布像素只在拖动开始时复制一次。 */
+function createMonitorDragGhost(source, bounds, pressX, pressY) {
+    const scale = Math.min(
+        MONITOR_DRAG_PREVIEW_SCALE,
+        MONITOR_DRAG_PREVIEW_MAX_WIDTH_PX / bounds.width,
+        MONITOR_DRAG_PREVIEW_MAX_HEIGHT_PX / bounds.height,
+    );
+    const ghost = source.cloneNode(true);
+    ghost.classList.add("monitor-drag-preview");
+    ghost.inert = true;
+    ghost.setAttribute("aria-hidden", "true");
+    for (const element of ghost.querySelectorAll("[id]")) {
+        element.removeAttribute("id");
+    }
+    ghost.style.width = `${bounds.width}px`;
+    ghost.style.height = `${bounds.height}px`;
+
+    const canvas = source.querySelector("canvas");
+    const previewCanvas = ghost.querySelector("canvas");
+    if (canvas?.width && canvas.height && previewCanvas) {
+        previewCanvas.width = Math.max(1, Math.round(canvas.width * scale));
+        previewCanvas.height = Math.max(1, Math.round(canvas.height * scale));
+        previewCanvas.getContext("2d")?.drawImage(canvas, 0, 0, previewCanvas.width, previewCanvas.height);
+    }
+
+    return {
+        ghost,
+        scale,
+        offsetX: (pressX - bounds.left) * scale,
+        offsetY: (pressY - bounds.top) * scale,
+    };
+}
+
+/** 缓存变换前的槽位。后续用网格当前位置做命中检测，滚动和卡片动画都不会改变槽位编号。 */
+function startMonitorDragPreview(grid, drag) {
+    const gridBounds = grid.getBoundingClientRect();
+    const sourceBounds = drag.source.getBoundingClientRect();
+    const gridStyle = getComputedStyle(grid);
+    const halfColumnGap = parseFloat(gridStyle.columnGap) / 2;
+    const halfRowGap = parseFloat(gridStyle.rowGap) / 2;
+    const slots = [];
+    for (const tile of grid.children) {
+        const bounds = tile.getBoundingClientRect();
+        const left = bounds.left - gridBounds.left;
+        const top = bounds.top - gridBounds.top;
+        slots.push({
+            tile,
+            symbol: tile.dataset.symbol,
+            left,
+            top,
+            hitLeft: left - halfColumnGap,
+            hitRight: left + bounds.width + halfColumnGap,
+            hitTop: top - halfRowGap,
+            hitBottom: top + bounds.height + halfRowGap,
+        });
+    }
+
+    const ghostPreview = createMonitorDragGhost(drag.source, sourceBounds, drag.pressX, drag.pressY);
+    grid.after(ghostPreview.ghost);
+    grid.classList.add("monitor-reordering");
+    drag.source.classList.add("tile-drag-placeholder");
+    return { ...ghostPreview, slots, target: null };
+}
+
+function monitorDragSlotAt(grid, slots, point) {
+    if (!grid.contains(document.elementFromPoint(point.clientX, point.clientY))) {
+        return null;
+    }
+
+    const bounds = grid.getBoundingClientRect();
+    const x = point.clientX - bounds.left;
+    const y = point.clientY - bounds.top;
+    return slots.find(slot => (
+        x >= slot.hitLeft && x < slot.hitRight && y >= slot.hitTop && y < slot.hitBottom
+    )) ?? null;
+}
+
+/** 使用确认排序的同一位置规则。CSS 位移只用于预览，画布和 DOM 顺序在松手前保持原位。 */
+function previewMonitorTileOrder(preview, sourceSymbol, target) {
+    if (preview.target === target) {
+        return;
+    }
+    preview.target = target;
+
+    const { slots } = preview;
+    const proposedOrder = target ? movedMonitorTiles(slots, sourceSymbol, target.symbol) : null;
+    (proposedOrder ?? slots).forEach((slot, index) => {
+        const destination = slots[index];
+        const x = destination.left - slot.left;
+        const y = destination.top - slot.top;
+        if (x || y) {
+            slot.tile.style.setProperty("--monitor-preview-translate", `translate3d(${x}px, ${y}px, 0)`);
+        } else {
+            slot.tile.style.removeProperty("--monitor-preview-translate");
+        }
+    });
+}
+
+function monitorDragScrollStep(pointerY) {
+    const height = window.innerHeight;
+    const edge = Math.min(MONITOR_DRAG_EDGE_PX, height / 4);
+    if (pointerY < edge) {
+        return -Math.ceil(Math.min(edge, edge - pointerY) / 3);
+    }
+    if (pointerY > height - edge) {
+        return Math.ceil(Math.min(edge, pointerY - height + edge) / 3);
+    }
+    return 0;
+}
+
+/** 同一时刻只追踪一个指针，松手时才提交排序。取消或重建网格时统一清除预览和捕获。 */
+function bindMonitorTileDrag(grid) {
+    if (monitorDragCancels.has(grid)) {
+        return;
+    }
+    let drag = null;
+    let scrollFrame = 0;
+
+    const cancel = () => {
+        if (!drag) {
+            return;
+        }
+        const { id, source, preview } = drag;
+        drag = null;
+        if (scrollFrame) {
+            cancelAnimationFrame(scrollFrame);
+            scrollFrame = 0;
+        }
+        if (preview) {
+            preview.ghost.remove();
+            grid.classList.remove("monitor-reordering");
+            source.classList.remove("tile-drag-placeholder");
+            for (const slot of preview.slots) {
+                slot.tile.style.removeProperty("--monitor-preview-translate");
+            }
+        }
+        if (grid.hasPointerCapture(id)) {
+            grid.releasePointerCapture(id);
+        }
+    };
+    monitorDragCancels.set(grid, cancel);
+
+    const updatePreview = (point) => {
+        const { preview, source } = drag;
+        const target = monitorDragSlotAt(grid, preview.slots, point);
+        const x = point.clientX - preview.offsetX;
+        const y = point.clientY - preview.offsetY;
+        preview.ghost.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${preview.scale})`;
+        previewMonitorTileOrder(preview, source.dataset.symbol, target);
+    };
+
+    const scrollAtEdge = () => {
+        scrollFrame = 0;
+        if (!drag?.point) {
+            return;
+        }
+        const step = monitorDragScrollStep(drag.point.clientY);
+        const before = window.scrollY;
+        if (step) {
+            window.scrollBy(0, step);
+        }
+        if (window.scrollY !== before) {
+            updatePreview(drag.point);
+            scrollFrame = requestAnimationFrame(scrollAtEdge);
+        }
+    };
+
+    grid.addEventListener("pointerdown", event => {
+        const tile = event.target.closest(".tile-head")?.closest(".monitor-tile");
+        const preset = getActiveMonitorPreset();
+        const canReorder = preset && tile?.parentElement === grid && grid.childElementCount > 1;
+        if (drag || !event.isPrimary || event.button !== 0 || !canReorder) {
+            return;
+        }
+        drag = {
+            id: event.pointerId,
+            source: tile,
+            scope: monitorDragScope(preset),
+            pressX: event.clientX,
+            pressY: event.clientY,
+            preview: null,
+        };
+        grid.setPointerCapture(event.pointerId);
+    });
+
+    grid.addEventListener("pointermove", event => {
+        if (drag?.id !== event.pointerId) {
+            return;
+        }
+        if (!drag.preview) {
+            const distance = Math.hypot(event.clientX - drag.pressX, event.clientY - drag.pressY);
+            if (distance < MONITOR_DRAG_THRESHOLD_PX) {
+                return;
+            }
+            drag.preview = startMonitorDragPreview(grid, drag);
+        }
+
+        drag.point = { clientX: event.clientX, clientY: event.clientY };
+        updatePreview(drag.point);
+        if (!scrollFrame && monitorDragScrollStep(event.clientY)) {
+            scrollFrame = requestAnimationFrame(scrollAtEdge);
+        }
+    });
+
+    window.addEventListener("pointerup", event => {
+        if (drag?.id !== event.pointerId) {
+            return;
+        }
+
+        const { source, preview, scope } = drag;
+        const target = preview ? monitorDragSlotAt(grid, preview.slots, event) : null;
+        cancel();
+        if (!target || target.tile === source || activeWorkspace !== "monitor") {
+            return;
+        }
+
+        const preset = getActiveMonitorPreset();
+        if (preset && monitorDragScope(preset) === scope && source.parentElement === grid) {
+            reorderMonitorTiles(source.dataset.symbol, target.symbol);
+        }
+    }, { capture: true });
+
+    const cancelPointer = (event) => {
+        if (drag?.id === event.pointerId) {
+            cancel();
+        }
+    };
+    grid.addEventListener("pointercancel", cancelPointer);
+    grid.addEventListener("lostpointercapture", cancelPointer);
+    window.addEventListener("resize", cancel);
+    window.addEventListener("blur", cancel);
+    const workspace = grid.closest(".workspace");
+    if (workspace) {
+        const workspaceObserver = new MutationObserver(() => {
+            if (activeWorkspace !== "monitor") {
+                cancel();
+            }
+        });
+        workspaceObserver.observe(workspace, { attributes: true, attributeFilter: ["class"] });
+    }
+    window.addEventListener("keydown", event => {
+        if (event.key === "Escape" && drag) {
+            event.preventDefault();
+            event.stopPropagation();
+            cancel();
+        }
+    }, { capture: true });
+    window.addEventListener("scroll", () => {
+        if (drag?.point) {
+            updatePreview(drag.point);
+        }
+    }, { passive: true });
+}
+
 function renderMonitorWall(fetchCharts) {
     const preset = getActiveMonitorPreset();
     const grid = document.getElementById("monGrid");
     if (!grid || !preset) {
         return;
     }
+    bindMonitorTileDrag(grid);
     grid.style.setProperty("--wall-cols", String(preset.cols || 3));
     grid.style.setProperty("--wall-rows", String(preset.rows || 2));
 
     const specs = resolveMonitorTileSpecs(preset);
     if (!specs.length) {
+        monitorDragCancels.get(grid)();
         monitorState.lastLayoutSignature = "EMPTY";
         monitorState.tileViews.clear();
         const hint =
@@ -262,6 +604,7 @@ function renderMonitorWall(fetchCharts) {
         specs.map((s) => `${s.symbol}:${s.period}:${s.editable ? "1" : "0"}`).join(",");
 
     if (sig !== monitorState.lastLayoutSignature) {
+        monitorDragCancels.get(grid)();
         monitorState.lastLayoutSignature = sig;
         const previous = monitorState.tileViews;
         monitorState.tileViews = new Map();
@@ -269,10 +612,10 @@ function renderMonitorWall(fetchCharts) {
         grid.dataset.preset = preset.preset_id;
         grid.replaceChildren();
 
-        specs.forEach((spec, idx) => {
-            // 自动列表按标的复用视图；自定义格的移动和删除按钮还依赖当前槽位。
-            const slot = spec.editable ? idx : "symbol";
-            const tileId = `monTile_${slot}_${sanitizeSymbolAttr(spec.symbol)}`;
+        specs.forEach((spec) => {
+            // 卡片移位后仍按标的复用图表视野。
+            const safeSym = sanitizeSymbolAttr(spec.symbol);
+            const tileId = `monTile_${safeSym}`;
             const existing = reuse ? previous.get(tileId) : null;
             const previousTile = existing?.canvas.closest(".monitor-tile");
             const samePeriod = previousTile?.dataset.period === spec.period;
@@ -294,19 +637,18 @@ function renderMonitorWall(fetchCharts) {
                     `<option value="${p}" ${p === spec.period ? "selected" : ""}>${PERIOD_LABELS[p] || p}</option>`,
             ).join("");
 
+            const tileSymbol = "this.closest('.monitor-tile').dataset.symbol";
             const editBtns = spec.editable
                 ? `<button class="ghost xs" type="button" title="前移" ` +
-                    `onclick="moveCustomMonitorTile(${spec.tileIndex}, -1)">←</button>` +
+                    `onclick="moveCustomMonitorTile(${tileSymbol}, -1)">←</button>` +
                     `<button class="ghost xs" type="button" title="后移" ` +
-                    `onclick="moveCustomMonitorTile(${spec.tileIndex}, 1)">→</button>` +
+                    `onclick="moveCustomMonitorTile(${tileSymbol}, 1)">→</button>` +
                     `<button class="danger-ghost xs" type="button" title="移除" ` +
-                    `onclick="removeCustomMonitorTile(${spec.tileIndex})">×</button>`
+                    `onclick="removeCustomMonitorTile(${tileSymbol})">×</button>`
                 : "";
 
-            const safeSym = sanitizeSymbolAttr(spec.symbol);
-            const editableIndex = spec.editable ? spec.tileIndex : -1;
             tileEl.innerHTML =
-                `<div class="tile-head">` +
+                `<div class="tile-head" title="拖动标题调整卡片顺序">` +
                 `  <div class="tile-title-box">` +
                 `    <span id="${tileId}_name" class="tile-name">--</span>` +
                 `    <span class="tile-code tile-symbol">${escapeHtml(spec.symbol)}</span>` +
@@ -321,7 +663,8 @@ function renderMonitorWall(fetchCharts) {
                 `  <div id="${tileId}_readout" class="tile-readout">加载中...</div>` +
                 `  <div class="tile-tools">` +
                 `    <select class="tile-period-sel" ` +
-                `onchange="onTilePeriodChange('${safeSym}', ${editableIndex}, this.value)">${periodOpts}</select>` +
+                `onchange="onTilePeriodChange(${tileSymbol}, this.value)">` +
+                `${periodOpts}</select>` +
                 `    <button class="ghost xs" type="button" title="放大全屏查看估值" ` +
                 `onclick="openChartModal('${safeSym}', '${spec.period}')">⛶</button>` +
                 `    ${editBtns}` +
@@ -509,17 +852,24 @@ function refreshMonitorWall(forceRefresh) {
 }
 
 function updateActivePresetAndSave(mutator, statusText, refetch) {
-  const presets = (monitorState.config.presets || []).map((p) => Object.assign({}, p, { tiles: (p.tiles || []).slice() }));
-  const activeIdx = presets.findIndex((p) => p.preset_id === monitorState.config.active_preset_id);
-  const idx = activeIdx >= 0 ? activeIdx : 0;
-  if (!presets[idx]) {
-    return;
-  }
-  mutator(presets[idx]);
-  monitorState.config.presets = presets;
-  syncMonitorToolbar();
-  renderMonitorWall(Boolean(refetch));
-  persistMonitorConfig({ presets }, statusText);
+    const presets = (monitorState.config.presets || []).map(preset => ({
+        ...preset, tiles: (preset.tiles || []).slice(),
+    }));
+    const activeIndex = presets.findIndex(preset => preset.preset_id === monitorState.config.active_preset_id);
+    const preset = presets[Math.max(0, activeIndex)];
+    if (!preset) {
+        return;
+    }
+
+    const beforeSource = monitorSourceKey(preset);
+    mutator(preset);
+    if (beforeSource !== monitorSourceKey(preset)) {
+        preset.tile_order = [];
+    }
+    monitorState.config.presets = presets;
+    syncMonitorToolbar();
+    renderMonitorWall(Boolean(refetch));
+    return persistMonitorConfig({ presets }, statusText);
 }
 
 function onMonitorPresetChange() {
@@ -668,58 +1018,49 @@ function onMonitorFlagChanged() {
   );
 }
 
-function onTilePeriodChange(symbol, tileIndex, period) {
-  const preset = getActiveMonitorPreset();
-  if (!preset) {
-    return;
-  }
-  if (tileIndex >= 0 && preset.source_mode === "custom") {
-    updateActivePresetAndSave(
-      (p) => {
-        if (p.tiles && p.tiles[tileIndex]) {
-          p.tiles[tileIndex] = Object.assign({}, p.tiles[tileIndex], { period });
-        }
-      },
-      `已独立设置 ${symbol} 为 ${PERIOD_LABELS[period] || period}`,
-      true,
-    );
-  } else {
-    monitorState.tileLocalPeriods.set(`${preset.preset_id}:${symbol}`, period);
-    renderMonitorWall(true);
-  }
+function onTilePeriodChange(symbol, period) {
+    const preset = getActiveMonitorPreset();
+    if (!preset) {
+        return;
+    }
+    if (preset.source_mode === "custom") {
+        updateActivePresetAndSave(presetToSave => {
+            const index = presetToSave.tiles.findIndex(tile => tile.symbol === symbol);
+            if (index >= 0) {
+                presetToSave.tiles[index] = { ...presetToSave.tiles[index], period };
+            }
+        }, `已独立设置 ${symbol} 为 ${PERIOD_LABELS[period] || period}`, true);
+    } else {
+        monitorState.tileLocalPeriods.set(`${preset.preset_id}:${symbol}`, period);
+        renderMonitorWall(true);
+    }
 }
 
 function addCustomMonitorCodes() {
-  const input = document.getElementById("monAddCodesInput");
-  const raw = String((input && input.value) || "").trim();
-  if (!raw) {
-    return;
-  }
-  const codes = raw.split(/[\s,，;；]+/).filter(Boolean);
-  if (!codes.length) {
-    return;
-  }
-  const cur = getActiveMonitorPreset();
-  const existing = new Set(((cur && cur.tiles) || []).map((t) => t.symbol));
-  const additions = codes.map((c) => ({ symbol: c, period: "", note: "" }));
+    const input = document.getElementById("monAddCodesInput");
+    const raw = (input?.value || "").trim();
+    const codes = raw.split(/[\s,，;；]+/).filter(Boolean);
+    if (!codes.length) {
+        return;
+    }
 
-  updateActivePresetAndSave(
-    (p) => {
-      p.source_mode = "custom";
-      const merged = (p.tiles || []).slice();
-      additions.forEach((item) => {
-        if (!existing.has(item.symbol)) {
-          merged.push(item);
+    const current = getActiveMonitorPreset();
+    const existing = new Set((current?.tiles || []).map(tile => tile.symbol));
+    const additions = codes.map(symbol => ({ symbol, period: "", note: "" }));
+    updateActivePresetAndSave(preset => {
+        preset.source_mode = "custom";
+        const merged = preset.tiles.slice();
+        for (const tile of additions) {
+            if (!existing.has(tile.symbol)) {
+                merged.push(tile);
+                existing.add(tile.symbol);
+            }
         }
-      });
-      p.tiles = merged;
-    },
-    `已向监控墙追加 ${additions.length} 只标的并同步服务端`,
-    true,
-  );
-  if (input) {
-    input.value = "";
-  }
+        preset.tiles = merged;
+    }, `已向监控墙追加 ${additions.length} 只标的并同步服务端`, true);
+    if (input) {
+        input.value = "";
+    }
 }
 
 function importPositionsToCustomWall() {
@@ -773,36 +1114,61 @@ function importWatchlistGroupToCustomWall() {
   );
 }
 
-function moveCustomMonitorTile(index, delta) {
-  updateActivePresetAndSave(
-    (p) => {
-      const list = (p.tiles || []).slice();
-      const target = index + delta;
-      if (index < 0 || index >= list.length || target < 0 || target >= list.length) {
-        return;
-      }
-      const temp = list[index];
-      list[index] = list[target];
-      list[target] = temp;
-      p.tiles = list;
-    },
-    "已调整监控格顺序",
-    false,
-  );
+function movedMonitorTiles(tiles, source, destination) {
+    const from = tiles.findIndex(tile => tile.symbol === source);
+    const to = tiles.findIndex(tile => tile.symbol === destination);
+    if (from < 0 || to < 0 || from === to) {
+        return null;
+    }
+
+    const moved = tiles.slice();
+    const [tile] = moved.splice(from, 1);
+    moved.splice(to, 0, tile);
+    return moved;
 }
 
-function removeCustomMonitorTile(index) {
-  updateActivePresetAndSave(
-    (p) => {
-      const list = (p.tiles || []).slice();
-      if (index >= 0 && index < list.length) {
-        list.splice(index, 1);
-      }
-      p.tiles = list;
-    },
-    "已移除该监控格",
-    false,
-  );
+function reorderMonitorTiles(source, destination) {
+    const preset = getActiveMonitorPreset();
+    if (!preset) {
+        return;
+    }
+    const custom = preset.source_mode === "custom";
+    const tiles = custom ? preset.tiles || [] : resolveMonitorTileSpecs(preset);
+    const moved = movedMonitorTiles(tiles, source, destination);
+    if (!moved) {
+        return;
+    }
+
+    const visibleTiles = custom ? moved.slice(0, resolveMonitorTileSpecs(preset).length) : moved;
+    const visibleOrder = new Set(visibleTiles.map(tile => tile.symbol));
+    const hiddenOrder = custom ? [] : (preset.tile_order || []).filter(symbol => !visibleOrder.has(symbol));
+    const order = [...visibleOrder, ...hiddenOrder];
+    const updated = custom ? { ...preset, tiles: moved } : { ...preset, tile_order: order };
+    monitorState.config.presets = monitorState.config.presets.map(entry => entry === preset ? updated : entry);
+    renderMonitorWall(false);
+    return persistMonitorConfig({
+        preset_reorder: {
+            preset_id: preset.preset_id,
+            source_mode: preset.source_mode,
+            watchlist_group_id: preset.watchlist_group_id,
+            tile_order: [...visibleOrder],
+        },
+    }, "已调整监控格顺序");
+}
+
+function moveCustomMonitorTile(symbol, delta) {
+    const tiles = getActiveMonitorPreset()?.tiles || [];
+    const index = tiles.findIndex(tile => tile.symbol === symbol);
+    const destination = index >= 0 ? tiles[index + delta] : null;
+    if (destination) {
+        reorderMonitorTiles(symbol, destination.symbol);
+    }
+}
+
+function removeCustomMonitorTile(symbol) {
+    updateActivePresetAndSave(preset => {
+        preset.tiles = preset.tiles.filter(tile => tile.symbol !== symbol);
+    }, "已移除该监控格", false);
 }
 
 function clearCustomWallTiles() {

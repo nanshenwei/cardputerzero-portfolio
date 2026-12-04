@@ -461,10 +461,18 @@ class PortfolioService:
     def update_web_monitor_config(self, raw_config: dict[str, object]) -> Result[WebMonitorConfig]:
         """校验并更新 Web 监控墙方案与宽屏风格（支持局部增量合并），原子落盘后多端同步。"""
         with self._lock:
-            merged_raw: dict[str, object] = dict(self._ledger.web_monitor_config.to_dict())
-            merged_raw.update(raw_config)
+            current = self._ledger.web_monitor_config
             try:
-                new_config = WebMonitorConfig.from_dict(merged_raw)
+                if "preset_reorder" in raw_config:
+                    if len(raw_config) != 1:
+                        raise ValueError("卡片排序须单独提交")
+                    new_config = current.with_preset_order(raw_config["preset_reorder"])
+                else:
+                    updates = dict(raw_config)
+                    preserve_order = updates.pop("preserve_tile_order", False)
+                    if not isinstance(preserve_order, bool):
+                        raise ValueError("preserve_tile_order 必须为布尔值")
+                    new_config = current.with_updates(updates, preserve_tile_order=preserve_order)
             except ValueError as exc:
                 return Result.failure("INVALID_MONITOR_CONFIG", str(exc))
 

@@ -4,7 +4,7 @@
 边界：仅包含数据结构与序列化/反序列化校验辅助；不执行磁盘读写或网络访问。
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from datetime import time
 from enum import Enum
@@ -818,6 +818,20 @@ def _default_watchlist_groups() -> list[WatchlistGroup]:
 _MONITOR_SOURCE_MODES = frozenset({"positions", "watchlist_group", "custom"})
 _MAX_MONITOR_PRESETS = 10
 _MAX_MONITOR_TILES = 24
+_MAX_MONITOR_ROWS = 5
+_MAX_MONITOR_COLS = 6
+_MAX_MONITOR_ORDER = _MAX_MONITOR_ROWS * _MAX_MONITOR_COLS
+
+
+def _parse_monitor_tile_order(raw_order: object) -> tuple[str, ...]:
+    """按输入顺序规范化并去重，保留最大布局可展示的标的。"""
+    if not isinstance(raw_order, list):
+        raise ValueError("监控格排序必须为股票代码数组")
+    if len(raw_order) > _MAX_MONITOR_ORDER:
+        raise ValueError(f"监控格排序最多包含 {_MAX_MONITOR_ORDER} 只标的")
+    if any(not isinstance(code, str) for code in raw_order):
+        raise ValueError("监控格排序必须为股票代码数组")
+    return tuple(dict.fromkeys(normalize_symbol(code) for code in raw_order))
 
 
 @dataclass(frozen=True)
@@ -853,9 +867,19 @@ class MonitorTileConfig:
         return cls(symbol=norm_sym, period=clean_period, note=note)
 
 
+def _ordered_monitor_tiles(
+    tiles: tuple[MonitorTileConfig, ...],
+    order: tuple[str, ...],
+) -> tuple[MonitorTileConfig, ...]:
+    """按指定代码重排已有卡片，新增或未指定的卡片留在末尾。"""
+    remaining = {tile.symbol: tile for tile in tiles}
+    ordered = tuple(remaining.pop(symbol) for symbol in order if symbol in remaining)
+    return ordered + tuple(remaining.values())
+
+
 @dataclass(frozen=True)
 class MonitorWallPreset:
-    """宽屏 Web 实时监控墙单套服务端持久化方案。"""
+    """宽屏监控墙方案。自动来源按 tile_order 优先排序，自定义来源按 tiles 的顺序展示。"""
 
     preset_id: str
     name: str
@@ -867,6 +891,7 @@ class MonitorWallPreset:
     show_ma: bool = True
     show_cost_line: bool = True
     tiles: tuple[MonitorTileConfig, ...] = ()
+    tile_order: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         """序列化为 JSON 兼容字典。"""
@@ -881,6 +906,7 @@ class MonitorWallPreset:
             "show_ma": self.show_ma,
             "show_cost_line": self.show_cost_line,
             "tiles": [tile.to_dict() for tile in self.tiles],
+            "tile_order": list(self.tile_order),
         }
 
     @classmethod
@@ -899,10 +925,10 @@ class MonitorWallPreset:
 
         rows = int(to_decimal(raw_data.get("rows", 2), "rows"))
         cols = int(to_decimal(raw_data.get("cols", 3), "cols"))
-        if not (1 <= rows <= 5):
-            raise ValueError("监控墙行数须在 1~5 之间")
-        if not (1 <= cols <= 6):
-            raise ValueError("监控墙列数须在 1~6 之间")
+        if not (1 <= rows <= _MAX_MONITOR_ROWS):
+            raise ValueError(f"监控墙行数须在 1~{_MAX_MONITOR_ROWS} 之间")
+        if not (1 <= cols <= _MAX_MONITOR_COLS):
+            raise ValueError(f"监控墙列数须在 1~{_MAX_MONITOR_COLS} 之间")
 
         default_period = normalize_chart_period(
             raw_data.get("default_period", ChartPeriod.INTRADAY.value),
@@ -931,6 +957,8 @@ class MonitorWallPreset:
             seen_symbols.add(tile.symbol)
             tiles.append(tile)
 
+        tile_order = _parse_monitor_tile_order(raw_data.get("tile_order", []))
+
         return cls(
             preset_id=preset_id,
             name=name,
@@ -942,6 +970,7 @@ class MonitorWallPreset:
             show_ma=show_ma,
             show_cost_line=show_cost_line,
             tiles=tuple(tiles),
+            tile_order=tile_order,
         )
 
 
@@ -986,6 +1015,56 @@ class WebMonitorConfig:
             "web_theme": self.web_theme,
             "presets": [preset.to_dict() for preset in self.presets],
         }
+
+    def with_preset_order(self, raw_order: object) -> "WebMonitorConfig":
+        """对当前配置的指定方案排序，来源已变化时拒绝，保留并发新加的自定义卡片。"""
+        if not isinstance(raw_order, dict):
+            raise ValueError("监控格排序须指定方案与标的顺序")
+        preset_id = raw_order.get("preset_id")
+        index = next((index for index, preset in enumerate(self.presets) if preset.preset_id == preset_id), -1)
+        if index < 0:
+            raise ValueError("排序的监控方案已不存在")
+
+        preset = self.presets[index]
+        same_source = preset.source_mode == raw_order.get("source_mode")
+        same_group = preset.source_mode != "watchlist_group" or (
+            preset.watchlist_group_id == raw_order.get("watchlist_group_id")
+        )
+        if not same_source or not same_group:
+            raise ValueError("监控方案的数据来源已变化，请重新拖动")
+
+        order = _parse_monitor_tile_order(raw_order.get("tile_order"))
+        if preset.source_mode == "custom":
+            updated = replace(preset, tiles=_ordered_monitor_tiles(preset.tiles, order))
+        else:
+            visible = set(order)
+            hidden = tuple(symbol for symbol in preset.tile_order if symbol not in visible) if order else ()
+            updated = replace(preset, tile_order=(order + hidden)[:_MAX_MONITOR_ORDER])
+        return replace(self, presets=self.presets[:index] + (updated,) + self.presets[index + 1:])
+
+    def with_updates(self, raw_data: dict[str, object], preserve_tile_order: bool = False) -> "WebMonitorConfig":
+        """保留同来源的自动顺序，显式要求保序时也保留自定义卡片的顺序。"""
+        merged = self.to_dict()
+        merged.update(raw_data)
+        config = self.from_dict(merged)
+        if "presets" not in raw_data:
+            return config
+
+        previous_by_id = {preset.preset_id: preset for preset in self.presets}
+        updated = []
+        for preset in config.presets:
+            previous = previous_by_id.get(preset.preset_id)
+            same_group = preset.source_mode != "watchlist_group" or (
+                previous is not None and previous.watchlist_group_id == preset.watchlist_group_id
+            )
+            if previous is not None and previous.source_mode == preset.source_mode and same_group:
+                if preset.source_mode == "custom" and preserve_tile_order:
+                    order = tuple(tile.symbol for tile in previous.tiles)
+                    preset = replace(preset, tiles=_ordered_monitor_tiles(preset.tiles, order))
+                elif preset.source_mode != "custom":
+                    preset = replace(preset, tile_order=previous.tile_order)
+            updated.append(preset)
+        return replace(config, presets=tuple(updated))
 
     @classmethod
     def from_dict(cls, raw_data: dict[str, object]) -> "WebMonitorConfig":

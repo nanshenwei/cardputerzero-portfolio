@@ -858,7 +858,13 @@ class TestSqliteWebApiAndOcrDedup(unittest.TestCase):
                             {"symbol": "600519", "period": ""},
                             {"symbol": "510300", "period": "1D"},
                         ],
-                    }
+                    },
+                    {
+                        "preset_id": "watchlist_order",
+                        "name": "自选排序",
+                        "source_mode": "watchlist_group",
+                        "tile_order": ["510300", "600519", "sh510300"],
+                    },
                 ],
             }
             status, mon_denied = _call("POST", "/api/monitor-config", new_mon_payload, pin="0000")
@@ -869,8 +875,56 @@ class TestSqliteWebApiAndOcrDedup(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(mon_saved["monitor_config"]["web_theme"], "pixel")
             self.assertEqual(mon_saved["monitor_config"]["presets"][0]["cols"], 4)
+            self.assertEqual(mon_saved["monitor_config"]["presets"][0]["tile_order"], [])
+            status, mon_reloaded = _call("GET", "/api/monitor-config")
+            self.assertEqual(status, 200)
+            self.assertEqual(mon_reloaded["monitor_config"]["presets"][1]["tile_order"], ["sh510300", "sh600519"])
             self.assertIn("sh600519", service.get_tracked_symbols())
             self.assertIn("sh510300", service.get_tracked_symbols())
+
+            automatic_order = {
+                "preset_id": "watchlist_order",
+                "source_mode": "watchlist_group",
+                "watchlist_group_id": "default",
+                "tile_order": ["600519", "510300"],
+            }
+            status, _ = _call("POST", "/api/monitor-config", {"preset_reorder": automatic_order}, pin="2468")
+            self.assertEqual(status, 200)
+            custom_order = {
+                "preset_id": "wall_21_9",
+                "source_mode": "custom",
+                "tile_order": ["510300", "600519"],
+            }
+            status, reordered = _call("POST", "/api/monitor-config", {"preset_reorder": custom_order}, pin="2468")
+            self.assertEqual(status, 200)
+            custom, automatic = reordered["monitor_config"]["presets"]
+            self.assertEqual([tile["symbol"] for tile in custom["tiles"]], ["sh510300", "sh600519"])
+            self.assertEqual(custom["tiles"][0]["period"], "1D")
+            self.assertEqual(automatic["tile_order"], ["sh600519", "sh510300"])
+
+            # 旧版客户端更新布局时省略排序字段，应保留原来源的排序。
+            old_client = {key: value for key, value in automatic.items() if key != "tile_order"}
+            old_client["cols"] = 3
+            status, saved = _call("POST", "/api/monitor-config", {"presets": [custom, old_client]}, pin="2468")
+            self.assertEqual(status, 200)
+            self.assertEqual(saved["monitor_config"]["presets"][1]["tile_order"], ["sh600519", "sh510300"])
+
+            # 另一端仍持有拖动前的两套方案。改列数和周期时只应用设置，不把排序写回旧值。
+            stale_custom, stale_automatic = mon_reloaded["monitor_config"]["presets"]
+            stale_custom["cols"] = 3
+            stale_custom["tiles"][0]["period"] = "5m"
+            stale_patch = {"presets": [stale_custom, stale_automatic], "preserve_tile_order": True}
+            status, reconciled = _call("POST", "/api/monitor-config", stale_patch, pin="2468")
+            self.assertEqual(status, 200)
+            synced_custom, synced_automatic = reconciled["monitor_config"]["presets"]
+            self.assertEqual([tile["symbol"] for tile in synced_custom["tiles"]], ["sh510300", "sh600519"])
+            self.assertEqual(synced_custom["tiles"][1]["period"], "5m")
+            self.assertEqual(synced_custom["cols"], 3)
+            self.assertEqual(synced_automatic["tile_order"], ["sh600519", "sh510300"])
+
+            wrong_group = {**automatic_order, "watchlist_group_id": "other"}
+            status, _ = _call("POST", "/api/monitor-config", {"preset_reorder": wrong_group}, pin="2468")
+            self.assertEqual(status, 400)
 
             # 越界列数应被防御性拒绝
             bad_cols = {
@@ -893,7 +947,13 @@ class TestSqliteWebApiAndOcrDedup(unittest.TestCase):
             reloaded_cfg = reloaded_service.get_web_monitor_config()
             self.assertEqual(reloaded_cfg.web_theme, "pixel")
             self.assertEqual(reloaded_cfg.active_preset_id, "wall_21_9")
-            self.assertEqual(reloaded_cfg.presets[0].tiles[1].period, "1D")
+            self.assertEqual(reloaded_cfg.presets[0].tiles[0].symbol, "sh510300")
+            self.assertEqual(reloaded_cfg.presets[0].tiles[0].period, "1D")
+            self.assertEqual(reloaded_cfg.presets[1].tile_order, ("sh600519", "sh510300"))
+            narrowed = reloaded_cfg.with_preset_order({**automatic_order, "tile_order": ["510300"]})
+            self.assertEqual(narrowed.presets[1].tile_order, ("sh510300", "sh600519"))
+            legacy_update = reloaded_cfg.with_updates({"presets": [stale_custom, stale_automatic]})
+            self.assertEqual(legacy_update.presets[0].tiles[0].symbol, "sh600519")
 
             # 批量图表接口（混合周期）与静态资源路径穿越拦截
             status, batch_res = _call("GET", "/api/charts/batch?items=600519:intraday,510300:1D")

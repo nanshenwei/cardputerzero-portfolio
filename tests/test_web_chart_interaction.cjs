@@ -6,6 +6,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const source = readFileSync(path.join(__dirname, "../src/carputer_stock/web/assets/charts.js"), "utf8");
+const monitorSource = readFileSync(path.join(__dirname, "../src/carputer_stock/web/assets/monitor.js"), "utf8");
 const { ChartView, chartTradeHit, hitTestChartX } = vm.runInNewContext(
     source + "\n({ ChartView, chartTradeHit, hitTestChartX });",
     {
@@ -476,7 +477,6 @@ test("窄分时窗的时间标签留在分界右侧并且互不重叠", () => {
 });
 
 test("行情轮询不重建未改变的分组下拉选项，分组更新时保留有效选择", () => {
-    const monitorSource = readFileSync(path.join(__dirname, "../src/carputer_stock/web/assets/monitor.js"), "utf8");
     const createSelect = () => ({
         options: [],
         selectedValue: "",
@@ -538,4 +538,141 @@ test("行情轮询不重建未改变的分组下拉选项，分组更新时保�
     populateMonitorGroupSelects();
     assert.equal(groupSelect.value, "first");
     assert.equal(importSelect.value, "first");
+});
+
+test("监控墙排序保留来源变化和单格配置，自动来源的排序先于布局裁剪", () => {
+    const symbols = ["sh600000", "sh600001", "sh600002", "sh600003"];
+    const tiles = symbols.map((symbol, index) => ({ symbol, period: "1D", note: String(index) }));
+    const context = {
+        latestSnapshot: { positions: tiles, watchlist_groups: [{ group_id: "watch", items: tiles }] },
+        posSort: {},
+        sortItems: items => items.slice(),
+    };
+    const { resolveMonitorTileSpecs, movedMonitorTiles, monitorState } = vm.runInNewContext(
+        monitorSource + "\n({ resolveMonitorTileSpecs, movedMonitorTiles, monitorState });", context,
+    );
+    const preset = { preset_id: "test", rows: 1, cols: 2, tile_order: ["sh600003", "sh600004", "sh600001"] };
+    monitorState.tileLocalPeriods.set("test:sh600003", "1D");
+    for (const sourceMode of ["positions", "watchlist_group"]) {
+        const config = { ...preset, source_mode: sourceMode, watchlist_group_id: "watch" };
+        const specs = resolveMonitorTileSpecs(config);
+        assert.deepEqual(Array.from(specs, tile => tile.symbol), ["sh600003", "sh600001"]);
+        assert.equal(specs[0].period, "1D");
+    }
+
+    const moved = movedMonitorTiles(tiles, "sh600000", "sh600002");
+    assert.deepEqual(Array.from(moved, tile => tile.symbol), ["sh600001", "sh600002", "sh600000", "sh600003"]);
+    assert.equal(moved[2], tiles[0]);
+    assert.equal(movedMonitorTiles(tiles, "sh600010", "sh600001"), null);
+});
+
+test("连续排序按操作顺序提交，最新排序失败时回到已确认状态", async () => {
+    const requests = [];
+    const context = {
+        latestSnapshot: null,
+        activeWorkspace: "dashboard",
+        document: { getElementById: () => null, querySelectorAll: () => [] },
+        authHeaders: () => ({}),
+        applyWebThemeDom: () => {},
+        fetch: (url, request) => new Promise(resolve => {
+            requests.push({ body: JSON.parse(request.body), resolve });
+        }),
+    };
+    const { monitorState, persistMonitorConfig } = vm.runInNewContext(
+        monitorSource + "\n({ monitorState, persistMonitorConfig });", context,
+    );
+    const config = { active_preset_id: "test", web_theme: "terminal" };
+    const first = [{ preset_id: "test", tile_order: ["sh600000", "sh600001"] }];
+    const later = [{ preset_id: "test", tile_order: ["sh600001", "sh600000"] }];
+    monitorState.config = { ...config, presets: later };
+    const firstPatch = { preset_reorder: first[0] };
+    const laterPatch = { preset_reorder: later[0] };
+    const firstSave = persistMonitorConfig(firstPatch, "");
+    const laterSave = persistMonitorConfig(laterPatch, "");
+    await new Promise(setImmediate);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0].body, firstPatch);
+
+    requests[0].resolve({ ok: true, json: async () => ({ ok: true, monitor_config: { ...config, presets: first } }) });
+    assert.equal(await firstSave, true);
+    assert.equal(monitorState.config.presets, later);
+    await new Promise(setImmediate);
+    assert.deepEqual(requests[1].body, laterPatch);
+    requests[1].resolve({ ok: false, json: async () => ({ ok: false, message: "PIN 无效" }) });
+    assert.equal(await laterSave, false);
+    assert.equal(monitorState.config.presets, first);
+});
+
+test("紧接着保存主题也会回退并提示失败的排序，启动读配置不会被写入吞掉", async () => {
+    const requests = [];
+    const status = { style: {}, textContent: "" };
+    const context = {
+        latestSnapshot: null,
+        activeWorkspace: "dashboard",
+        document: {
+            getElementById: id => id === "monStatusMsg" ? status : null,
+            querySelectorAll: () => [],
+        },
+        authHeaders: () => ({}),
+        applyWebThemeDom: () => {},
+        fetch: (url, request) => new Promise(resolve => {
+            requests.push({ request, resolve });
+        }),
+    };
+    const { monitorState, persistMonitorConfig, loadMonitorConfig, reorderMonitorTiles } = vm.runInNewContext(
+        monitorSource + "\n({ monitorState, persistMonitorConfig, loadMonitorConfig, reorderMonitorTiles });", context,
+    );
+    const presets = [{ preset_id: "test", tile_order: ["sh600000", "sh600001"] }];
+    const initial = { active_preset_id: "test", web_theme: "terminal", presets };
+    const read = loadMonitorConfig();
+    const firstTheme = persistMonitorConfig({ web_theme: "pixel" }, "主题保存成功");
+    await new Promise(setImmediate);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].request, undefined);
+    requests[0].resolve({ ok: true, json: async () => ({ ok: true, monitor_config: initial }) });
+    assert.equal(await read, true);
+    await new Promise(setImmediate);
+    requests[1].resolve({ ok: false, json: async () => ({ ok: false, message: "PIN 无效" }) });
+    assert.equal(await firstTheme, false);
+    assert.equal(monitorState.config.presets, presets);
+
+    const tentative = [{ preset_id: "test", tile_order: ["sh600001", "sh600000"] }];
+    monitorState.config.presets = tentative;
+    const reorder = persistMonitorConfig({ preset_reorder: tentative[0] }, "排序保存成功");
+    const theme = persistMonitorConfig({ web_theme: "pixel" }, "主题保存成功");
+    await new Promise(setImmediate);
+    requests[2].resolve({ ok: false, json: async () => ({ ok: false, message: "PIN 无效" }) });
+    assert.equal(await reorder, false);
+    await new Promise(setImmediate);
+    requests[3].resolve({ ok: true, json: async () => ({
+        ok: true, monitor_config: { ...initial, web_theme: "pixel" },
+    }) });
+    assert.equal(await theme, true);
+    assert.equal(monitorState.config.presets, presets);
+    assert.equal(monitorState.config.web_theme, "pixel");
+    assert.match(status.textContent, /卡片排序未保存/);
+
+    const manySymbols = Array.from({ length: 31 }, (_, index) => `sh${600000 + index}`);
+    const settings = [{ preset_id: "test", cols: 3, tile_order: manySymbols }];
+    const settingsSave = persistMonitorConfig({ presets: settings }, "已保存布局");
+    await new Promise(setImmediate);
+    assert.deepEqual(JSON.parse(requests[4].request.body), {
+        presets: [{ preset_id: "test", cols: 3 }], preserve_tile_order: true,
+    });
+    assert.equal(settings[0].tile_order, manySymbols);
+    requests[4].resolve({ ok: true, json: async () => ({ ok: true, monitor_config: initial }) });
+    assert.equal(await settingsSave, true);
+
+    const provisional = {
+        preset_id: "test", source_mode: "custom", rows: 5, cols: 6,
+        tiles: manySymbols.map(symbol => ({ symbol })),
+    };
+    monitorState.config.presets = [provisional];
+    const customReorder = reorderMonitorTiles(manySymbols[0], manySymbols[1]);
+    await new Promise(setImmediate);
+    const { tile_order: order } = JSON.parse(requests[5].request.body).preset_reorder;
+    assert.equal(order.length, 30);
+    assert.deepEqual(order.slice(0, 2), [manySymbols[1], manySymbols[0]]);
+    requests[5].resolve({ ok: true, json: async () => ({ ok: true, monitor_config: initial }) });
+    assert.equal(await customReorder, true);
 });
