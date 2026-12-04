@@ -350,8 +350,6 @@ class ChartView {
         this.canvas.classList.toggle("chart-pannable", Boolean(meta?.layout));
         if (meta?.mode === "kline") {
             this.panOffset = meta.panOffset;
-        } else if (meta?.mode === "intraday") {
-            intradayView.priceOffset = meta.priceOffset;
         }
         return meta;
     }
@@ -425,12 +423,12 @@ class ChartView {
             view.historyLoading = false;
         }
 
-        const historyWindow = view.historyWindow;
-        if (historyWindow && view.history) {
-            historyWindow.start = clampHistoryStart(historyWindow.start, historyWindow.span, view.history.length);
+        const wasViewingHistory = view.position < 0;
+        if (wasViewingHistory) {
+            view.position = Math.max(earliestTimelinePosition(view), view.position);
         }
         const isCurrentView = this.meta?.mode === "intraday" && intradayViews.get(this.canvas) === view;
-        if (this.canvas.isConnected && isCurrentView && historyWindow) {
+        if (this.canvas.isConnected && isCurrentView && wasViewingHistory) {
             this.redraw();
         }
     }
@@ -576,11 +574,12 @@ const intradayViews = new WeakMap();
 const INTRADAY_SESSION_SLOTS = 240;
 const INTRADAY_MIN_SPAN = 10;
 const INTRADAY_MAX_SPAN = INTRADAY_SESSION_SLOTS * 2;
-// 历史日 K 每根占 3 个分时槽，缩短历史段以保留当天分时的显示空间。
+// 历史日 K 使用负槽位，每根占 3 槽，默认一整屏可显示 80 根。
 const HISTORY_BAR_SLOTS = 3;
 const HISTORY_MIN_SPAN = HISTORY_BAR_SLOTS * 3;
-const MIN_HISTORY_FRACTION = 0.2;
-const MAX_HISTORY_FRACTION = 0.75;
+const HISTORY_DEFAULT_SPAN = INTRADAY_SESSION_SLOTS;
+const MISSING_HISTORY_FRACTION = 0.25;
+const CHART_DRAG_THRESHOLD_PX = 3;
 const HISTORY_REVEAL_DRAG_PX = 12;
 const TIME_TICK_SPACING_PX = 72;
 const TIME_LABEL_GAP_PX = 4;
@@ -588,10 +587,18 @@ const HISTORY_RETRY_MS = 5000;
 const WHEEL_ZOOM_RATIO = 1.02;
 const CHART_MIN_PRICE = 0.0001;
 
+/**
+ * position 是视窗左缘相对开盘的位置，以一整屏绘图区宽为单位。
+ * position >= 0 时仅分时可见，position <= -1 时仅历史可见，中间是拼接区。
+ * minuteScaleSpan 与 historyScaleSpan 分别表示各侧铺满一整屏时的槽数。
+ */
 function getIntradayView(canvas, data) {
     let view = intradayViews.get(canvas);
     if (!view || view.symbol !== data.symbol || view.tradingDate !== data.trading_date) {
-        view = { symbol: data.symbol, tradingDate: data.trading_date, start: 0, span: INTRADAY_SESSION_SLOTS };
+        view = {
+            symbol: data.symbol, tradingDate: data.trading_date,
+            position: 0, minuteScaleSpan: INTRADAY_SESSION_SLOTS, historyScaleSpan: HISTORY_DEFAULT_SPAN,
+        };
         intradayViews.set(canvas, view);
     }
     return view;
@@ -601,7 +608,8 @@ function resetIntradayView(canvas) {
     const view = intradayViews.get(canvas);
     if (view) {
         Object.assign(view, {
-            start: 0, span: INTRADAY_SESSION_SLOTS, yZoom: 1, yScale: "auto", priceOffset: 0, historyWindow: null,
+            position: 0, minuteScaleSpan: INTRADAY_SESSION_SLOTS, historyScaleSpan: HISTORY_DEFAULT_SPAN,
+            yZoom: 1, yScale: "auto", priceOffset: 0,
         });
     }
 }
@@ -641,42 +649,76 @@ function historicalDailyBars(daily, view) {
     }));
 }
 
-function clampIntradayStart(start, span, lastSlot) {
-    const latest = Math.min(Math.max(0, INTRADAY_SESSION_SLOTS - span * 0.75), lastSlot);
-    return Math.max(0, Math.min(latest, start));
-}
-
-function clampHistoryStart(start, span, historyCount) {
-    const latest = -span;
-    // 历史范围尚未返回时先保留用户拖动的目标，响应到达后再限位。
-    if (historyCount === undefined) {
-        return Math.min(latest, start);
+/** 位置以一整屏宽为单位，零点是开盘。未返回的历史保留拖动目标，缺失时留出提示区。 */
+function earliestTimelinePosition(view) {
+    if (view.history?.length) {
+        return -view.history.length * HISTORY_BAR_SLOTS / view.historyScaleSpan;
     }
-    const earliest = Math.min(latest, -historyCount * HISTORY_BAR_SLOTS);
-    return Math.max(earliest, Math.min(latest, start));
+    return view.history || view.historyRetryAt ? -MISSING_HISTORY_FRACTION : -Infinity;
 }
 
-/** 初次拖过开盘时按拖动量确定宽度，同一手势结束后两段各自保留时间视野。 */
-function revealIntradayHistory(view, start, fullSpan) {
-    const fraction = Math.max(MIN_HISTORY_FRACTION, Math.min(MAX_HISTORY_FRACTION, -start / fullSpan));
-    const historySpan = Math.max(HISTORY_MIN_SPAN, fullSpan * fraction);
-    view.historyWindow = { fraction, start: -historySpan, span: historySpan, initialSpan: historySpan };
-    view.start = 0;
-    view.span = Math.max(INTRADAY_MIN_SPAN, fullSpan * (1 - fraction));
+function clampTimelinePosition(view, position, lastSlot) {
+    const span = view.minuteScaleSpan;
+    const latestSlot = Math.min(Math.max(0, INTRADAY_SESSION_SLOTS - span * 0.75), lastSlot);
+    return Math.max(earliestTimelinePosition(view), Math.min(latestSlot / span, position));
 }
 
-function zoomedWindowStart(viewport, span, relX, left, width, nearest) {
-    const anchor = Math.max(0, Math.min(1, (relX - left) / width));
-    const start = viewport.start + (viewport.span - span) * anchor;
-    // 指针落在空白区时，尽量保留本段离指针最近的采样点。
-    return Number.isFinite(nearest) ? Math.min(nearest, Math.max(nearest - span, start)) : start;
+/** 单侧铺满时以指针附近的数据为锚；拼接时固定分界，历史缩放遇最早数据则限制比例。 */
+function zoomIntradayTimeline(view, meta, hit, factor, inIntraday) {
+    const scaleKey = inIntraday ? "minuteScaleSpan" : "historyScaleSpan";
+    const oldSpan = view[scaleKey];
+    const minSpan = inIntraday ? INTRADAY_MIN_SPAN : HISTORY_MIN_SPAN;
+    const historySize = (view.history?.length ?? 0) * HISTORY_BAR_SLOTS;
+    const showsBothSides = meta.hasHistoryRegion && meta.hasIntradayRegion;
+    let maxSpan = inIntraday ? INTRADAY_MAX_SPAN : Math.max(HISTORY_DEFAULT_SPAN, historySize);
+    if (!inIntraday && historySize > 0) {
+        const historyFraction = showsBothSides ? -view.position : 1;
+        const availableSpan = historySize / historyFraction;
+        maxSpan = Math.min(maxSpan, Math.max(oldSpan, availableSpan));
+    }
+    const span = Math.min(maxSpan, Math.max(minSpan, oldSpan * factor));
+    if (span === oldSpan) {
+        return;
+    }
+
+    view[scaleKey] = span;
+    if (showsBothSides) {
+        return;
+    }
+
+    const { padLeft, plotW } = meta.layout;
+    const anchor = Math.max(0, Math.min(1, (hit.relX - padLeft) / plotW));
+    let start = view.position * oldSpan + (oldSpan - span) * anchor;
+    const nearest = meta.slots[hit.idx];
+    if (Number.isFinite(nearest)) {
+        start = Math.min(nearest, Math.max(nearest - span, start));
+    }
+    const position = inIntraday ? Math.max(0, start / span) : Math.min(-1, start / span);
+    view.position = clampTimelinePosition(view, position, meta.lastSlot);
 }
 
 function isIntradayRegion(meta, relX) {
     return Boolean(meta.hasIntradayRegion) && (!meta.hasHistoryRegion || relX >= meta.junctionX);
 }
 
-/** 鼠标按下即锁定区域；初次开窗的拖动可调宽或撤回，后续拖动沿用分界。 */
+/** 以当前限位后的位置为拖动基准，向回拖时不必先抵消被限位的鼠标距离。 */
+function panIntradayTimeline(drag, clientX) {
+    const { view, meta } = drag;
+    const { plotW } = meta.layout;
+    const movement = (clientX - drag.lastX) / plotW;
+    drag.lastX = clientX;
+
+    const requestedPosition = view.position - drag.revealSlack - movement;
+    const enteringHistory = view.position >= 0 || drag.revealSlack > 0;
+    // 进入历史时消化门槛，分界从边缘连续移入。反向经过开盘时返还这段距离。
+    drag.revealSlack = 0;
+    if (enteringHistory && requestedPosition < 0) {
+        drag.revealSlack = Math.min(drag.revealThreshold, -requestedPosition);
+    }
+    view.position = clampTimelinePosition(view, requestedPosition + drag.revealSlack, meta.lastSlot);
+}
+
+/** 横向拖动平移整条时间轴。纵向拖动只在按下分时区时改变分时价格视野。 */
 function bindChartDrag(chart) {
     const { canvas, redraw } = chart;
     let drag = null;
@@ -693,12 +735,13 @@ function bindChartDrag(chart) {
         const view = intradayViews.get(canvas);
         const relX = event.clientX - canvas.getBoundingClientRect().left;
         const inIntradayRegion = isIntradayRegion(meta, relX);
-        const historyWindow = meta.mode === "intraday" && !inIntradayRegion ? view?.historyWindow : null;
-        const viewport = historyWindow || view;
+        // 按下时已经能看到历史的手势，来回跨过开盘都连续移动。
+        const revealThreshold = meta.hasHistoryRegion ? 0 : Math.min(HISTORY_REVEAL_DRAG_PX / meta.layout.plotW, 0.1);
         drag = {
             id: event.pointerId, right: event.button === 2, x: event.clientX, y: event.clientY,
-            meta, view, historyWindow, start: viewport?.start, span: viewport?.span,
-            offset: view?.priceOffset || 0, inIntradayRegion,
+            meta, view, lastX: event.clientX, revealThreshold, revealSlack: 0,
+            priceDy: 0, previousPriceOffset: view?.priceOffset || 0,
+            displayedPriceOffset: meta.priceOffset || 0, inIntradayRegion,
         };
         canvas.setPointerCapture(event.pointerId);
     });
@@ -708,7 +751,7 @@ function bindChartDrag(chart) {
         }
         const dx = event.clientX - drag.x;
         const dy = event.clientY - drag.y;
-        if (!canvas.classList.contains("chart-dragging") && Math.hypot(dx, dy) < 3) {
+        if (!canvas.classList.contains("chart-dragging") && Math.hypot(dx, dy) < CHART_DRAG_THRESHOLD_PX) {
             return;
         }
         const meta = drag.meta;
@@ -731,32 +774,23 @@ function bindChartDrag(chart) {
             return;
         }
 
-        const viewportWidth = drag.historyWindow ? meta.historyWidth : meta.liveWidth;
-        const proposedStart = drag.start - dx * drag.span / viewportWidth;
-        const revealThreshold = Math.min(HISTORY_REVEAL_DRAG_PX, viewportWidth * 0.1);
-        const crossedOpenBy = -proposedStart * viewportWidth / drag.span;
-        if (drag.historyWindow) {
-            if (view.historyWindow !== drag.historyWindow) {
-                return;
-            }
-            view.historyWindow.start = clampHistoryStart(proposedStart, drag.span, view.history?.length);
+        panIntradayTimeline(drag, event.clientX);
+        if (view.position < 0) {
             chart.loadIntradayHistory(view);
-        } else if (!meta.hasHistoryRegion && crossedOpenBy >= revealThreshold) {
-            revealIntradayHistory(view, proposedStart, drag.span);
-            chart.loadIntradayHistory(view);
-        } else {
-            if (!meta.hasHistoryRegion) {
-                view.historyWindow = null;
-            }
-            view.start = clampIntradayStart(proposedStart, drag.span, meta.lastSlot);
-            view.span = drag.span;
         }
 
-        if (drag.inIntradayRegion) {
-            const shift = dy * (meta.yMax - meta.yMin) / meta.layout.mainH;
-            view.priceOffset = drag.offset + shift;
+        const priceDy = Math.abs(dy) < CHART_DRAG_THRESHOLD_PX ? 0 : dy;
+        const changedPrice = drag.inIntradayRegion && drag.priceDy !== priceDy;
+        if (changedPrice) {
+            drag.priceDy = priceDy;
+            const shift = priceDy * (meta.yMax - meta.yMin) / meta.layout.mainH;
+            view.priceOffset = priceDy ? drag.displayedPriceOffset + shift : drag.previousPriceOffset;
         }
         redraw();
+        if (changedPrice && priceDy && chart.meta?.mode === "intraday") {
+            // 只有纵向操作才保存价格限位，纯横向浏览不会覆盖用户的价格视野。
+            view.priceOffset = chart.meta.priceOffset;
+        }
     });
     const finish = event => {
         if (!drag || drag.id !== event.pointerId) {
@@ -837,23 +871,10 @@ function bindChartNavigation(chart) {
             return;
         }
         const inIntraday = isIntradayRegion(meta, hit.relX);
-        const historyWindow = view.historyWindow;
         if (!priceAxis) {
-            const nearest = meta.slots[hit.idx];
-            if (historyWindow && !inIntraday) {
-                const historyCount = view.history?.length;
-                const maxSpan = Math.max(historyWindow.initialSpan, (historyCount ?? 0) * HISTORY_BAR_SLOTS);
-                const span = Math.min(maxSpan, Math.max(HISTORY_MIN_SPAN, historyWindow.span * factor));
-                const start = zoomedWindowStart(historyWindow, span, hit.relX, layout.padLeft, meta.historyWidth,
-                    nearest);
-                historyWindow.start = clampHistoryStart(start, span, historyCount);
-                historyWindow.span = span;
+            zoomIntradayTimeline(view, meta, hit, factor, inIntraday);
+            if (view.position < 0) {
                 chart.loadIntradayHistory(view);
-            } else {
-                const span = Math.min(INTRADAY_MAX_SPAN, Math.max(INTRADAY_MIN_SPAN, view.span * factor));
-                const start = zoomedWindowStart(view, span, hit.relX, meta.junctionX, meta.liveWidth, nearest);
-                view.start = clampIntradayStart(start, span, meta.lastSlot);
-                view.span = span;
             }
         }
         if (!bottom && inIntraday) {
@@ -1267,7 +1288,7 @@ function intradayHistoryStatus(view) {
 
 /** 左侧历史蜡烛、价格刻度和日成交量均只使用历史区的取值。 */
 function drawIntradayHistory(ctx, history, layout, opts, junctionX, slotToX, axis, decimals) {
-    const { intradayView: { historyWindow }, isPixelTheme: isPixel } = opts;
+    const { intradayView: { historyScaleSpan }, isPixelTheme: isPixel } = opts;
     const right = Math.min(layout.padLeft + layout.plotW, junctionX);
     const width = right - layout.padLeft;
     if (width <= 0) {
@@ -1282,7 +1303,7 @@ function drawIntradayHistory(ctx, history, layout, opts, junctionX, slotToX, axi
     ctx.fillRect(layout.padLeft, layout.mainTop, width, layout.volBottom - layout.mainTop);
 
     if (axis) {
-        const step = HISTORY_BAR_SLOTS * width / historyWindow.span;
+        const step = HISTORY_BAR_SLOTS * layout.plotW / historyScaleSpan;
         const candleWidth = Math.max(1, Math.min(18, Math.floor(step * 0.68)));
         const maxVolume = Math.max(1, ...history.map(bar => bar.vol));
         for (const bar of history) {
@@ -1371,12 +1392,12 @@ function drawHistoricalHover(ctx, bar, layout, opts, x, axis, right, decimals) {
 }
 
 /** 分时刻度限定在右窗内，空间不足时保留能完整显示且不重叠的标签。 */
-function drawIntradayTimeAxis(ctx, layout, view, slotToX, { compact, isPixelTheme: isPixel }) {
-    const { start, span, historyWindow } = view;
+function drawIntradayTimeAxis(ctx, layout, timeWindow, slotToX, { compact, isPixelTheme: isPixel }) {
+    const { start, span, hasHistoryRegion } = timeWindow;
     const end = Math.min(INTRADAY_SESSION_SLOTS, start + span);
     const preferredIntervals = compact ? 2 : 4;
     const fittedIntervals = Math.max(1, Math.floor(layout.plotW / TIME_TICK_SPACING_PX));
-    const intervals = historyWindow ? Math.min(preferredIntervals, fittedIntervals) : preferredIntervals;
+    const intervals = hasHistoryRegion ? Math.min(preferredIntervals, fittedIntervals) : preferredIntervals;
     const timeMarks = Array.from({ length: intervals + 1 }, (_, index) => {
         const slot = start + span * index / intervals;
         const label = Math.round(slot) === 120 && !compact ? "11:30/13:00" : slotToMinute(slot);
@@ -1397,7 +1418,7 @@ function drawIntradayTimeAxis(ctx, layout, view, slotToX, { compact, isPixelThem
         const alignment = index === 0 ? "left" : index === timeMarks.length - 1 ? "right" : "center";
         ctx.fillStyle = "#7c8fa8";
         ctx.textBaseline = "top";
-        if (historyWindow) {
+        if (hasHistoryRegion) {
             const width = ctx.measureText(mark.label).width;
             const offset = alignment === "right" ? width : alignment === "center" ? width / 2 : 0;
             const left = Math.max(layout.padLeft, Math.min(right - width, x - offset));
@@ -1444,12 +1465,22 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
     });
 
     const view = opts.intradayView;
-    const { start, span, historyWindow } = view;
+    const { position, minuteScaleSpan, historyScaleSpan } = view;
+    // 可见起止槽位裁剪到各自片段，比例仍以完整绘图区宽为基准。
+    const historyFraction = Math.min(1, Math.max(0, -position));
+    const start = Math.max(0, position) * minuteScaleSpan;
+    const span = (1 - historyFraction) * minuteScaleSpan;
     const end = start + span;
-    const parsed = allPoints.filter(point => point.slot >= start - 1e-7 && point.slot <= end + 1e-7);
-    const history = historyWindow ? (view.history ?? []).filter(bar => (
-        bar.slot >= historyWindow.start && bar.slot <= historyWindow.start + historyWindow.span
+    const parsed = span > 0
+        ? allPoints.filter(point => point.slot >= start - 1e-7 && point.slot <= end + 1e-7)
+        : [];
+
+    const historyStart = position * historyScaleSpan;
+    const historyEnd = Math.min(0, position + 1) * historyScaleSpan;
+    const history = historyFraction > 0 ? (view.history ?? []).filter(bar => (
+        bar.slot >= historyStart && bar.slot <= historyEnd
     )) : [];
+
     const pricesForPan = parsed.length ? parsed : allPoints;
     let minPrice = Infinity;
     let maxPrice = -Infinity;
@@ -1482,20 +1513,21 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
     const yRange = Math.max(yMax - yMin, CHART_MIN_PRICE);
     const priceToY = (p) => layout.mainTop + ((yMax - p) / yRange) * layout.mainH;
 
-    const historyWidth = (historyWindow?.fraction ?? 0) * layout.plotW;
+    // 两侧共用一个屏幕原点，分界和数据跟随同一次拖动，各自保持槽位密度。
+    const historyWidth = historyFraction * layout.plotW;
     const junctionX = layout.padLeft + historyWidth;
     const plotRight = layout.padLeft + layout.plotW;
     const liveLeft = junctionX;
     const liveWidth = layout.plotW - historyWidth;
     const slotToX = slot => {
-        return liveLeft + (slot - start) / span * liveWidth;
+        return layout.padLeft + (slot / minuteScaleSpan - position) * layout.plotW;
     };
     const historySlotToX = slot => {
-        return layout.padLeft + (slot - historyWindow.start) / historyWindow.span * historyWidth;
+        return layout.padLeft + (slot / historyScaleSpan - position) * layout.plotW;
     };
     const liveLayout = { ...layout, padLeft: junctionX, plotW: liveWidth };
     const hasIntradayRegion = liveWidth > 0;
-    const hasHistoryRegion = Boolean(historyWindow);
+    const hasHistoryRegion = historyWidth > 0;
     const intradayRegion = { hasIntradayRegion, hasHistoryRegion, junctionX, historyWidth, liveWidth };
     const historyAxis = historicalPriceAxis(history, layout);
 
@@ -1542,12 +1574,14 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
         }
     }
 
-    drawIntradayTimeAxis(ctx, liveLayout, view, slotToX, opts);
+    if (hasIntradayRegion) {
+        drawIntradayTimeAxis(ctx, liveLayout, { start, span, hasHistoryRegion }, slotToX, opts);
+    }
 
     const volumeDivider = layout.volTop - 3;
     drawDashedLine(ctx, layout.padLeft, volumeDivider, layout.padLeft + layout.plotW, volumeDivider,
         "#1c283d", [2, 2], isPixel);
-    if (historyWindow) {
+    if (hasHistoryRegion) {
         drawIntradayHistory(ctx, history, layout, opts, junctionX, historySlotToX, historyAxis, decimals);
     }
 
@@ -1555,7 +1589,8 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
     ctx.beginPath();
     ctx.rect(liveLeft, layout.mainTop, liveWidth, layout.volBottom - layout.mainTop);
     ctx.clip();
-    const barW = isPixel ? Math.max(1, Math.floor(liveWidth / span)) : Math.max(1.2, liveWidth / span * 0.92);
+    const minuteSlotWidth = layout.plotW / minuteScaleSpan;
+    const barW = isPixel ? Math.max(1, Math.floor(minuteSlotWidth)) : Math.max(1.2, minuteSlotWidth * 0.92);
     parsed.forEach((pt, idx) => {
         const vx = slotToX(pt.slot);
         const vh = Math.max(1, Math.round((pt.vol / maxVol) * layout.volH));
@@ -1756,7 +1791,7 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
     } else {
         readoutHtml = "当前视野暂无成交数据";
     }
-    const historyStatus = historyWindow ? intradayHistoryStatus(view) : "";
+    const historyStatus = hasHistoryRegion ? intradayHistoryStatus(view) : "";
     if (historyStatus) {
         readoutHtml = `${historyStatus} · ${readoutHtml}`;
     }
@@ -1767,7 +1802,7 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
         (history.length ? "<span>历史日 K</span>" : "");
 
     const visibleDays = new Set(lastPt ? [data.trading_date] : []);
-    const markerOptions = historyWindow ? { ...opts, tradeMarkerWidthLimit: liveWidth } : opts;
+    const markerOptions = hasHistoryRegion ? { ...opts, tradeMarkerWidthLimit: liveWidth } : opts;
     const tradeHits = hasIntradayRegion ? drawTradeMarkers(ctx, data, liveLayout, markerOptions, group => {
         const slot = minuteToSlot(group.anchor);
         if (slot < start || slot > start + span) {
@@ -1785,8 +1820,10 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
         layout,
         ...intradayRegion,
         historyCount: history.length,
-        historyStart: historyWindow?.start,
-        historySpan: historyWindow?.span,
+        historyStart: hasHistoryRegion ? historyStart : undefined,
+        historySpan: hasHistoryRegion ? historyEnd - historyStart : undefined,
+        minuteScaleSpan,
+        historyScaleSpan,
         start,
         span,
         priceOffset,

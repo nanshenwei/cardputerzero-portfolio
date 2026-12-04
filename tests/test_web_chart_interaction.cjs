@@ -206,7 +206,9 @@ test("拖入分时左侧才加载日 K，压缩间距并跳过分时所属日", 
     assert.equal(requestCount, 1);
     assert.equal(view.meta.hasHistoryRegion, true);
     const openedRightSpan = view.meta.span;
-    assert.ok(Math.abs(openedRightSpan + view.meta.historySpan - zoomedSpan) < 1e-8);
+    assert.ok(openedRightSpan < zoomedSpan);
+    assert.equal(view.meta.minuteScaleSpan, zoomedSpan);
+    assert.equal(view.meta.historyScaleSpan, 240);
     completeRequest({ period: "1D", symbol: "sh600000", bars: sampledDailyBars() });
     await new Promise(setImmediate);
     assert.ok(view.meta.historyCount > 1);
@@ -220,9 +222,10 @@ test("拖入分时左侧才加载日 K，压缩间距并跳过分时所属日", 
     assert.match(view.meta.readoutHtml, /^09:30 /);
 
     const priorHistoryStart = view.meta.historyStart;
-    dragChart(view, 1800);
+    dragChart(view, 1800, 0, view.meta.junctionX + 20);
     assert.ok(view.meta.historyStart < priorHistoryStart);
-    assert.equal(view.meta.span, openedRightSpan);
+    assert.equal(view.meta.hasIntradayRegion, false);
+    assert.equal(view.meta.minuteScaleSpan, zoomedSpan);
     assert.equal(requestCount, 1);
     view.apply("reset");
     assert.equal(view.meta.historyCount, 0);
@@ -260,15 +263,15 @@ test("缩到窄窗仍能跨过分时空档，第一次拖动就显示历史日 K
     data.intraday_points.shift();
     view.redraw();
     zoomChart(view, -100, 180, 10);
-    assert.equal(view.meta.span, 10);
+    assert.equal(view.meta.minuteScaleSpan, 10);
 
     dragChart(view, 1100);
-    assert.equal(view.meta.span, 10);
+    assert.equal(view.meta.minuteScaleSpan, 10);
     dragChart(view, 4000);
     await new Promise(setImmediate);
     assert.equal(requestCount, 1);
     assert.ok(view.meta.historyCount > 0);
-    assert.equal(view.meta.span, 10);
+    assert.equal(view.meta.minuteScaleSpan, 10);
 });
 
 test("历史日 K 与分时各自使用价格轴，历史区的滚轮和纵向拖动不改变分时轴", async () => {
@@ -283,13 +286,13 @@ test("历史日 K 与分时各自使用价格轴，历史区的滚轮和纵向�
         assert.ok(view.meta.historyYMin < 29 && view.meta.historyYMax > 42);
 
         const historyX = (view.meta.layout.padLeft + view.meta.junctionX) / 2;
-        const daySpan = view.meta.span;
+        const daySpan = view.meta.minuteScaleSpan;
         const historySpan = view.meta.historySpan;
         dragChart(view, 0, 1500, historyX);
         assert.deepEqual([view.meta.yMin, view.meta.yMax], initialRange);
         sendChartEvent(view, "wheel", { clientX: historyX, clientY: 100, deltaY: -100, deltaX: 0, deltaMode: 0 });
         assert.ok(view.meta.historySpan < historySpan);
-        assert.equal(view.meta.span, daySpan);
+        assert.equal(view.meta.minuteScaleSpan, daySpan);
         assert.deepEqual([view.meta.yMin, view.meta.yMax], initialRange);
 
         sendChartEvent(view, "wheel", { clientX: 620, clientY: 100, deltaY: -100, deltaX: 0, deltaMode: 0 });
@@ -298,8 +301,10 @@ test("历史日 K 与分时各自使用价格轴，历史区的滚轮和纵向�
         const zoomedRange = [view.meta.yMin, view.meta.yMax];
 
         dragChart(view, 1800, 0, historyX);
+        assert.equal(view.meta.hasIntradayRegion, false);
+        dragChart(view, -1800, 0, historyX);
         assert.equal(view.meta.hasIntradayRegion, true);
-        assert.equal(view.meta.span, daySpan);
+        assert.equal(view.meta.minuteScaleSpan, daySpan);
         assert.deepEqual([view.meta.yMin, view.meta.yMax], zoomedRange);
     }
 });
@@ -365,6 +370,36 @@ test("分时图纵向拖到上下两端时停在边界，继续拖动也不会�
     assert.equal(view.meta.priceOffset, lowerOffset);
 });
 
+test("历史侧纯横向往返只临时限位分时价格轴，回程恢复原来的纵向位置", async () => {
+    const { view, data } = makeIntraday(async () => ({
+        period: "1D", symbol: data.symbol, bars: sampledDailyBars(),
+    }));
+    data.intraday_points = [
+        { minute: "09:30", price: 10 },
+        { minute: "10:00", price: 10 },
+        { minute: "11:30", price: 20 },
+        { minute: "15:00", price: 20 },
+    ];
+    view.redraw();
+    dragChart(view, 55);
+    await new Promise(setImmediate);
+    const junction = view.meta.junctionX;
+    dragChart(view, 0, 1500, junction + 80);
+    const preferredOffset = view.meta.priceOffset;
+    assert.ok(preferredOffset > 10);
+
+    const startX = junction - 15;
+    const endX = startX + view.meta.layout.plotW * 0.5;
+    const pointer = { pointerType: "mouse", button: 0, pointerId: 1, clientY: 100 };
+    sendChartEvent(view, "pointerdown", { ...pointer, clientX: startX });
+    sendChartEvent(view, "pointermove", { ...pointer, clientX: endX });
+    assert.ok(view.meta.priceOffset < preferredOffset);
+    sendChartEvent(view, "pointermove", { ...pointer, clientX: startX });
+    sendChartEvent(view, "pointerup", { ...pointer, clientX: startX });
+    assert.ok(Math.abs(view.meta.junctionX - junction) < 1e-8);
+    assert.equal(view.meta.priceOffset, preferredOffset);
+});
+
 test("拼接区的命中按分界归属，窄分时区的成交标记不能跨入历史区", async () => {
     const { view, data, context } = makeIntraday(async () => ({
         period: "1D", symbol: data.symbol, bars: sampledDailyBars(),
@@ -395,13 +430,13 @@ test("拼接区的命中按分界归属，窄分时区的成交标记不能跨�
     view.apply("reset");
     const labels = [];
     context.fillText = text => labels.push(text);
-    dragChart(view, plotWidth - 9, 0, mouseX);
+    dragChart(view, plotWidth - 6, 0, mouseX);
     assert.equal(view.meta.tradeHits.length, 1);
     assert.ok(view.meta.tradeHits[0].width < context.measureText("B↑").width);
     assert.ok(!labels.includes("B↑"));
 });
 
-test("拼接后两侧只拖动和缩放自己的时间轴，鼠标越过分界也不切换目标", async () => {
+test("拼接后各自缩放，任意一侧拖动时两侧数据与开盘分界平移相同距离", async () => {
     const { view, data } = makeIntraday(async () => ({
         period: "1D", symbol: data.symbol, bars: sampledDailyBars(),
     }));
@@ -410,25 +445,79 @@ test("拼接后两侧只拖动和缩放自己的时间轴，鼠标越过分界�
     const junction = view.meta.junctionX;
     const historyX = junction - 12;
     const intradayX = junction + 12;
-    const intradayWindow = [view.meta.start, view.meta.span];
-    const initialHistoryStart = view.meta.historyStart;
-    const initialHistorySpan = view.meta.historySpan;
+    const minuteScale = view.meta.minuteScaleSpan;
+    const historyScale = view.meta.historyScaleSpan;
+    const minutePositions = Array.from(view.meta.xs.slice(view.meta.historyCount));
 
     zoomChart(view, -100, 6, historyX);
-    assert.ok(view.meta.historySpan < initialHistorySpan);
-    dragChart(view, 80, 0, historyX);
-    assert.ok(view.meta.historyStart < initialHistoryStart);
-    assert.deepEqual([view.meta.start, view.meta.span], intradayWindow);
-    const historyWindow = [view.meta.historyStart, view.meta.historySpan];
+    assert.ok(view.meta.historyScaleSpan < historyScale);
+    assert.equal(view.meta.minuteScaleSpan, minuteScale);
+    assert.deepEqual(Array.from(view.meta.xs.slice(view.meta.historyCount)), minutePositions);
+    const zoomedHistoryScale = view.meta.historyScaleSpan;
     const historyPositions = Array.from(view.meta.xs.slice(0, view.meta.historyCount));
 
     zoomChart(view, 100, 4, intradayX);
-    assert.ok(view.meta.span > intradayWindow[1]);
-    dragChart(view, -80, 0, intradayX);
-    assert.ok(view.meta.start > 0);
-    assert.deepEqual([view.meta.historyStart, view.meta.historySpan], historyWindow);
+    assert.ok(view.meta.minuteScaleSpan > minuteScale);
+    assert.equal(view.meta.historyScaleSpan, zoomedHistoryScale);
     assert.deepEqual(Array.from(view.meta.xs.slice(0, view.meta.historyCount)), historyPositions);
     assert.equal(view.meta.junctionX, junction);
+
+    const zoomedMinuteScale = view.meta.minuteScaleSpan;
+    const anchorSlots = [-1.5, 0];
+    const getAnchorPositions = () => anchorSlots.map(slot => view.meta.xs[view.meta.slots.indexOf(slot)]);
+    const initialPositions = getAnchorPositions();
+    dragChart(view, 64, 0, intradayX);
+    assert.ok(Math.abs(view.meta.junctionX - junction - 64) < 1e-8);
+    for (const [index, anchorX] of getAnchorPositions().entries()) {
+        assert.ok(Math.abs(anchorX - initialPositions[index] - 64) < 1e-8);
+    }
+    dragChart(view, -64, 0, view.meta.junctionX - 12);
+    assert.ok(Math.abs(view.meta.junctionX - junction) < 1e-8);
+    for (const [index, anchorX] of getAnchorPositions().entries()) {
+        assert.ok(Math.abs(anchorX - initialPositions[index]) < 1e-8);
+    }
+    assert.equal(view.meta.minuteScaleSpan, zoomedMinuteScale);
+    assert.equal(view.meta.historyScaleSpan, zoomedHistoryScale);
+});
+
+test("从分时侧一次拖到纯历史再原路拖回，保留两侧的缩放比例", async () => {
+    const { view, data } = makeIntraday(async () => ({
+        period: "1D", symbol: data.symbol, bars: sampledDailyBars(),
+    }));
+    dragChart(view, 220);
+    await new Promise(setImmediate);
+    const startX = view.meta.junctionX + 20;
+    zoomChart(view, -100, 30, startX - 40);
+    const minuteScale = view.meta.minuteScaleSpan;
+    const historyScale = view.meta.historyScaleSpan;
+    const junction = view.meta.junctionX;
+    const pointer = { pointerType: "mouse", button: 0, pointerId: 1, clientY: 100 };
+    const movePointer = clientX => {
+        sendChartEvent(view, "pointermove", { ...pointer, clientX });
+    };
+
+    sendChartEvent(view, "pointerdown", { ...pointer, clientX: startX });
+    movePointer(startX + 200);
+    assert.ok(view.meta.junctionX > junction);
+    movePointer(startX + 700);
+    assert.equal(view.meta.hasIntradayRegion, false);
+    const firstOnlyHistory = view.meta.historyStart;
+    movePointer(startX + 950);
+    assert.ok(view.meta.historyStart < firstOnlyHistory);
+    movePointer(startX);
+    sendChartEvent(view, "pointerup", { ...pointer, clientX: startX });
+    assert.equal(view.meta.hasIntradayRegion, true);
+    assert.ok(Math.abs(view.meta.junctionX - junction) < 1e-8);
+    assert.equal(view.meta.minuteScaleSpan, minuteScale);
+    assert.equal(view.meta.historyScaleSpan, historyScale);
+
+    sendChartEvent(view, "pointerdown", { ...pointer, clientX: startX });
+    movePointer(startX - (junction - view.meta.layout.padLeft) - 45);
+    assert.equal(view.meta.hasHistoryRegion, false);
+    assert.ok(view.meta.start > 0);
+    movePointer(startX);
+    sendChartEvent(view, "pointerup", { ...pointer, clientX: startX });
+    assert.ok(Math.abs(view.meta.junctionX - junction) < 1e-8);
 });
 
 test("拖出历史后在同一次拖动中退回，迟到的日 K 不会重新打开左区", async () => {
@@ -449,7 +538,7 @@ test("拖出历史后在同一次拖动中退回，迟到的日 K 不会重新�
     assert.equal(view.meta.span, 240);
 });
 
-test("历史加载期间可先平移左区，返回后保留该位置及右区视野", async () => {
+test("历史加载期间可继续平移整条时间轴，返回后保留当前位置及缩放", async () => {
     let completeRequest;
     const { view, data } = makeIntraday(() => new Promise(resolve => {
         completeRequest = resolve;
@@ -459,9 +548,9 @@ test("历史加载期间可先平移左区，返回后保留该位置及右区�
     const initialHistoryStart = view.meta.historyStart;
     dragChart(view, 75, 0, junction - 12);
     assert.ok(view.meta.historyStart < initialHistoryStart);
-    const targetHistoryStart = view.meta.historyStart;
     zoomChart(view, -100, 5, junction + 30);
     dragChart(view, -65, 0, junction + 30);
+    const targetHistoryStart = view.meta.historyStart;
     const minuteWindow = [view.meta.start, view.meta.span];
 
     completeRequest({ period: "1D", symbol: data.symbol, bars: sampledDailyBars() });
@@ -471,6 +560,47 @@ test("历史加载期间可先平移左区，返回后保留该位置及右区�
     assert.deepEqual([view.meta.start, view.meta.span], minuteWindow);
 });
 
+test("历史返回后限位，同一手势反向时不会积累超出边界的位移", async () => {
+    let completeRequest;
+    const { view, data } = makeIntraday(() => new Promise(resolve => {
+        completeRequest = resolve;
+    }));
+    const plotWidth = view.meta.layout.plotW;
+    const startX = 100;
+    const pastLimit = startX + plotWidth * 3;
+    const pointer = { pointerType: "mouse", button: 0, pointerId: 1, clientY: 100 };
+    sendChartEvent(view, "pointerdown", { ...pointer, clientX: startX });
+    sendChartEvent(view, "pointermove", { ...pointer, clientX: pastLimit });
+    assert.equal(view.meta.hasIntradayRegion, false);
+
+    const bars = sampledDailyBars().filter(bar => bar.bar_time < data.trading_date).slice(-4);
+    completeRequest({ period: "1D", symbol: data.symbol, bars });
+    await new Promise(setImmediate);
+    assert.equal(view.meta.historyStart, -12);
+    assert.equal(view.meta.historyCount, 4);
+    assert.equal(view.meta.hasIntradayRegion, true);
+
+    const farther = pastLimit + 100;
+    sendChartEvent(view, "pointermove", { ...pointer, clientX: farther });
+    assert.equal(view.meta.historyStart, -12);
+    sendChartEvent(view, "pointermove", { ...pointer, clientX: farther - 10 });
+    assert.ok(view.meta.historyStart > -12);
+    sendChartEvent(view, "pointerup", { ...pointer, clientX: farther - 10 });
+
+    dragChart(view, 200, 0, view.meta.junctionX + 100);
+    assert.equal(view.meta.historyStart, -12);
+    const minutePositions = Array.from(view.meta.xs.slice(view.meta.historyCount));
+    const junction = view.meta.junctionX;
+    const historyScale = view.meta.historyScaleSpan;
+    zoomChart(view, 100, 5, junction - 8);
+    assert.equal(view.meta.historyScaleSpan, historyScale);
+    assert.equal(view.meta.junctionX, junction);
+    assert.deepEqual(Array.from(view.meta.xs.slice(view.meta.historyCount)), minutePositions);
+    dragChart(view, -75, 0, view.meta.junctionX - 8);
+    assert.equal(view.meta.hasHistoryRegion, false);
+    assert.ok(view.meta.start > 0);
+});
+
 test("纵向拖动的小幅横向抖动不会开窗，按住拖动时滚轮不会改动拖动基准", async () => {
     const { view, data } = makeIntraday(async () => ({
         period: "1D", symbol: data.symbol, bars: sampledDailyBars(),
@@ -478,24 +608,36 @@ test("纵向拖动的小幅横向抖动不会开窗，按住拖动时滚轮不�
     dragChart(view, 2, 100);
     assert.equal(view.meta.hasHistoryRegion, false);
     assert.ok(view.meta.priceOffset > 0);
+    const pointer = { pointerType: "mouse", button: 0, pointerId: 1, clientY: 100 };
+    sendChartEvent(view, "pointerdown", { ...pointer, clientX: 100 });
+    for (const clientX of [104, 108, 111]) {
+        sendChartEvent(view, "pointermove", { ...pointer, clientX });
+        assert.equal(view.meta.hasHistoryRegion, false);
+    }
+    sendChartEvent(view, "pointermove", { ...pointer, clientX: 113 });
+    assert.ok(Math.abs(view.meta.historyWidth - 1) < 1e-8);
+    sendChartEvent(view, "pointermove", { ...pointer, clientX: 100 });
+    sendChartEvent(view, "pointerup", { ...pointer, clientX: 100 });
+    assert.equal(view.meta.hasHistoryRegion, false);
+    assert.equal(view.meta.start, 0);
+
     dragChart(view, 150);
     await new Promise(setImmediate);
-    const historySpan = view.meta.historySpan;
+    const historyScale = view.meta.historyScaleSpan;
     const mouseX = view.meta.junctionX - 20;
-    const pointer = { pointerType: "mouse", button: 0, pointerId: 1, clientY: 100 };
     sendChartEvent(view, "pointerdown", { ...pointer, clientX: mouseX });
     zoomChart(view, 100, 8, mouseX);
-    assert.equal(view.meta.historySpan, historySpan);
+    assert.equal(view.meta.historyScaleSpan, historyScale);
     sendChartEvent(view, "pointermove", { ...pointer, clientX: mouseX - 80 });
     sendChartEvent(view, "pointerup", { ...pointer, clientX: mouseX - 80 });
     assert.ok(view.meta.historyStart + view.meta.historySpan <= 0);
-    zoomChart(view, 100, 8, mouseX);
-    assert.ok(view.meta.historySpan > historySpan);
+    zoomChart(view, 100, 8, view.meta.junctionX - 8);
+    assert.ok(view.meta.historyScaleSpan > historyScale);
 });
 
 test("窄分时窗的时间标签留在分界右侧并且互不重叠", () => {
     const { view, context } = makeIntraday(null, {}, 320);
-    dragChart(view, 350);
+    dragChart(view, view.meta.layout.plotW - 45);
     zoomChart(view, 100, 35, view.meta.junctionX + 12);
     const labels = [];
     context.fillText = (text, x) => {
