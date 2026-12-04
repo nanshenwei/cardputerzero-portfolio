@@ -304,7 +304,7 @@ function renderMonitorWall(fetchCharts) {
                 `<div class="tile-head">` +
                 `  <div class="tile-title-box">` +
                 `    <span id="${tileId}_name" class="tile-name">--</span>` +
-                `    <span class="tile-code">${escapeHtml(spec.symbol)}</span>` +
+                `    <span class="tile-code tile-symbol">${escapeHtml(spec.symbol)}</span>` +
                 `    <span id="${tileId}_val" class="tile-code"></span>` +
                 `  </div>` +
                 `  <div class="tile-price-box">` +

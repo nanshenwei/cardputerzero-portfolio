@@ -1327,9 +1327,18 @@ canvas.chart-canvas {
 }
 
 .tile-code {
-  font-size: 11px;
-  color: var(--muted);
-  font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--font-mono);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.tile-symbol {
+    flex-shrink: 0;
+    font-size: 13px;
+    line-height: 1;
 }
 
 .tile-price-box {
