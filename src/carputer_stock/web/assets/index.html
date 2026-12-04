@@ -342,7 +342,8 @@
 
         <!-- 自定义监控墙快速增删/批量导入条 -->
         <div id="monCustomBar" class="monitor-custom-bar" style="display:none;">
-          <input id="monAddCodesInput" placeholder="输入股票/ETF代码（空格或逗号分隔，如 600519 300750 510300）" style="min-width:290px;" onkeydown="if(event.key==='Enter')addCustomMonitorCodes()" />
+          <input id="monAddCodesInput" placeholder="输入股票/ETF代码（空格或逗号分隔，如 600519 300750 510300）"
+                 onkeydown="if(event.key==='Enter')addCustomMonitorCodes()" />
           <button class="primary" type="button" onclick="addCustomMonitorCodes()">+ 添加至监控墙</button>
           <span class="muted">|</span>
           <button class="ghost xs" type="button" onclick="importPositionsToCustomWall()">导入当前持仓</button>

@@ -174,6 +174,8 @@ function drawTradeMarkers(ctx, data, layout, options, locate, visibleDays) {
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     const summaries = new Map();
+    const markerHeight = Math.min(12, layout.mainH);
+    const halfMarkerHeight = markerHeight / 2;
     for (const group of data.trade_markers || []) {
         if (!group.fills?.length) {
             continue;
@@ -182,7 +184,7 @@ function drawTradeMarkers(ctx, data, layout, options, locate, visibleDays) {
         const color = buy ? palette.up : palette.down;
         if (!group.anchor) {
             const day = group.fills[0].day;
-            if (visibleDays.has(day)) {
+            if (layout.showTradeSummary !== false && visibleDays.has(day)) {
                 if (!summaries.has(day)) {
                     summaries.set(day, []);
                 }
@@ -198,15 +200,15 @@ function drawTradeMarkers(ctx, data, layout, options, locate, visibleDays) {
         const width = Math.min(markerWidthLimit, point.edge ? 24 : 14, Math.max(minMarkerWidth, point.spacing));
         const x = Math.min(layout.padLeft + layout.plotW - width / 2, Math.max(layout.padLeft + width / 2, point.x));
         const labelY = point.y + (buy ? 9 : -9);
-        const y = Math.max(layout.mainTop + 6, Math.min(layout.mainBottom - 6, labelY));
+        const y = Math.max(layout.mainTop + halfMarkerHeight, Math.min(layout.mainBottom - halfMarkerHeight, labelY));
         ctx.fillStyle = color;
-        ctx.fillRect(x - width / 2, y - 6, width, 12);
+        ctx.fillRect(x - width / 2, y - halfMarkerHeight, width, markerHeight);
         const glyphFits = markerWidthLimit === Infinity || ctx.measureText(glyph).width <= width;
-        if (width >= 8 && glyphFits) {
+        if (width >= 8 && markerHeight >= 10 && glyphFits) {
             ctx.fillStyle = palette.bg;
             ctx.fillText(glyph, x, y);
         }
-        hits.push({ x, y, width, height: 12, groups: [group] });
+        hits.push({ x, y, width, height: markerHeight, groups: [group] });
     }
     if (summaries.size) {
         const groups = Array.from(summaries.values()).flat();
@@ -994,47 +996,47 @@ function drawPixelPolyline(ctx, coords, color, pxSize) {
 }
 
 function drawRightPricePill(ctx, x, y, width, maxH, text, bgColor, textColor, isPixel) {
-  const h = 15;
-  const top = Math.max(2, Math.min(maxH - h - 2, Math.round(y - h / 2)));
-  const rx = Math.round(x);
-  ctx.save();
-  if (isPixel) {
-    ctx.fillStyle = "#000000";
-    ctx.fillRect(rx + 2, top + 2, width, h);
-  }
-  ctx.fillStyle = bgColor;
-  ctx.fillRect(rx, top, width, h);
-  ctx.fillStyle = textColor || "#ffffff";
-  ctx.font = isPixel
-    ? '10px "FusionPixel10", ui-monospace, monospace'
-    : "bold 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-  ctx.textAlign = "right";
-  ctx.textBaseline = "middle";
-  ctx.fillText(text, rx + width - 3, top + h / 2 + 0.5);
-  ctx.restore();
+    const h = Math.min(15, maxH - 4);
+    const top = Math.max(2, Math.min(maxH - h - 2, Math.round(y - h / 2)));
+    const rx = Math.round(x);
+    ctx.save();
+    if (isPixel) {
+        ctx.fillStyle = "#000000";
+        ctx.fillRect(rx + 2, top + 2, width, h);
+    }
+    ctx.fillStyle = bgColor;
+    ctx.fillRect(rx, top, width, h);
+    ctx.fillStyle = textColor || "#ffffff";
+    ctx.font = isPixel
+        ? '10px "FusionPixel10", ui-monospace, monospace'
+        : "bold 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, rx + width - 3, top + h / 2 + 0.5);
+    ctx.restore();
 }
 
 function drawLeftAxisPill(ctx, x, y, maxH, text, bgColor, textColor, isPixel) {
-  const h = 15;
-  const top = Math.max(2, Math.min(maxH - h - 2, Math.round(y - h / 2)));
-  const rx = Math.round(x);
-  ctx.save();
-  ctx.font = isPixel
-    ? '10px "FusionPixel10", ui-monospace, monospace'
-    : "bold 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-  const measured = ctx.measureText(text).width || text.length * 6.5;
-  const width = Math.max(46, Math.ceil(measured) + 8);
-  if (isPixel) {
-    ctx.fillStyle = "#000000";
-    ctx.fillRect(rx + 2, top + 2, width, h);
-  }
-  ctx.fillStyle = bgColor;
-  ctx.fillRect(rx, top, width, h);
-  ctx.fillStyle = textColor || "#062236";
-  ctx.textAlign = "left";
-  ctx.textBaseline = "middle";
-  ctx.fillText(text, rx + 4, top + h / 2 + 0.5);
-  ctx.restore();
+    const h = Math.min(15, maxH - 4);
+    const top = Math.max(2, Math.min(maxH - h - 2, Math.round(y - h / 2)));
+    const rx = Math.round(x);
+    ctx.save();
+    ctx.font = isPixel
+        ? '10px "FusionPixel10", ui-monospace, monospace'
+        : "bold 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    const measured = ctx.measureText(text).width || text.length * 6.5;
+    const width = Math.max(46, Math.ceil(measured) + 8);
+    if (isPixel) {
+        ctx.fillStyle = "#000000";
+        ctx.fillRect(rx + 2, top + 2, width, h);
+    }
+    ctx.fillStyle = bgColor;
+    ctx.fillRect(rx, top, width, h);
+    ctx.fillStyle = textColor || "#062236";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, rx + 4, top + h / 2 + 0.5);
+    ctx.restore();
 }
 
 /** 绘制表格行内嵌 96x26 迷你当日分时曲线（Sparkline）。 */
@@ -1191,6 +1193,9 @@ function drawChartCost(ctx, data, opts, layout, yMin, yMax, priceToY, decimals) 
         const right = layout.padLeft + layout.plotW;
         drawDashedLine(ctx, layout.padLeft, lineY, right, lineY, color, [5, 3], opts.isPixelTheme);
     }
+    if (layout.mainH < 15) {
+        return label;
+    }
     const left = layout.padLeft + 4;
     const top = Math.max(layout.mainTop + 1, Math.min(layout.mainBottom - 15, lineY - 15));
     ctx.fillStyle = "#060910";
@@ -1297,7 +1302,8 @@ function drawIntradayHistory(ctx, history, layout, opts, junctionX, slotToX, axi
         }
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
-        for (const price of levels) {
+        const labelPrices = layout.showPriceScale === false ? [] : levels;
+        for (const price of labelPrices) {
             const label = price.toFixed(decimals);
             const labelWidth = ctx.measureText(label).width + 6;
             if (width >= labelWidth + 8) {
@@ -1313,6 +1319,9 @@ function drawIntradayHistory(ctx, history, layout, opts, junctionX, slotToX, axi
 
     if (junctionX < layout.padLeft + layout.plotW) {
         drawDashedLine(ctx, junctionX, layout.mainTop, junctionX, layout.volBottom, "#64748b", [3, 3], isPixel);
+    }
+    if (layout.showTimeScale === false) {
+        return;
     }
     ctx.fillStyle = "#7c8fa8";
     ctx.textAlign = "center";
@@ -1381,6 +1390,9 @@ function drawIntradayTimeAxis(ctx, layout, view, slotToX, { compact, isPixelThem
         if (index > 0 && index < timeMarks.length - 1) {
             const lineColor = mark.slot === 120 ? "#334155" : "#1c283d";
             drawDashedLine(ctx, x, layout.mainTop, x, layout.volBottom, lineColor, [2, 3], isPixel);
+        }
+        if (layout.showTimeScale === false) {
+            continue;
         }
         const alignment = index === 0 ? "left" : index === timeMarks.length - 1 ? "right" : "center";
         ctx.fillStyle = "#7c8fa8";
@@ -1514,6 +1526,9 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
         for (const level of gridLevels) {
             const y = priceToY(level.p);
             drawDashedLine(ctx, liveLeft, y, plotRight, y, level.color, [2, 3], isPixel);
+            if (layout.showPriceScale === false) {
+                continue;
+            }
             ctx.fillStyle = level.pctColor;
             ctx.textAlign = "right";
             ctx.textBaseline = "middle";
@@ -1872,6 +1887,9 @@ function drawKlineCanvas(ctx, data, layout, opts) {
     for (const price of [yMax, midPrice, yMin]) {
         const y = priceToY(price);
         drawDashedLine(ctx, layout.padLeft, y, layout.padLeft + layout.plotW, y, "#1c283d", [2, 3], isPixel);
+        if (layout.showPriceScale === false) {
+            continue;
+        }
         ctx.fillStyle = "#8ea0b8";
         ctx.textAlign = "right";
         ctx.textBaseline = "middle";
@@ -1893,7 +1911,8 @@ function drawKlineCanvas(ctx, data, layout, opts) {
     const tickIndices = compact
         ? [...new Set([0, count - 1])]
         : [...new Set([0, Math.floor(count / 3), Math.floor((count * 2) / 3), count - 1])];
-    tickIndices.forEach((ti) => {
+    const visibleTicks = layout.showTimeScale === false ? [] : tickIndices;
+    visibleTicks.forEach((ti) => {
         const tx = barCenterX(ti);
         const rawTime = String(bars[ti].time || "");
         const shortLabel = rawTime.length > 10 ? rawTime.slice(5, 16) : rawTime.slice(2);
@@ -2093,14 +2112,18 @@ function drawChartCanvas(canvas, data, opts) {
     if (!canvas || !data) {
         return null;
     }
+
+    const compact = Boolean(opts?.compact);
+    const minHeight = compact ? 16 : 40;
     const rect = canvas.getBoundingClientRect();
-    if (rect.width < 40 || rect.height < 40) {
+    if (rect.width < 40 || rect.height < minHeight) {
         return null;
     }
     const isPixel = Boolean(opts && opts.isPixelTheme);
     const dpr = isPixel ? 1 : Math.max(1, Math.min(window.devicePixelRatio || 1, 3));
     const cssW = Math.floor(rect.width);
     const cssH = Math.floor(rect.height);
+    const showTimeScale = !compact || cssH >= 40;
     if (canvas.width !== Math.floor(cssW * dpr) || canvas.height !== Math.floor(cssH * dpr)) {
         canvas.width = Math.floor(cssW * dpr);
         canvas.height = Math.floor(cssH * dpr);
@@ -2124,7 +2147,6 @@ function drawChartCanvas(canvas, data, opts) {
         }
     }
 
-    const compact = Boolean(opts && opts.compact);
     const layout = {
         w: cssW,
         h: cssH,
@@ -2132,18 +2154,34 @@ function drawChartCanvas(canvas, data, opts) {
         padRight: compact ? 52 : 62,
         padTop: compact ? 8 : 12,
         padBottom: compact ? 18 : 22,
+        showTimeScale,
     };
+    // 极矮的卡片让时间标签腾出空间，给主图和成交量区保留绘制高度。
+    if (!showTimeScale) {
+        layout.padTop = 3;
+        layout.padBottom = 3;
+    } else if (compact && cssH < 76) {
+        layout.padTop = 5;
+        layout.padBottom = 14;
+    }
     layout.plotW = Math.max(36, cssW - layout.padLeft - layout.padRight);
-    if (!opts?.privacyMode && data.trade_markers?.some(group => !group.anchor)) {
+    layout.showTradeSummary = !compact || cssH >= 56;
+    const hasTradeSummary = !opts?.privacyMode && data.trade_markers?.some(group => !group.anchor);
+    if (layout.showTradeSummary && hasTradeSummary) {
         layout.padTop += 18;
     }
-    const totalPlotH = Math.max(50, cssH - layout.padTop - layout.padBottom);
+
+    const availablePlotH = cssH - layout.padTop - layout.padBottom;
+    const totalPlotH = compact ? availablePlotH : Math.max(50, availablePlotH);
+    const volumeGap = compact ? Math.min(7, Math.floor(totalPlotH / 12)) : 10;
     layout.mainTop = layout.padTop;
     layout.mainH = Math.floor(totalPlotH * 0.73);
     layout.mainBottom = layout.mainTop + layout.mainH;
-    layout.volTop = layout.mainBottom + (compact ? 7 : 10);
+    layout.volTop = layout.mainBottom + volumeGap;
     layout.volBottom = layout.padTop + totalPlotH;
-    layout.volH = Math.max(14, layout.volBottom - layout.volTop);
+    const availableVolumeH = layout.volBottom - layout.volTop;
+    layout.volH = compact ? availableVolumeH : Math.max(14, availableVolumeH);
+    layout.showPriceScale = !compact || layout.mainH >= 26;
 
     if (data.period === "intraday") {
         return drawIntradayCanvas(ctx, data, layout, opts);

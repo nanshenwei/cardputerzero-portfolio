@@ -145,6 +145,44 @@ function sampledDailyBars() {
     }));
 }
 
+test("紧凑监控图缩短时始终为主图和成交量留空间，极矮时让出时间标签", () => {
+    const { view, data } = makeIntraday(undefined, { compact: true });
+    const fills = [{ day: data.trading_date, price: 10, quantity: 100 }];
+    const dailySummary = { side: "BUY", fills };
+    const intraday = {
+        ...data,
+        trade_markers: [{ side: "SELL", anchor: "10:30", average_price: 10, fills }, dailySummary],
+    };
+    const daily = {
+        ...data,
+        period: "day",
+        bars: sampledDailyBars(),
+        trade_markers: [{ side: "SELL", anchor: data.trading_date, fills }, dailySummary],
+    };
+    const options = { isPixelTheme: true, compact: true };
+
+    for (const height of [16, 24, 38, 55, 76, 128]) {
+        view.canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 320, height });
+        for (const [payload, mode] of [[intraday, "intraday"], [daily, "kline"]]) {
+            const result = view.draw(payload, options);
+            assert.equal(result.mode, mode);
+            assert.equal(result.layout.h, height);
+            assert.ok(result.layout.mainH > 0);
+            assert.ok(result.layout.mainBottom <= result.layout.volTop);
+            assert.ok(result.layout.volH > 0);
+            const showTimeScale = height >= 40;
+            assert.equal(result.layout.showTimeScale, showTimeScale);
+            const timePadding = showTimeScale ? 14 : 3;
+            assert.ok(result.layout.volBottom + timePadding <= height);
+
+            const anchoredMarker = result.tradeHits.find(hit => hit.groups[0].anchor);
+            assert.ok(anchoredMarker.y - anchoredMarker.height / 2 >= result.layout.mainTop);
+            assert.ok(anchoredMarker.y + anchoredMarker.height / 2 <= result.layout.mainBottom);
+            assert.equal(result.tradeHits.some(hit => hit.groups.includes(dailySummary)), height >= 56);
+        }
+    }
+});
+
 test("拖入分时左侧才加载日 K，压缩间距并跳过分时所属日", async () => {
     let requestCount = 0;
     let completeRequest;

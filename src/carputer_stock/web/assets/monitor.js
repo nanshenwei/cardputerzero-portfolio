@@ -565,6 +565,13 @@ function bindMonitorTileDrag(grid) {
     grid.addEventListener("lostpointercapture", cancelPointer);
     window.addEventListener("resize", cancel);
     window.addEventListener("blur", cancel);
+    const observeGridSize = new ResizeObserver(() => {
+        cancel();
+        if (activeWorkspace === "monitor") {
+            redrawAllMonitorTiles();
+        }
+    });
+    observeGridSize.observe(grid);
     const workspace = grid.closest(".workspace");
     if (workspace) {
         const workspaceObserver = new MutationObserver(() => {

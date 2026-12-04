@@ -1073,9 +1073,6 @@ function initGlobalInteractions() {
     if (modalChartState.open && modalChartState.data) {
       drawModalChart();
     }
-    if (activeWorkspace === "monitor") {
-      redrawAllMonitorTiles();
-    }
   });
 
   document.addEventListener("keydown", (ev) => {
