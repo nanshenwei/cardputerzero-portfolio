@@ -76,28 +76,36 @@ async function persistMonitorConfig(patchObj, statusText) {
   }
 }
 
+/** 行情轮询中复用未变化的原生 option，避免关闭用户正在展开的下拉框。 */
 function populateMonitorGroupSelects() {
-  const groups = (latestSnapshot && latestSnapshot.watchlist_groups) || [];
-  const targets = ["monWatchlistGroup", "monImportGroupSelect"];
-  const preset = getActiveMonitorPreset();
-  targets.forEach((id) => {
-    const sel = document.getElementById(id);
-    if (!sel) {
-      return;
+    const groups = latestSnapshot?.watchlist_groups || [];
+    const choices = groups.map(group => ({
+        value: group.group_id,
+        label: `${group.name} (${(group.items || []).length})`,
+    }));
+    const preset = getActiveMonitorPreset();
+
+    for (const id of ["monWatchlistGroup", "monImportGroupSelect"]) {
+        const select = document.getElementById(id);
+        if (!select) {
+            continue;
+        }
+        const requestedValue = id === "monWatchlistGroup" && preset ? preset.watchlist_group_id : select.value;
+        const selectedValue = choices.some(choice => choice.value === requestedValue)
+            ? requestedValue
+            : choices[0]?.value ?? "";
+        const optionsMatch = select.options.length === choices.length && choices.every((choice, index) => (
+            select.options[index].value === choice.value && select.options[index].textContent === choice.label
+        ));
+
+        if (!optionsMatch) {
+            const options = choices.map(choice => new Option(choice.label, choice.value));
+            select.replaceChildren(...options);
+        }
+        if (select.value !== selectedValue) {
+            select.value = selectedValue;
+        }
     }
-    const prevVal =
-      id === "monWatchlistGroup" && preset ? preset.watchlist_group_id : sel.value;
-    sel.innerHTML = "";
-    groups.forEach((g) => {
-      const opt = document.createElement("option");
-      opt.value = g.group_id;
-      opt.textContent = `${g.name} (${(g.items || []).length})`;
-      if (g.group_id === prevVal) {
-        opt.selected = true;
-      }
-      sel.appendChild(opt);
-    });
-  });
 }
 
 function syncMonitorToolbar() {
@@ -128,9 +136,6 @@ function syncMonitorToolbar() {
   const grpEl = document.getElementById("monWatchlistGroup");
   if (grpEl) {
     grpEl.style.display = preset.source_mode === "watchlist_group" ? "inline-block" : "none";
-    if (preset.watchlist_group_id) {
-      grpEl.value = preset.watchlist_group_id;
-    }
   }
   const customBar = document.getElementById("monCustomBar");
   if (customBar) {

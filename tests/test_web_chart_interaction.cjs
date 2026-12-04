@@ -1,4 +1,4 @@
-// Web 图表引擎的状态与输入回归；使用 Node 内置测试器，无浏览器或网络依赖。
+// Web 图表和监控墙交互回归；使用 Node 内置测试器，无浏览器或网络依赖。
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const path = require("node:path");
@@ -473,4 +473,69 @@ test("窄分时窗的时间标签留在分界右侧并且互不重叠", () => {
         assert.ok(label.x + label.width <= plotRight);
         previousRight = label.x + label.width;
     }
+});
+
+test("行情轮询不重建未改变的分组下拉选项，分组更新时保留有效选择", () => {
+    const monitorSource = readFileSync(path.join(__dirname, "../src/carputer_stock/web/assets/monitor.js"), "utf8");
+    const createSelect = () => ({
+        options: [],
+        selectedValue: "",
+        valueWrites: 0,
+        get value() {
+            return this.selectedValue;
+        },
+        set value(value) {
+            this.selectedValue = value;
+            this.valueWrites += 1;
+        },
+        replaceChildren(...options) {
+            this.options = options;
+            this.selectedValue = options[0]?.value ?? "";
+        },
+    });
+    const groupSelect = createSelect();
+    const importSelect = createSelect();
+    const selects = { monWatchlistGroup: groupSelect, monImportGroupSelect: importSelect };
+    const groups = [
+        { group_id: "first", name: "自选一", items: ["sh600000"] },
+        { group_id: "second", name: "自选二", items: [] },
+    ];
+    const context = {
+        document: { getElementById: id => selects[id] },
+        Option: class {
+            constructor(label, value) {
+                this.textContent = label;
+                this.value = value;
+            }
+        },
+        latestSnapshot: { watchlist_groups: groups },
+    };
+    const { populateMonitorGroupSelects, monitorState } = vm.runInNewContext(
+        monitorSource + "\n({ populateMonitorGroupSelects, monitorState });", context,
+    );
+    monitorState.config.presets = [{ watchlist_group_id: "second" }];
+    populateMonitorGroupSelects();
+    assert.equal(groupSelect.value, "second");
+    importSelect.value = "second";
+    const previousGroupOptions = groupSelect.options;
+    const previousImportOptions = importSelect.options;
+    const previousValueWrites = [groupSelect.valueWrites, importSelect.valueWrites];
+
+    context.latestSnapshot = { watchlist_groups: groups.map(group => ({ ...group })) };
+    populateMonitorGroupSelects();
+    assert.equal(groupSelect.options, previousGroupOptions);
+    assert.equal(importSelect.options, previousImportOptions);
+    assert.equal(importSelect.value, "second");
+    assert.deepEqual([groupSelect.valueWrites, importSelect.valueWrites], previousValueWrites);
+
+    context.latestSnapshot.watchlist_groups[1].items = ["sh600519"];
+    populateMonitorGroupSelects();
+    assert.equal(groupSelect.options[1].textContent, "自选二 (1)");
+    assert.equal(groupSelect.value, "second");
+    assert.equal(importSelect.value, "second");
+
+    context.latestSnapshot.watchlist_groups.pop();
+    populateMonitorGroupSelects();
+    assert.equal(groupSelect.value, "first");
+    assert.equal(importSelect.value, "first");
 });
