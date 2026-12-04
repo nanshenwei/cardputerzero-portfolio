@@ -10,6 +10,7 @@ let wlSort = { key: "change_percent", type: "num", dir: -1 };
 let clearedSort = { key: "last_sell_date", type: "text", dir: -1 };
 
 const CHART_PREFS_STORAGE_KEY = "carputerStock.chartViewPrefs";
+const SIDEBAR_COLLAPSED_STORAGE_KEY = "carputerStock.sidebarCollapsed";
 // 每个入口独立保存显示偏好，首次升级从原来共用的字段继承初始值。
 const chartViewPrefs = (() => {
     let saved;
@@ -249,20 +250,42 @@ function toggleWebTheme() {
   persistMonitorConfig({ web_theme: nextTheme }, `界面风格已切换为${nextTheme === "pixel" ? "像素终端风" : "专业暗色终端风"}`);
 }
 
+function setSidebarCollapsed(isCollapsed) {
+    const shell = document.getElementById("appShell");
+    const button = document.getElementById("sidebarToggle");
+    const actionLabel = isCollapsed ? "展开侧栏" : "收起侧栏";
+
+    shell.classList.toggle("nav-collapsed", isCollapsed);
+    button.setAttribute("aria-expanded", String(!isCollapsed));
+    button.setAttribute("aria-label", actionLabel);
+    button.querySelector(".nav-text").textContent = actionLabel;
+    button.title = actionLabel;
+}
+
+/** 读取当前浏览器的显示偏好，存储受限时使用页面默认的展开布局。 */
+function restoreSidebarCollapse() {
+    let isCollapsed;
+    try {
+        isCollapsed = window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "true";
+    } catch {
+        return;
+    }
+    setSidebarCollapsed(isCollapsed);
+}
+
+/** 切换侧栏宽度并保存偏好，存储失败时保留当前页面的切换结果。 */
 function toggleSidebarCollapse() {
-  const shell = document.getElementById("appShell");
-  if (!shell) {
-    return;
-  }
-  shell.classList.toggle("nav-collapsed");
-  setTimeout(() => {
-    if (activeWorkspace === "monitor") {
-      redrawAllMonitorTiles();
+    const shell = document.getElementById("appShell");
+    const isCollapsed = !shell.classList.contains("nav-collapsed");
+    setSidebarCollapsed(isCollapsed);
+
+    try {
+        window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, String(isCollapsed));
+    } catch {
+        // 存储权限由浏览器控制，侧栏仍可在当前页面切换。
     }
-    if (inspectorState.data) {
-      drawInspectorChart();
-    }
-  }, 180);
+
+    requestAnimationFrame(redrawActiveCharts);
 }
 
 function togglePrivacy() {
@@ -328,7 +351,7 @@ function switchWorkspace(wsName) {
   document.querySelectorAll(".workspace").forEach((el) => {
     el.classList.toggle("active", el.id === `ws-${wsName}`);
   });
-  document.querySelectorAll(".nav-item").forEach((btn) => {
+  document.querySelectorAll(".nav-item[data-ws]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.ws === wsName);
   });
 
@@ -1099,6 +1122,7 @@ function initGlobalInteractions() {
 }
 
 // 启动初始化
+restoreSidebarCollapse();
 syncChartViewControls();
 initOcrPasteAndDrop();
 initGlobalInteractions();

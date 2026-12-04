@@ -10,7 +10,6 @@
   <!-- 顶部固定持仓资金 HUD 栏（全工作区常驻实时更新） -->
   <header class="hud-bar">
     <div class="hud-brand-group">
-      <button class="hud-collapse-btn" type="button" title="折叠/展开侧栏" onclick="toggleSidebarCollapse()">☰</button>
       <span class="brand-logo"><span id="linkLed" class="link-led is-idle" title="正在连接行情服务..." aria-label="服务器通信状态"></span>CZ Portfolio</span>
       <span id="sessionBadge" class="badge">加载中</span>
       <span id="healthBadge" class="badge">-</span>
@@ -71,23 +70,36 @@
 
   <div id="appShell" class="app-shell">
     <!-- 左侧常驻工作区导航栏 -->
-    <aside class="app-sidebar">
-      <button class="nav-item active" data-ws="dashboard" type="button" onclick="switchWorkspace('dashboard')">
+    <nav id="workspaceNav" class="app-sidebar" aria-label="工作区导航">
+      <button id="sidebarToggle" class="nav-item sidebar-toggle" type="button" aria-controls="workspaceNav"
+              aria-expanded="true" aria-label="收起侧栏" title="收起侧栏" onclick="toggleSidebarCollapse()">
+        <span class="nav-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M2.75 3.75h10.5v8.5H2.75zM6.25 3.75v8.5M10.75 6 8.75 8l2 2" />
+          </svg>
+        </span>
+        <span class="nav-text">收起侧栏</span>
+      </button>
+      <button class="nav-item active" data-ws="dashboard" type="button" title="总览看板"
+              onclick="switchWorkspace('dashboard')">
         <span class="nav-icon"><svg viewBox="0 0 12 12" width="14" height="14" shape-rendering="crispEdges" fill="currentColor"><rect x="1" y="1" width="4" height="4"/><rect x="7" y="1" width="4" height="6"/><rect x="1" y="7" width="4" height="4"/><rect x="7" y="9" width="4" height="2"/></svg></span><span class="nav-text">总览看板</span>
       </button>
-      <button class="nav-item" data-ws="monitor" type="button" onclick="switchWorkspace('monitor')">
+      <button class="nav-item" data-ws="monitor" type="button" title="实时监控墙"
+              onclick="switchWorkspace('monitor')">
         <span class="nav-icon"><svg viewBox="0 0 12 12" width="14" height="14" shape-rendering="crispEdges" fill="currentColor"><rect x="1" y="1" width="4" height="4"/><rect x="7" y="1" width="4" height="4"/><rect x="1" y="7" width="4" height="4"/><rect x="7" y="7" width="4" height="4"/></svg></span><span class="nav-text">实时监控墙</span>
       </button>
-      <button class="nav-item" data-ws="watchlist" type="button" onclick="switchWorkspace('watchlist')">
+      <button class="nav-item" data-ws="watchlist" type="button" title="自选股分组"
+              onclick="switchWorkspace('watchlist')">
         <span class="nav-icon"><svg viewBox="0 0 12 12" width="14" height="14" shape-rendering="crispEdges" fill="currentColor"><rect x="5" y="1" width="2" height="2"/><rect x="4" y="3" width="4" height="2"/><rect x="1" y="5" width="10" height="2"/><rect x="3" y="7" width="6" height="2"/><rect x="2" y="9" width="3" height="2"/><rect x="7" y="9" width="3" height="2"/></svg></span><span class="nav-text">自选股分组</span>
       </button>
-      <button class="nav-item" data-ws="trade" type="button" onclick="switchWorkspace('trade')">
+      <button class="nav-item" data-ws="trade" type="button" title="交易与流水"
+              onclick="switchWorkspace('trade')">
         <span class="nav-icon"><svg viewBox="0 0 12 12" width="14" height="14" shape-rendering="crispEdges" fill="currentColor"><rect x="1" y="3" width="8" height="2"/><rect x="7" y="1" width="2" height="2"/><rect x="9" y="3" width="2" height="2"/><rect x="7" y="5" width="2" height="1"/><rect x="3" y="7" width="8" height="2"/><rect x="3" y="6" width="2" height="1"/><rect x="1" y="7" width="2" height="2"/><rect x="3" y="9" width="2" height="2"/></svg></span><span class="nav-text">交易与流水</span>
       </button>
-      <button class="nav-item" data-ws="import" type="button" onclick="switchWorkspace('import')">
+      <button class="nav-item" data-ws="import" type="button" title="AI 识图导表" onclick="switchWorkspace('import')">
         <span class="nav-icon"><svg viewBox="0 0 12 12" width="14" height="14" shape-rendering="crispEdges" fill="currentColor"><rect x="5" y="1" width="2" height="7"/><rect x="3" y="3" width="2" height="2"/><rect x="7" y="3" width="2" height="2"/><rect x="1" y="9" width="10" height="2"/></svg></span><span class="nav-text">AI 识图导表</span>
       </button>
-      <button class="nav-item" data-ws="settings" type="button" onclick="switchWorkspace('settings')">
+      <button class="nav-item" data-ws="settings" type="button" title="系统与设置" onclick="switchWorkspace('settings')">
         <span class="nav-icon"><svg viewBox="0 0 12 12" width="14" height="14" shape-rendering="crispEdges" fill="currentColor"><rect x="5" y="1" width="2" height="2"/><rect x="5" y="9" width="2" height="2"/><rect x="1" y="5" width="2" height="2"/><rect x="9" y="5" width="2" height="2"/><rect x="3" y="3" width="6" height="6"/><rect x="5" y="5" width="2" height="2" fill="var(--bg-elev)"/></svg></span><span class="nav-text">系统与设置</span>
       </button>
 
@@ -96,7 +108,7 @@
         F 监控墙全屏沉浸<br />
         ESC 关闭大图弹窗
       </div>
-    </aside>
+    </nav>
 
     <!-- 主内容区（全宽自适应 16:9 / 21:9） -->
     <main class="app-main">
