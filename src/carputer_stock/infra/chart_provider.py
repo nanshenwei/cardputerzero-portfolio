@@ -28,6 +28,7 @@ _USER_AGENT = (
 )
 _AVG_PREC = Decimal("0.0001")
 _SHARES_PER_LOT = Decimal("100")
+_VWAP_SCALE_TOLERANCE = Decimal("5")
 
 # ifzq.gtimg.cn 优先，web.ifzq.gtimg.cn 作同协议备机（规避单节点 501 限流）
 _TENCENT_MINUTE_URLS = (
@@ -242,6 +243,8 @@ class TencentChartProvider(ChartProvider):
 
         说明：腾讯返回点格式为 'HHMM price cum_vol cum_amount'，且可能附带 15:05–15:30
         盘后定价交易点；本函数严格保留 09:30–11:30 与 13:00–15:00 常规时段点。
+        不同标的的累计量可能以股或手表示，整段采用同一单位计算均价。
+        无有效样本或同票时沿用按手处理，缺少累计量或成交额的分钟使用成交价。
         """
         data_root = payload.get("data")
         if not isinstance(data_root, dict):
@@ -261,8 +264,12 @@ class TencentChartProvider(ChartProvider):
             raise ValueError(f"腾讯分时序列非法: {symbol}")
 
         prev_close = self._extract_prev_close_from_qt(sym_node, symbol)
-        points_by_minute: dict[str, IntradayPoint] = {}
-        last_cum_volume = ZERO
+        rows: list[tuple[str, Decimal, Decimal, Decimal]] = []
+        shares_samples = 0
+        lots_samples = 0
+        min_price_ratio = Decimal(1) / _VWAP_SCALE_TOLERANCE
+        min_lots_ratio = _SHARES_PER_LOT / _VWAP_SCALE_TOLERANCE
+        max_lots_ratio = _SHARES_PER_LOT * _VWAP_SCALE_TOLERANCE
 
         for raw_entry in raw_lines:
             if not isinstance(raw_entry, str):
@@ -282,13 +289,26 @@ class TencentChartProvider(ChartProvider):
 
             cum_vol = _parse_non_negative_decimal(parts[2])
             cum_amount = _parse_non_negative_decimal(parts[3]) if len(parts) >= 4 else ZERO
+            rows.append((hhmm, price, cum_vol, cum_amount))
 
+            if cum_vol > ZERO and cum_amount > ZERO:
+                ratio = cum_amount / (cum_vol * price)
+                if min_price_ratio <= ratio <= _VWAP_SCALE_TOLERANCE:
+                    shares_samples += 1
+                elif min_lots_ratio <= ratio <= max_lots_ratio:
+                    lots_samples += 1
+
+        # 多个有效分钟投票，缺失成交额或离群值不决定单位。
+        shares_per_unit = Decimal(1) if shares_samples > lots_samples else _SHARES_PER_LOT
+        points_by_minute: dict[str, IntradayPoint] = {}
+        last_cum_volume = ZERO
+        for hhmm, price, cum_vol, cum_amount in rows:
             delta_vol = cum_vol - last_cum_volume if cum_vol >= last_cum_volume else ZERO
             if cum_vol > last_cum_volume:
                 last_cum_volume = cum_vol
 
             if cum_vol > ZERO and cum_amount > ZERO:
-                avg_price = (cum_amount / (cum_vol * _SHARES_PER_LOT)).quantize(_AVG_PREC, rounding=ROUND_HALF_UP)
+                avg_price = (cum_amount / (cum_vol * shares_per_unit)).quantize(_AVG_PREC, rounding=ROUND_HALF_UP)
                 if avg_price <= ZERO:
                     avg_price = price
             else:

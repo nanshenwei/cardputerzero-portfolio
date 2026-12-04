@@ -267,6 +267,30 @@ class TestDomainIndicators(unittest.TestCase):
 class TestChartProvidersAndMarketCache(unittest.TestCase):
     """验证腾讯/东财图表解析与独立 market_cache.db 增量读写、裁剪和自愈。"""
 
+    def test_tencent_intraday_recognizes_share_volume(self) -> None:
+        symbol = "sh688629"
+        payload = {
+            "data": {
+                symbol: {
+                    "data": {
+                        "date": "20261204",
+                        "data": [
+                            "0930 150.00 300 45000.00",
+                            "0931 156.00 900 138600.00",
+                            "0932 155.00 1000",
+                        ],
+                    },
+                },
+            },
+        }
+        result = TencentChartProvider().parse_intraday_payload(symbol, payload)
+        self.assertEqual(
+            [point.avg_price for point in result.points],
+            [Decimal("150.0000"), Decimal("154.0000"), Decimal("155.00")],
+        )
+        self.assertEqual(result.points[1].volume, Decimal("600"))
+        self.assertEqual(result.points[1].cum_volume, Decimal("900"))
+
     def test_tencent_chart_parsers_ochl_and_post_close_filter(self) -> None:
         provider = TencentChartProvider()
         minute_payload: dict[str, object] = {
@@ -486,6 +510,52 @@ class _StubChartProvider(ChartProvider):
 
 class TestMarketChartServiceAndWebApi(unittest.TestCase):
     """验证 Phase 5.2 图表服务缓存命中、主备切换、估值保活及 Web/Daemon 序列化往返。"""
+
+    def test_reuses_legacy_and_mixed_source_cache_with_corrected_averages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            symbol = "sh688629"
+            trading_date = "2026-12-04"
+            now = datetime(2026, 12, 4, 19, 30, tzinfo=CHINA_TZ)
+            store = SqliteMarketCacheStore(Path(tmpdir) / "market_cache.db")
+            previous_close = Decimal("142.74")
+            legacy_points = (
+                IntradayPoint("09:30", Decimal("150"), Decimal("1.5001"), Decimal("300"), Decimal("300")),
+                IntradayPoint("11:30", Decimal("152"), Decimal("1e999999"), Decimal("100"), Decimal("400")),
+                IntradayPoint("15:00", Decimal("155"), Decimal("152.67"), Decimal("600"), Decimal("900")),
+            )
+            store.save_intraday_series(
+                symbol, trading_date, previous_close, legacy_points, "tencent", now.timestamp(), is_final=True,
+            )
+            portfolio = Mock()
+            portfolio.get_quote.return_value = None
+            portfolio.get_symbol_display_name.return_value = symbol
+            portfolio.get_trade_revision.return_value = 0
+            portfolio.get_chart_trades.return_value = ()
+            provider = _StubChartProvider("tencent", should_fail=True)
+            service = MarketChartService(
+                store, [provider], portfolio, MetricsRegistry(), clock=lambda: now, epoch_clock=now.timestamp,
+            )
+
+            cached = service.get_chart(symbol, ChartPeriod.INTRADAY)
+            self.assertTrue(cached.cache_hit)
+            self.assertEqual(provider.intraday_calls, 0)
+            self.assertEqual(cached.intraday_points[0].avg_price, Decimal("150.01"))
+            self.assertEqual(cached.intraday_points[0].volume, legacy_points[0].volume)
+            self.assertEqual(cached.intraday_points[1:], legacy_points[1:])
+
+            # 同日换源只覆盖最新分钟时，元数据已经是东财，未覆盖的腾讯旧点仍需修复。
+            store.save_intraday_series(
+                symbol, trading_date, previous_close, legacy_points[1:], "eastmoney", now.timestamp(), is_final=True,
+            )
+            mixed = service.get_chart(symbol, ChartPeriod.INTRADAY)
+            self.assertEqual(mixed.source, "eastmoney")
+            self.assertEqual(mixed.intraday_points, cached.intraday_points)
+            self.assertEqual(provider.intraday_calls, 0)
+
+            fallback = service.get_chart(symbol, ChartPeriod.INTRADAY, force_refresh=True)
+            self.assertTrue(fallback.is_stale)
+            self.assertEqual(fallback.intraday_points, cached.intraday_points)
+            self.assertEqual(store.load_intraday_series(symbol)[0], legacy_points)
 
     def test_sparkline_warmer_continues_past_first_batch_and_failed_symbols(self) -> None:
         symbols = [f"sh{600000 + index}" for index in range(46)]

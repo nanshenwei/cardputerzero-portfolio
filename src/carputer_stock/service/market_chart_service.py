@@ -5,6 +5,7 @@
 2. 对外提供线程安全、只读的 ChartSnapshot（分时/多周期前复权 K 线/MA5-10-20）与 SparklineSnapshot；
 3. 交易时段按周期 TTL 增量刷新并融合实时 Quote 跳动，休市/盘后 100% 命中本地缓存零网络请求；
 4. 后台温和节流预热追踪标的的当日分时 Sparkline，维护有界内存 LRU 保护 512MB RAM。
+5. 对分时快照兼容缓存中旧版写入的均价单位偏差。
 边界：不修改个人持仓账本，不直接渲染 UI，所有持久化仅读写独立 market_cache.db。
 """
 
@@ -12,7 +13,7 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 import threading
 import time
 from typing import Callable
@@ -63,6 +64,8 @@ _SPARKLINE_THROTTLE_SECONDS = 0.8
 _SPARKLINE_MAX_CONSECUTIVE_ERRORS = 2
 _SPARKLINE_WARM_BATCH_SIZE = 30
 _SPARKLINE_MAX_POINTS = 48
+_LEGACY_AVERAGE_MULTIPLIER = Decimal("100")
+_LEGACY_AVERAGE_PRICE_MARGIN = Decimal("5")
 
 _ACTIVE_SESSIONS = frozenset({MarketSessionState.CALL_AUCTION, MarketSessionState.TRADING})
 
@@ -145,6 +148,39 @@ def _days_between_iso(older_iso: str, newer_iso: str) -> int:
         return abs((newer - older).days)
     except ValueError:
         return 9999
+
+
+def _normalize_cached_intraday_averages(points: tuple[IntradayPoint, ...]) -> tuple[IntradayPoint, ...]:
+    """只读校正旧分时均价，同一天的缓存可能混有不同供应商的分钟点。
+
+    用当日最低成交价除以五和最高成交价乘以五划定范围。只修复低于下界且乘 100 后
+    回到范围内的正均价。分钟量和落盘记录由调用方继续保留，无需迁移标记。
+    """
+    prices = [point.price for point in points if point.price > ZERO]
+    if not prices:
+        return points
+
+    try:
+        low = min(prices) / _LEGACY_AVERAGE_PRICE_MARGIN
+        high = max(prices) * _LEGACY_AVERAGE_PRICE_MARGIN
+    except DecimalException as exc:
+        _LOGGER.debug("旧分时均价校正无法计算价格范围（%s）", type(exc).__name__)
+        return points
+
+    normalized = list(points)
+    for index, point in enumerate(points):
+        if point.cum_volume <= ZERO or not ZERO < point.avg_price < low:
+            continue
+
+        try:
+            scaled = point.avg_price * _LEGACY_AVERAGE_MULTIPLIER
+        except DecimalException as exc:
+            _LOGGER.debug("旧分时均价校正无法还原候选均价（%s）", type(exc).__name__)
+            continue
+
+        if low <= scaled <= high:
+            normalized[index] = replace(point, avg_price=scaled)
+    return tuple(normalized)
 
 
 class MarketChartService:
@@ -412,6 +448,8 @@ class MarketChartService:
     ) -> ChartSnapshot:
         """按交易时段策略解析单只标的的当日分时走势快照。"""
         cached_points, meta = self._store.load_intraday_series(symbol)
+        cached_points = _normalize_cached_intraday_averages(cached_points)
+
         is_hit = (not force_refresh) and self._is_intraday_cache_fresh(
             points=cached_points,
             meta=meta,

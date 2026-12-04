@@ -118,9 +118,11 @@
 
 | 周期枚举 (`ChartPeriod`) | 腾讯主源端点 | 东方财富备源端点 | 关键解析注意事项（已实测踩坑点） |
 | :--- | :--- | :--- | :--- |
-| `INTRADAY`（分时） | `https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={sym}` | `https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid={secid}&fields1=f1,f2,f3,f4,f5,f6,f7,f8&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=1` | 1. 腾讯点格式 `HHMM price cum_vol cum_amt`，**含 `15:05–15:30` 盘后定价点**，必须过滤仅保留 `09:30–11:30` 与 `13:00–15:00`（≤241点）；<br>2. 分时均价 `avg_price = cum_amt / (cum_vol * 100)`（股票与 ETF 均实测一致），`cum_vol=0` 时回退 `price`；单分钟量为相邻 `cum_vol` 差值；<br>3. 东财含 `09:15–09:29` 集合竞价点，同样过滤为常规时段，直接取末列 `avg_price` |
+| `INTRADAY`（分时） | `https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={sym}` | `https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid={secid}&fields1=f1,f2,f3,f4,f5,f6,f7,f8&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=1` | 1. 腾讯点格式 `HHMM price cum_vol cum_amt`，**含 `15:05–15:30` 盘后定价点**，必须过滤仅保留 `09:30–11:30` 与 `13:00–15:00`（≤241点）；<br>2. 分时均价 累计量随标的按股或手返回。比较 `cum_amt / cum_vol` 与同期成交价判断单位，按股时 `avg_price = cum_amt / cum_vol`，按手时 `avg_price = cum_amt / (cum_vol * 100)`。缺少累计量或成交额时回退 `price`。分时量保留源序列的累计量和单分钟差值；<br>3. 东财含 `09:15–09:29` 集合竞价点，同样过滤为常规时段，直接取末列 `avg_price` |
 | `M5 / M15 / M30 / M60` | `https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={sym},{m5\|m15\|m30\|m60},,{count}` | `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid={secid}&klt={5\|15\|30\|60}&fqt=1&end=20500101&lmt={count}&fields1=f1..f6&fields2=f51..f58` | 1. **腾讯与东财字段顺序均为 `[time, open, close, high, low, volume]`（OCHL，非 OHLC）**，解析器须显式命名字段避免高开低收错位；<br>2. 腾讯时间格式 `YYYYMMDDHHMM`，统一规范化为 `YYYY-MM-DD HH:MM` 入库 |
 | `D1 / W1 / MN1`（日/周/月K） | `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},{day\|week\|month},,,{count},qfq` | 同上，`klt={101\|102\|103}&fqt=1` | 1. 腾讯返回键优先取 `qfq{day\|week\|month}`，无复权记录（如新股/部分 ETF/北交所）自动回退 `{day\|week\|month}`；<br>2. 东财 `secid` 映射：`sh -> 1.{code}`，`sz -> 0.{code}`，`bj -> 0.{code}` |
+
+分时缓存按交易日记录来源，换源时仍可保留其他来源的分钟点。读取旧缓存时，图表服务在内存中校正符合百倍偏差特征的均价并返回到快照，保留 SQLite 中的原始记录。盘后和离线仍可直接读取已有缓存。
 
 ---
 
@@ -164,7 +166,7 @@ CREATE TABLE IF NOT EXISTS intraday_points (
     minute_hhmm TEXT NOT NULL,      -- '09:30' .. '15:00'
     price TEXT NOT NULL,
     avg_price TEXT NOT NULL,
-    volume TEXT NOT NULL,           -- 该分钟增量手数
+    volume TEXT NOT NULL,           -- 该分钟成交量增量，沿用上游累计量单位
     cum_volume TEXT NOT NULL DEFAULT '0',
     PRIMARY KEY (symbol, trading_date, minute_hhmm)
 );
