@@ -160,7 +160,27 @@ function tradePalette() {
     return tradePalettes.get(theme);
 }
 
-/** B/S 表示成交方向；日期摘要放在独立栏，不占用虚构的分钟坐标。 */
+/** 细虚线画到标签中心，标签盖住落在自身内部的线段。 */
+function drawTradeMarkerLeader(ctx, anchor, labelX, labelY, color) {
+    // 买卖标签横移避让时引线可能倾斜，两个主题都使用支持斜线的 Canvas 虚线。
+    drawDashedLine(ctx, anchor.x, anchor.y, labelX, labelY, color, [3, 3], false);
+    ctx.fillStyle = color;
+    ctx.fillRect(Math.round(anchor.x) - 1, Math.round(anchor.y) - 1, 2, 2);
+}
+
+/** 标签优先落在参考位置下方（买入）或上方（卖出），空间不足时换边。 */
+function tradeMarkerLabelY(layout, referenceY, height, gap, buy) {
+    const preferredSpace = buy ? layout.mainBottom - referenceY : referenceY - layout.mainTop;
+    const oppositeSpace = layout.mainH - preferredSpace;
+    const usePreferredSide = preferredSpace >= height + gap || preferredSpace >= oppositeSpace;
+    const preferredDirection = buy ? 1 : -1;
+    const direction = usePreferredSide ? preferredDirection : -preferredDirection;
+    const halfHeight = height / 2;
+    const labelY = referenceY + direction * (halfHeight + gap);
+    return Math.max(layout.mainTop + halfHeight, Math.min(layout.mainBottom - halfHeight, labelY));
+}
+
+/** 定位结果中的 labelBaseY 对应成交位置，anchorY 对应可连接的行情曲线或 K 线。 */
 function drawTradeMarkers(ctx, data, layout, options, locate, visibleDays) {
     const hits = [];
     const minMarkerWidth = 3;
@@ -174,8 +194,22 @@ function drawTradeMarkers(ctx, data, layout, options, locate, visibleDays) {
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     const summaries = new Map();
-    const markerHeight = Math.min(12, layout.mainH);
+    const markersByTimeX = new Map();
+    const sizeScale = Math.max(1, Math.min(1.35, layout.mainH / 280));
+    const zoomBoost = 0.24 * Math.log2(Math.max(1, options.tradeMarkerZoom ?? 1));
+    const markerScale = Math.min(1.8, sizeScale + zoomBoost);
+    const markerHeight = Math.min(Math.round(12 * markerScale), layout.mainH);
     const halfMarkerHeight = markerHeight / 2;
+    const leaderGap = Math.round(6 * markerScale);
+    const labelGap = 2;
+    const right = layout.padLeft + layout.plotW;
+
+    // 拼接视图中的引线和锚点也不能画到另一侧。独立的日期摘要在裁剪之外。
+    ctx.save();
+    ctx.font = `bold ${Math.round(11 * markerScale)}px ${palette["font-mono"]}`;
+    ctx.beginPath();
+    ctx.rect(layout.padLeft, layout.mainTop, layout.plotW, layout.mainH);
+    ctx.clip();
     for (const group of data.trade_markers || []) {
         if (!group.fills?.length) {
             continue;
@@ -193,23 +227,57 @@ function drawTradeMarkers(ctx, data, layout, options, locate, visibleDays) {
             continue;
         }
         const point = locate(group);
-        if (!point) {
+        if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.labelBaseY)) {
             continue;
         }
+
+        const timeX = Math.max(layout.padLeft, Math.min(right, point.x));
+        const baseY = Math.max(layout.mainTop, Math.min(layout.mainBottom, point.labelBaseY));
         const glyph = (buy ? "B" : "S") + (point.edge || "");
-        const width = Math.min(markerWidthLimit, point.edge ? 24 : 14, Math.max(minMarkerWidth, point.spacing));
-        const x = Math.min(layout.padLeft + layout.plotW - width / 2, Math.max(layout.padLeft + width / 2, point.x));
-        const labelY = point.y + (buy ? 9 : -9);
-        const y = Math.max(layout.mainTop + halfMarkerHeight, Math.min(layout.mainBottom - halfMarkerHeight, labelY));
+        const baseWidth = Math.min(point.edge ? 24 : 14, point.spacing);
+        const scaledWidth = Math.max(minMarkerWidth, Math.round(baseWidth * markerScale));
+        const width = Math.min(markerWidthLimit, layout.plotW, scaledWidth);
+        const minLabelX = layout.padLeft + width / 2;
+        const maxLabelX = right - width / 2;
+        let x = Math.min(maxLabelX, Math.max(minLabelX, timeX));
+        let y = tradeMarkerLabelY(layout, baseY, markerHeight, leaderGap, buy);
+        const anchorVisible = Number.isFinite(point.anchorY) &&
+            point.anchorY >= layout.mainTop && point.anchorY <= layout.mainBottom;
+        const anchor = anchorVisible ? { x: timeX, y: point.anchorY } : null;
+        if (anchor && Math.abs(anchor.y - y) < halfMarkerHeight + leaderGap) {
+            // 成交价附近的标签可能盖住曲线端点，贴近时按曲线位置重新让开一个间距。
+            y = tradeMarkerLabelY(layout, anchor.y, markerHeight, leaderGap, buy);
+        }
+
+        // 同一时刻的买卖标签可能都避到同一边，横移第二个以露出两种方向。
+        const previous = markersByTimeX.get(timeX);
+        if (previous && Math.abs(previous.y - y) < markerHeight) {
+            const separation = (previous.width + width) / 2 + labelGap;
+            if (previous.x + separation <= maxLabelX) {
+                x = previous.x + separation;
+            } else if (previous.x - separation >= minLabelX) {
+                x = previous.x - separation;
+            }
+        }
+
+        if (anchor) {
+            drawTradeMarkerLeader(ctx, anchor, x, y, color);
+        }
         ctx.fillStyle = color;
         ctx.fillRect(x - width / 2, y - halfMarkerHeight, width, markerHeight);
-        const glyphFits = markerWidthLimit === Infinity || ctx.measureText(glyph).width <= width;
-        if (width >= 8 && markerHeight >= 10 && glyphFits) {
+        if (width >= 8 && markerHeight >= 10 && ctx.measureText(glyph).width <= width) {
             ctx.fillStyle = palette.bg;
             ctx.fillText(glyph, x, y);
         }
-        hits.push({ x, y, width, height: markerHeight, groups: [group] });
+        const hit = { x, y, width, height: markerHeight, groups: [group] };
+        if (anchor) {
+            hit.anchorPoint = anchor;
+        }
+        hits.push(hit);
+        markersByTimeX.set(timeX, hit);
     }
+    ctx.restore();
+
     if (summaries.size) {
         const groups = Array.from(summaries.values()).flat();
         const directions = [...new Set(groups.map(group => group.side === "BUY" ? "买" : "卖"))].join("/");
@@ -231,18 +299,24 @@ function drawTradeMarkers(ctx, data, layout, options, locate, visibleDays) {
     return hits;
 }
 
-function tradeHitAt(hits, point) {
+function tradeHitAt(hits, point, allowAnchor = true) {
     if (!point || !hits) {
         return null;
     }
     const groups = new Set();
+    const anchorHitRadius = 3;
     let closest = null;
     let best = Infinity;
     for (const hit of hits) {
         const dx = Math.abs(point.relX - hit.x);
         const dy = Math.abs(point.relY - hit.y);
-        const distance = dx * dx + dy * dy;
-        if (dx <= hit.width / 2 + 1 && dy <= hit.height / 2 + 1) {
+        const insideLabel = dx <= hit.width / 2 + 1 && dy <= hit.height / 2 + 1;
+        const labelDistance = insideLabel ? dx * dx + dy * dy : Infinity;
+        const anchor = allowAnchor ? hit.anchorPoint : null;
+        const anchorDistance = anchor ? (point.relX - anchor.x) ** 2 + (point.relY - anchor.y) ** 2 : Infinity;
+        const hitAnchor = anchorDistance <= anchorHitRadius ** 2;
+        const distance = Math.min(labelDistance, hitAnchor ? anchorDistance : Infinity);
+        if (Number.isFinite(distance)) {
             for (const group of hit.groups) {
                 groups.add(group);
             }
@@ -259,7 +333,11 @@ function chartTradeHit(meta, point) {
     if (meta?.mode === "intraday" && point && !isIntradayRegion(meta, point.relX)) {
         return null;
     }
-    return tradeHitAt(meta?.tradeHits, point);
+    const layout = meta?.layout;
+    const insidePlot = Boolean(point && layout &&
+        point.relX >= layout.padLeft && point.relX <= layout.padLeft + layout.plotW &&
+        point.relY >= layout.mainTop && point.relY <= layout.mainBottom);
+    return tradeHitAt(meta?.tradeHits, point, insidePlot);
 }
 
 function tradeDetailText(groups) {
@@ -1435,6 +1513,31 @@ function drawIntradayTimeAxis(ctx, layout, timeWindow, slotToX, { compact, isPix
     }
 }
 
+/** 取已绘制的现价折线在成交槽位上的价格，样本之外没有可连接的线段。 */
+function intradayTradeCurvePrice(points, minute, slot) {
+    const exact = points.find(point => point.minute === minute);
+    if (exact) {
+        // 午休前后的两个分钟可以共用一个槽位，优先匹配成交分钟。
+        return exact.price;
+    }
+
+    const nextIndex = points.findIndex(point => point.slot >= slot);
+    if (nextIndex < 0) {
+        return null;
+    }
+    const next = points[nextIndex];
+    if (next.slot === slot) {
+        return next.price;
+    }
+    if (nextIndex === 0) {
+        return null;
+    }
+
+    const previous = points[nextIndex - 1];
+    const fraction = (slot - previous.slot) / (next.slot - previous.slot);
+    return previous.price + fraction * (next.price - previous.price);
+}
+
 /** 在任意尺寸 Canvas 上渲染分时图（返回 renderMeta 与当前读数摘要）。 */
 function drawIntradayCanvas(ctx, data, layout, opts) {
     const points = (data && data.intraday_points) || [];
@@ -1802,15 +1905,25 @@ function drawIntradayCanvas(ctx, data, layout, opts) {
         (history.length ? "<span>历史日 K</span>" : "");
 
     const visibleDays = new Set(lastPt ? [data.trading_date] : []);
-    const markerOptions = hasHistoryRegion ? { ...opts, tradeMarkerWidthLimit: liveWidth } : opts;
+    const markerOptions = {
+        ...opts,
+        tradeMarkerWidthLimit: hasHistoryRegion ? liveWidth : Infinity,
+        tradeMarkerZoom: Math.max(yZoom, INTRADAY_SESSION_SLOTS / minuteScaleSpan),
+    };
     const tradeHits = hasIntradayRegion ? drawTradeMarkers(ctx, data, liveLayout, markerOptions, group => {
         const slot = minuteToSlot(group.anchor);
-        if (slot < start || slot > start + span) {
+        if (slot < start || slot > end) {
             return null;
         }
         const price = Number(group.average_price);
-        const y = Math.max(layout.mainTop + 6, Math.min(layout.mainBottom - 6, priceToY(price)));
-        return { x: slotToX(slot), y, spacing: 24, edge: price > yMax ? "↑" : price < yMin ? "↓" : "" };
+        const curvePrice = intradayTradeCurvePrice(parsed, group.anchor, slot);
+        return {
+            x: slotToX(slot),
+            labelBaseY: priceToY(price),
+            anchorY: curvePrice === null ? null : priceToY(curvePrice),
+            spacing: 24,
+            edge: price > yMax ? "↑" : price < yMin ? "↓" : "",
+        };
     }, visibleDays) : [];
 
     return {
@@ -2115,13 +2228,15 @@ function drawKlineCanvas(ctx, data, layout, opts) {
 
     const indexByTime = new Map(bars.map((bar, idx) => [bar.time, idx]));
     const visibleDays = new Set(bars.map(bar => bar.time.slice(0, 10)));
-    const tradeHits = drawTradeMarkers(ctx, data, layout, opts, group => {
+    const markerOptions = { ...opts, tradeMarkerZoom: Math.min(totalBars, defaultVisible) / count };
+    const tradeHits = drawTradeMarkers(ctx, data, layout, markerOptions, group => {
         const idx = indexByTime.get(group.anchor);
         if (idx === undefined) {
             return null;
         }
         const price = group.side === "BUY" ? bars[idx].low : bars[idx].high;
-        return { x: barCenterX(idx), y: priceToY(price), spacing: 14 };
+        const priceY = priceToY(price);
+        return { x: barCenterX(idx), labelBaseY: priceY, anchorY: priceY, spacing: 14 };
     }, visibleDays);
 
     return {

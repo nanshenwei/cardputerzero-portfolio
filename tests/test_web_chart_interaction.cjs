@@ -7,8 +7,8 @@ const vm = require("node:vm");
 
 const source = readFileSync(path.join(__dirname, "../src/carputer_stock/web/assets/charts.js"), "utf8");
 const monitorSource = readFileSync(path.join(__dirname, "../src/carputer_stock/web/assets/monitor.js"), "utf8");
-const { ChartView, chartTradeHit, hitTestChartX } = vm.runInNewContext(
-    source + "\n({ ChartView, chartTradeHit, hitTestChartX });",
+const { ChartView, chartTradeHit, drawTradeMarkers, hitTestChartX } = vm.runInNewContext(
+    source + "\n({ ChartView, chartTradeHit, drawTradeMarkers, hitTestChartX });",
     {
         document: { documentElement: { dataset: { webTheme: "terminal" } } },
         getComputedStyle: () => ({ getPropertyValue: () => "#ffffff" }),
@@ -144,6 +144,157 @@ function sampledDailyBars() {
         bar_time: date.toISOString().slice(0, 10), open: 10, high: 10.1, low: 9.7, close: 9.8, volume: 10000,
     }));
 }
+
+test("买卖标签用细虚线连接锚点，边缘处让开锚点并限制在价格区", () => {
+    const segments = [];
+    const clips = [];
+    const fillRects = [];
+    const dashes = [];
+    let startPoint;
+    const context = {
+        save() {},
+        restore() {},
+        beginPath() {},
+        setLineDash(dash) {
+            dashes.push(Array.from(dash));
+        },
+        clip() {},
+        fillText() {},
+        measureText: text => ({ width: text.length * 6 }),
+        rect: (...rect) => {
+            clips.push(rect);
+        },
+        moveTo: (...point) => {
+            startPoint = point;
+        },
+        lineTo: (...point) => {
+            segments.push([startPoint, point]);
+        },
+        stroke() {},
+        fillRect: (...rect) => {
+            fillRects.push(rect);
+        },
+    };
+    const layout = { padLeft: 8, plotW: 120, mainTop: 20, mainH: 100, mainBottom: 120 };
+    const day = "2026-12-04";
+    const buy = { side: "BUY", anchor: "09:30", fills: [{ day }] };
+    const sell = { side: "SELL", anchor: "10:30", fills: [{ day }] };
+    const sameTimeBuy = { ...sell, side: "BUY" };
+    const closeBuy = { ...buy, anchor: "15:00" };
+    const abovePlot = { ...buy, anchor: "10:00" };
+    const belowPlot = { ...sell, anchor: "11:00" };
+    const summary = { side: "BUY", anchor: "", fills: [{ day }] };
+    const coordinates = new Map([
+        [buy, { x: 8, labelBaseY: 117, anchorY: 117, spacing: 24 }],
+        [sell, { x: 65, labelBaseY: 42, anchorY: 22, spacing: 24 }],
+        [sameTimeBuy, { x: 65, labelBaseY: 22, anchorY: 22, spacing: 24 }],
+        [closeBuy, { x: 128, labelBaseY: 120, anchorY: 120, spacing: 24 }],
+        [abovePlot, { x: 45, labelBaseY: 95, anchorY: 15, spacing: 24 }],
+        [belowPlot, { x: 85, labelBaseY: 95, anchorY: 125, spacing: 24 }],
+    ]);
+    const meta = {
+        mode: "intraday",
+        hasIntradayRegion: true,
+        hasHistoryRegion: true,
+        junctionX: layout.padLeft,
+        layout,
+        tradeHits: drawTradeMarkers(
+            context, { trade_markers: [buy, sell, sameTimeBuy, closeBuy, abovePlot, belowPlot, summary] },
+            layout, {}, group => coordinates.get(group), new Set([day]),
+        ),
+    };
+    const [buyHit, sellHit, sameTimeBuyHit, closeHit, aboveHit, belowHit, summaryHit] = meta.tradeHits;
+    assert.deepEqual(segments, [
+        [[8.5, 117.5], [15.5, 105.5]],
+        [[65.5, 22.5], [65.5, 34.5]],
+        [[65.5, 22.5], [81.5, 34.5]],
+        [[128.5, 120.5], [121.5, 108.5]],
+    ]);
+    assert.deepEqual(dashes, [[3, 3], [3, 3], [3, 3], [3, 3]]);
+    assert.equal(context.lineWidth, 1);
+    assert.deepEqual(clips, [[8, 20, 120, 100]]);
+    assert.ok(fillRects.some(rect => rect.join() === "7,116,2,2"));
+    assert.equal(chartTradeHit(meta, { relX: 8, relY: 117 }).groups[0], buy);
+    assert.equal(chartTradeHit(meta, { relX: buyHit.x, relY: buyHit.y }).groups[0], buy);
+    assert.equal(chartTradeHit(meta, { relX: 65, relY: 22 }).groups[0], sell);
+    assert.equal(chartTradeHit(meta, { relX: sellHit.x, relY: sellHit.y }).groups[0], sell);
+    assert.equal(chartTradeHit(meta, { relX: sameTimeBuyHit.x, relY: sameTimeBuyHit.y }).groups[0], sameTimeBuy);
+    assert.equal(
+        chartTradeHit(meta, { relX: closeHit.anchorPoint.x, relY: closeHit.anchorPoint.y }).groups[0],
+        closeBuy,
+    );
+    assert.equal(chartTradeHit(meta, { relX: 7.5, relY: 117 }), null);
+    assert.equal(chartTradeHit(meta, { relX: 130, relY: 120 }), null);
+    assert.equal(chartTradeHit(meta, { relX: 128, relY: 122 }), null);
+    assert.equal(aboveHit.anchorPoint, undefined);
+    assert.equal(belowHit.anchorPoint, undefined);
+    assert.equal(chartTradeHit(meta, { relX: belowHit.x, relY: belowHit.y }).groups[0], belowPlot);
+    assert.equal(summaryHit.anchorPoint, undefined);
+    assert.equal(chartTradeHit(meta, { relX: summaryHit.x, relY: summaryHit.y }).groups[0], summary);
+});
+
+test("分时引线连到报价曲线，日 K 引线连到对应蜡烛", () => {
+    const { view, data } = makeIntraday(undefined, { privacyMode: false });
+    data.intraday_points.pop();
+    data.intraday_points.splice(3, 0, { minute: "13:00", price: 10.25 });
+    const group = { side: "SELL", anchor: "10:00", average_price: 10.2, fills: [{ day: data.trading_date }] };
+    const withoutQuote = { ...group, anchor: "14:30" };
+    data.trade_markers = [group, { ...group, anchor: "10:30" }, { ...group, anchor: "13:00" }, withoutQuote];
+    view.redraw();
+    const intraday = view.meta;
+    const priceY = price => intraday.layout.mainTop +
+        (intraday.yMax - price) / (intraday.yMax - intraday.yMin) * intraday.layout.mainH;
+    const [interpolatedHit, exactHit, afternoonHit, withoutQuoteHit] = intraday.tradeHits;
+    assert.ok(Math.abs(interpolatedHit.anchorPoint.y - priceY(10.05)) < 1e-8);
+    assert.ok(Math.abs(exactHit.anchorPoint.y - priceY(10.1)) < 1e-8);
+    assert.ok(Math.abs(afternoonHit.anchorPoint.y - priceY(10.25)) < 1e-8);
+    assert.ok(interpolatedHit.y + interpolatedHit.height / 2 < priceY(group.average_price));
+    assert.equal(withoutQuoteHit.anchorPoint, undefined);
+
+    const daily = {
+        ...data, period: "1D", bars: sampledDailyBars(),
+        trade_markers: [{ ...group, side: "BUY", anchor: data.trading_date }, { ...group, anchor: data.trading_date }],
+    };
+    const meta = view.draw(daily, { isPixelTheme: true });
+    const [buy, sell] = meta.tradeHits;
+    assert.equal(buy.anchorPoint.x, sell.anchorPoint.x);
+    const expectedLow = meta.layout.mainTop + (meta.yMax - 9.7) / (meta.yMax - meta.yMin) * meta.layout.mainH;
+    const expectedHigh = meta.layout.mainTop + (meta.yMax - 10.1) / (meta.yMax - meta.yMin) * meta.layout.mainH;
+    assert.ok(Math.abs(buy.anchorPoint.y - expectedLow) < 1e-8);
+    assert.ok(Math.abs(sell.anchorPoint.y - expectedHigh) < 1e-8);
+});
+
+test("买卖标签随大图、分时横纵缩放和日 K 缩放适度放大", () => {
+    const { view, data } = makeIntraday(undefined, { privacyMode: false });
+    const group = { side: "BUY", anchor: "09:30", average_price: 10, fills: [{ day: data.trading_date }] };
+    data.trade_markers = [group];
+    const options = { isPixelTheme: true };
+    const [normal] = view.draw(data, options).tradeHits;
+    view.canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 950, height: 620 });
+    const [large] = view.draw(data, options).tradeHits;
+    assert.ok(large.width > normal.width && large.height > normal.height);
+
+    view.selectSeries(true);
+    const [verticalZoom] = view.draw(data, { ...options, yZoom: 4 }).tradeHits;
+    assert.ok(verticalZoom.width > large.width && verticalZoom.height > large.height);
+    assert.ok(verticalZoom.height < normal.height * 2);
+
+    view.selectSeries(true);
+    view.draw(data, options);
+    zoomChart(view, -100, 15, view.meta.layout.padLeft);
+    const [horizontalZoom] = view.meta.tradeHits;
+    assert.ok(horizontalZoom.width > large.width && horizontalZoom.height > large.height);
+
+    const daily = {
+        ...data, period: "1D", bars: sampledDailyBars(),
+        trade_markers: [{ ...group, anchor: data.trading_date }],
+    };
+    const [defaultDaily] = view.draw(daily, options).tradeHits;
+    view.visibleBars = 22;
+    const [zoomedDaily] = view.draw(daily, options).tradeHits;
+    assert.ok(zoomedDaily.width > defaultDaily.width && zoomedDaily.height > defaultDaily.height);
+    assert.ok(zoomedDaily.height < normal.height * 2);
+});
 
 test("紧凑监控图缩短时始终为主图和成交量留空间，极矮时让出时间标签", () => {
     const { view, data } = makeIntraday(undefined, { compact: true });
