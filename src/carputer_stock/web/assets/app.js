@@ -360,27 +360,32 @@ function switchWorkspace(wsName) {
 
   mountInspectorIntoWorkspace(wsName);
 
-  if (wsName === "dashboard" || wsName === "watchlist") {
-    setTimeout(() => {
-      redrawVisibleSparklines();
-      if (inspectorState.data) {
-        drawInspectorChart();
-      }
-    }, 30);
-  } else if (wsName === "monitor") {
-    syncMonitorToolbar();
-    setTimeout(() => renderMonitorWall(true), 30);
-  } else if (wsName === "trade") {
-    loadActivityLog(activityPage);
-    loadLedger();
-  } else if (wsName === "import") {
-    loadOcrConfig();
-    populateOcrGroupSelect();
-  } else if (wsName === "settings") {
-    loadLedger();
-    loadOcrConfig();
-    loadMarketCacheStats();
-  }
+    if (wsName === "dashboard" || wsName === "watchlist") {
+        setTimeout(() => {
+            redrawVisibleSparklines();
+            if (inspectorState.data) {
+                drawInspectorChart();
+            }
+            if (inspectorState.symbol) {
+                refreshInspectorChart(false);
+            }
+        }, 30);
+    } else if (wsName === "monitor") {
+        syncMonitorToolbar();
+        setTimeout(() => renderMonitorWall(true), 30);
+    } else if (wsName === "trade") {
+        loadActivityLog(activityPage);
+        loadLedger();
+    } else if (wsName === "import") {
+        loadOcrConfig();
+        populateOcrGroupSelect();
+    } else if (wsName === "settings") {
+        loadLedger();
+        loadOcrConfig();
+        loadMarketCacheStats();
+    }
+
+    rescheduleChartPoll();
 }
 
 function renderTopHud(data) {
@@ -486,91 +491,154 @@ function onInspectorOptChanged() {
   }
 }
 
-function fillChartHeaderFields(prefix, data) {
-  const decimals = resolveChartPriceDecimals(data);
-  const val = (data && data.valuation) || {};
-  const isEtf = Boolean(data && data.security_type === "ETF");
-  document.getElementById(`${prefix}Title`).textContent = (data && data.name) || (data && data.symbol) || "--";
-  document.getElementById(`${prefix}Code`).textContent = (data && data.symbol) || "--";
-  document.getElementById(`${prefix}Type`).textContent = isEtf ? "ETF" : "A股";
+const CHART_HEADER_IDS = {
+    inspector: {
+        title: "inspTitle",
+        code: "inspCode",
+        type: "inspType",
+        cacheBadge: "inspCacheBadge",
+        price: "inspPrice",
+        chg: "inspChg",
+        costWrap: "inspCostWrap",
+        costHint: "inspCostHint",
+        valGrid: "inspValGrid",
+        sourceFoot: "inspSourceFoot",
+    },
+    modal: {
+        title: "chartModalTitle",
+        code: "chartModalCode",
+        type: "chartModalType",
+        cacheBadge: "chartModalCacheBadge",
+        price: "chartModalPrice",
+        chg: "chartModalChg",
+        costWrap: "chartCostWrap",
+        costHint: "chartModalCostHint",
+        valGrid: "chartValGrid",
+        sourceFoot: "chartSourceFoot",
+    },
+};
 
-  const cacheBadge = document.getElementById(`${prefix}CacheBadge`);
-  if (cacheBadge) {
-    if (data.is_stale) {
-      cacheBadge.textContent = "离线缓存";
-      cacheBadge.className = "badge warn";
-    } else if (data.cache_hit) {
-      cacheBadge.textContent = "本地缓存";
-      cacheBadge.className = "badge accent";
+function renderChartHeaderPrice(ids, lastPrice, prevClose, decimals) {
+    const priceEl = document.getElementById(ids.price);
+    const chgEl = document.getElementById(ids.chg);
+    if (!priceEl || !chgEl) {
+        return;
+    }
+
+    if (Number.isFinite(lastPrice) && lastPrice > 0) {
+        priceEl.textContent = lastPrice.toFixed(decimals);
+        if (Number.isFinite(prevClose) && prevClose > 0) {
+            const diff = lastPrice - prevClose;
+            const pct = (diff / prevClose) * 100;
+            const sign = diff > 0 ? "+" : "";
+            const cls = diff > 0 ? "up" : diff < 0 ? "down" : "";
+            priceEl.className = "inspector-price " + cls;
+            chgEl.className = cls;
+            chgEl.textContent = `${sign}${diff.toFixed(decimals)} (${sign}${pct.toFixed(2)}%)`;
+        } else {
+            priceEl.className = "inspector-price";
+            chgEl.textContent = "--";
+        }
     } else {
-      cacheBadge.textContent = "实时入库";
-      cacheBadge.className = "badge";
+        priceEl.textContent = "--";
+        chgEl.textContent = "--";
     }
-  }
+}
 
-  let lastPrice = Number(val.last_price);
-  if (!Number.isFinite(lastPrice) || lastPrice <= 0) {
-    const pts = data.intraday_points || [];
-    const bars = data.bars || [];
-    if (pts.length) {
-      lastPrice = Number(pts[pts.length - 1].price);
-    } else if (bars.length) {
-      lastPrice = Number(bars[bars.length - 1].close);
+function fillChartHeaderFields(target, data) {
+    const ids = CHART_HEADER_IDS[target];
+    if (!ids || !data) {
+        return;
     }
-  }
-  const prevClose = Number(val.prev_close || data.prev_close || 0);
-  const priceEl = document.getElementById(`${prefix}Price`);
-  const chgEl = document.getElementById(`${prefix}Chg`);
-  if (Number.isFinite(lastPrice) && lastPrice > 0) {
-    priceEl.textContent = lastPrice.toFixed(decimals);
-    if (prevClose > 0) {
-      const diff = lastPrice - prevClose;
-      const pct = (diff / prevClose) * 100;
-      const sign = diff > 0 ? "+" : "";
-      const cls = diff > 0 ? "up" : diff < 0 ? "down" : "";
-      priceEl.className = "inspector-price " + cls;
-      chgEl.className = cls;
-      chgEl.textContent = `${sign}${diff.toFixed(decimals)} (${sign}${pct.toFixed(2)}%)`;
-    } else {
-      priceEl.className = "inspector-price";
-      chgEl.textContent = "--";
+
+    const decimals = resolveChartPriceDecimals(data);
+    const val = data.valuation || {};
+    const isEtf = Boolean(data.security_type === "ETF");
+    document.getElementById(ids.title).textContent = data.name || data.symbol || "--";
+    document.getElementById(ids.code).textContent = data.symbol || "--";
+    document.getElementById(ids.type).textContent = isEtf ? "ETF" : "A股";
+
+    const cacheBadge = document.getElementById(ids.cacheBadge);
+    if (cacheBadge) {
+        if (data.is_stale) {
+            cacheBadge.textContent = "离线缓存";
+            cacheBadge.className = "badge warn";
+        } else if (data.cache_hit) {
+            cacheBadge.textContent = "本地缓存";
+            cacheBadge.className = "badge accent";
+        } else {
+            cacheBadge.textContent = "实时入库";
+            cacheBadge.className = "badge";
+        }
     }
-  } else {
-    priceEl.textContent = "--";
-    chgEl.textContent = "--";
-  }
 
-  const avgCost = Number(data.avg_cost_price);
-  const hasCost = Number.isFinite(avgCost) && avgCost > 0;
-  const costWrap = document.getElementById(`${prefix}CostWrap`);
-  const costHint = document.getElementById(`${prefix}CostHint`);
-  if (costWrap) {
-    costWrap.style.display = hasCost && !privacyMode ? "inline-flex" : "none";
-  }
-  if (costHint) {
-    costHint.textContent =
-      hasCost && !privacyMode
-        ? `成本 ${avgCost.toFixed(4)}`
-        : hasCost && privacyMode
-          ? "已持仓(脱敏)"
-          : "";
-  }
+    let lastPrice = Number(val.last_price);
+    if (!Number.isFinite(lastPrice) || lastPrice <= 0) {
+        const pts = data.intraday_points || [];
+        const bars = data.bars || [];
+        if (pts.length) {
+            lastPrice = Number(pts[pts.length - 1].price);
+        } else if (bars.length) {
+            lastPrice = Number(bars[bars.length - 1].close);
+        }
+    }
+    const prevClose = Number(val.prev_close || data.prev_close || 0);
+    renderChartHeaderPrice(ids, lastPrice, prevClose, decimals);
 
-  const gridEl = document.getElementById(`${prefix}ValGrid`);
-  if (gridEl) {
-    gridEl.innerHTML = buildValuationCardsHtml(data);
-  }
-  const footEl = document.getElementById(`${prefix}SourceFoot`);
-  if (footEl) {
-    const srcLabel = data.source || "本地缓存";
-    const timeText = data.fetched_at ? data.fetched_at.replace("T", " ").slice(0, 19) : "--";
-    const errNote = data.error_message ? ` · ${data.error_message}` : "";
-    footEl.textContent = `数据源：${srcLabel} · 更新：${timeText}${errNote}`;
-  }
+    const avgCost = Number(data.avg_cost_price);
+    const hasCost = Number.isFinite(avgCost) && avgCost > 0;
+    const costWrap = document.getElementById(ids.costWrap);
+    const costHint = document.getElementById(ids.costHint);
+    if (costWrap) {
+        costWrap.style.display = hasCost && !privacyMode ? "inline-flex" : "none";
+    }
+    if (costHint) {
+        costHint.textContent =
+            hasCost && !privacyMode
+                ? `成本 ${avgCost.toFixed(4)}`
+                : hasCost && privacyMode
+                    ? "已持仓(脱敏)"
+                    : "";
+    }
+
+    const gridEl = document.getElementById(ids.valGrid);
+    if (gridEl) {
+        gridEl.innerHTML = buildValuationCardsHtml(data);
+    }
+    const footEl = document.getElementById(ids.sourceFoot);
+    if (footEl) {
+        const srcLabel = data.source || "本地缓存";
+        const timeText = data.fetched_at ? data.fetched_at.replace("T", " ").slice(0, 19) : "--";
+        const errNote = data.error_message ? ` · ${data.error_message}` : "";
+        footEl.textContent = `数据源：${srcLabel} · 更新：${timeText}${errNote}`;
+    }
+}
+
+/** 4 秒行情快照返回后立即同步大图顶部现价与涨跌幅，避免落后于持仓/自选表格。 */
+function syncChartHeaderFromSnapshot(target, symbol, chartData) {
+    const ids = CHART_HEADER_IDS[target];
+    if (!ids || !symbol || typeof lookupLiveItemBySymbol !== "function") {
+        return;
+    }
+
+    const liveItem = lookupLiveItemBySymbol(symbol);
+    if (!liveItem) {
+        return;
+    }
+
+    const lastPrice = Number(liveItem.last_price);
+    if (!Number.isFinite(lastPrice) || lastPrice <= 0) {
+        return;
+    }
+
+    const fallbackPrev = chartData?.valuation?.prev_close ?? chartData?.prev_close ?? 0;
+    const prevClose = Number(liveItem.prev_close_price ?? fallbackPrev);
+    const isEtf = liveItem.security_type === "ETF" || chartData?.security_type === "ETF";
+    renderChartHeaderPrice(ids, lastPrice, prevClose, isEtf ? 3 : 2);
 }
 
 function renderInspectorMeta(data) {
-  fillChartHeaderFields("insp", data);
+    fillChartHeaderFields("inspector", data);
 }
 
 function fetchChart(symbol, period, forceRefresh = false) {
@@ -621,7 +689,8 @@ async function refreshInspectorChart(forceRefresh) {
     }
     const seq = ++inspectorState.reqSeq;
     const sameSeries = chartMatchesSelection(inspectorState);
-    if (forceRefresh || !sameSeries || !inspectorState.view.meta || inspectorState.view.meta.empty) {
+    const hasVisibleChart = sameSeries && Boolean(inspectorState.view.meta) && !inspectorState.view.meta.empty;
+    if (forceRefresh || !hasVisibleChart) {
         setInspectorOverlay(forceRefresh ? "正在强制刷新走势..." : "加载走势数据中...");
     }
     try {
@@ -631,14 +700,16 @@ async function refreshInspectorChart(forceRefresh) {
             return;
         }
         if (!res.ok || !data.ok) {
-            setInspectorOverlay(data.message || "走势数据获取失败");
+            if (forceRefresh || !hasVisibleChart) {
+                setInspectorOverlay(data.message || "走势数据获取失败");
+            }
             return;
         }
         inspectorState.data = data;
         renderInspectorMeta(data);
         drawInspectorChart();
     } catch (err) {
-        if (seq === inspectorState.reqSeq) {
+        if (seq === inspectorState.reqSeq && (forceRefresh || !hasVisibleChart)) {
             setInspectorOverlay("网络异常，未能读取本地行情接口");
         }
     }
@@ -703,6 +774,7 @@ function openChartModal(symbol, periodOverride) {
   document.body.style.overflow = "hidden";
   setModalOverlay("加载走势数据中...");
   refreshActiveChart(false);
+  rescheduleChartPoll();
 }
 
 function closeChartModal() {
@@ -713,6 +785,8 @@ function closeChartModal() {
   modalChartState.view.hover = null;
   document.getElementById("chartModalBackdrop").classList.remove("open");
   document.body.style.overflow = "";
+  refreshVisibleChart(false);
+  rescheduleChartPoll();
 }
 
 function onChartBackdropClick(ev) {
@@ -740,7 +814,7 @@ function onChartOptChanged() {
 }
 
 function renderModalMeta(data) {
-  fillChartHeaderFields("chartModal", data);
+    fillChartHeaderFields("modal", data);
 }
 
 function drawModalChart() {
@@ -771,7 +845,11 @@ async function refreshActiveChart(forceRefresh) {
         return;
     }
     const seq = ++modalChartState.reqSeq;
-    setModalOverlay(forceRefresh ? "正在强制刷新最新走势..." : "加载走势数据中...");
+    const sameSeries = chartMatchesSelection(modalChartState);
+    const hasVisibleChart = sameSeries && Boolean(modalChartState.view.meta) && !modalChartState.view.meta.empty;
+    if (forceRefresh || !hasVisibleChart) {
+        setModalOverlay(forceRefresh ? "正在强制刷新最新走势..." : "加载走势数据中...");
+    }
     try {
         const res = await fetchChart(modalChartState.symbol, modalChartState.period, forceRefresh);
         const data = await res.json();
@@ -779,14 +857,16 @@ async function refreshActiveChart(forceRefresh) {
             return;
         }
         if (!res.ok || !data.ok) {
-            setModalOverlay(data.message || "走势数据获取失败");
+            if (forceRefresh || !hasVisibleChart) {
+                setModalOverlay(data.message || "走势数据获取失败");
+            }
             return;
         }
         modalChartState.data = data;
         renderModalMeta(data);
         drawModalChart();
     } catch (err) {
-        if (seq === modalChartState.reqSeq && modalChartState.open) {
+        if (seq === modalChartState.reqSeq && modalChartState.open && (forceRefresh || !hasVisibleChart)) {
             setModalOverlay("网络异常，未能读取本地行情接口");
         }
     }
@@ -880,22 +960,32 @@ async function loadSnapshot() {
     const rtt = Math.max(0, Math.round(performance.now() - startedAt));
     updateLinkLed("ok", { rtt, generatedAt: data.generated_at });
 
+    const wasActiveSession = isActiveTradingSession(latestSnapshot);
     latestSnapshot = data;
     renderTopHud(data);
     renderPositionsView();
     renderWatchlistView();
+    if (modalChartState.open && modalChartState.symbol) {
+        syncChartHeaderFromSnapshot("modal", modalChartState.symbol, modalChartState.data);
+    }
+    if (inspectorState.symbol && (activeWorkspace === "dashboard" || activeWorkspace === "watchlist")) {
+        syncChartHeaderFromSnapshot("inspector", inspectorState.symbol, inspectorState.data);
+    }
     if (activeWorkspace === "monitor") {
-      const preset = getActiveMonitorPreset();
-      const specs = resolveMonitorTileSpecs(preset);
-      const nextSig = preset
-        ? `${preset.preset_id}|${preset.rows}x${preset.cols}|` +
-          specs.map((s) => `${s.symbol}:${s.period}:${s.editable ? "1" : "0"}`).join(",")
-        : "EMPTY";
-      if (nextSig !== monitorState.lastLayoutSignature) {
-        renderMonitorWall(true);
-      } else {
-        updateMonitorTileHeaders();
-      }
+        const preset = getActiveMonitorPreset();
+        const specs = resolveMonitorTileSpecs(preset);
+        const nextSig = preset
+            ? `${preset.preset_id}|${preset.rows}x${preset.cols}|` +
+                specs.map((s) => `${s.symbol}:${s.period}:${s.editable ? "1" : "0"}`).join(",")
+            : "EMPTY";
+        if (nextSig !== monitorState.lastLayoutSignature) {
+            renderMonitorWall(true);
+        } else {
+            updateMonitorTileHeaders();
+        }
+    }
+    if (isActiveTradingSession(data) !== wasActiveSession) {
+        rescheduleAutoRefresh();
     }
 
     // 首次进入总览页时自动选中仓位第一只持仓（或第一只自选股）展示在右侧联动面板
@@ -964,6 +1054,7 @@ async function loadLedger() {
   document.getElementById("sChartDefaultPeriod").value = rs.chart_default_period || "intraday";
   document.getElementById("sChartShowMa").value = rs.chart_show_ma === false ? "false" : "true";
   document.getElementById("sChartShowCostLine").value = rs.chart_show_cost_line === false ? "false" : "true";
+  rescheduleAutoRefresh();
 }
 
 async function loadHealth() {
@@ -998,9 +1089,7 @@ async function triggerRefresh() {
   setTimeout(() => {
     loadSnapshot();
     loadSparklines();
-    if (activeWorkspace === "monitor") {
-      refreshMonitorWall(false);
-    }
+    refreshVisibleChart(false);
   }, 600);
 }
 
@@ -1131,6 +1220,145 @@ function initGlobalInteractions() {
   });
 }
 
+const MIN_TRADING_POLL_MS = 1500;
+const MAX_TRADING_POLL_MS = 15000;
+const DEFAULT_TRADING_POLL_MS = 3000;
+const IDLE_SNAPSHOT_POLL_MS = 15000;
+const IDLE_CHART_POLL_MS = 30000;
+const HIDDEN_SNAPSHOT_POLL_MS = 15000;
+const TRADING_SPARKLINE_POLL_MS = 10000;
+const IDLE_SPARKLINE_POLL_MS = 60000;
+
+const autoRefreshTimers = {
+    snapshot: null,
+    chart: null,
+    sparkline: null,
+};
+const autoRefreshLoopTokens = {
+    snapshot: 0,
+    chart: 0,
+    sparkline: 0,
+};
+
+function isActiveTradingSession(snapshot) {
+    if (!snapshot || !snapshot.session_state) {
+        return true;
+    }
+    return snapshot.session_state === "TRADING" || snapshot.session_state === "CALL_AUCTION";
+}
+
+function resolveTradingPollMs() {
+    const rawSeconds = Number(latestLedger?.runtime_settings?.trading_poll_seconds);
+    if (!Number.isFinite(rawSeconds) || rawSeconds <= 0) {
+        return DEFAULT_TRADING_POLL_MS;
+    }
+    return Math.max(MIN_TRADING_POLL_MS, Math.min(MAX_TRADING_POLL_MS, Math.round(rawSeconds * 1000)));
+}
+
+/** 按交易时段、后台轮询配置与页面可见性计算各通道轮询间隔（毫秒）。 */
+function resolveRefreshIntervals(snapshot, isHidden) {
+    const tradingMs = resolveTradingPollMs();
+    if (isHidden) {
+        return {
+            snapshotMs: Math.max(HIDDEN_SNAPSHOT_POLL_MS, tradingMs),
+            singleChartMs: Math.max(IDLE_CHART_POLL_MS, tradingMs),
+            monitorWallMs: Math.max(IDLE_CHART_POLL_MS, tradingMs),
+            sparklineMs: IDLE_SPARKLINE_POLL_MS,
+        };
+    }
+
+    if (isActiveTradingSession(snapshot)) {
+        return {
+            snapshotMs: tradingMs,
+            singleChartMs: tradingMs,
+            monitorWallMs: tradingMs,
+            sparklineMs: TRADING_SPARKLINE_POLL_MS,
+        };
+    }
+
+    return {
+        snapshotMs: IDLE_SNAPSHOT_POLL_MS,
+        singleChartMs: IDLE_CHART_POLL_MS,
+        monitorWallMs: IDLE_CHART_POLL_MS,
+        sparklineMs: IDLE_SPARKLINE_POLL_MS,
+    };
+}
+
+/** 仅刷新当前最前排可见的走势视图：放大弹窗优先，其次监控墙或右侧联动大图。 */
+function refreshVisibleChart(forceRefresh = false) {
+    if (modalChartState.open && modalChartState.symbol) {
+        return refreshActiveChart(forceRefresh);
+    }
+    if (activeWorkspace === "monitor") {
+        return refreshMonitorWall(forceRefresh);
+    }
+    if ((activeWorkspace === "dashboard" || activeWorkspace === "watchlist") && inspectorState.symbol) {
+        return refreshInspectorChart(forceRefresh);
+    }
+    return Promise.resolve();
+}
+
+function resolveActiveChartDelayMs() {
+    const intervals = resolveRefreshIntervals(latestSnapshot, Boolean(document.hidden));
+    const isSingleChart = modalChartState.open || activeWorkspace !== "monitor";
+    return isSingleChart ? intervals.singleChartMs : intervals.monitorWallMs;
+}
+
+/** 串行调度轮询任务，单次完成后再计时下一次，避免慢网络下请求堆积重叠。 */
+function startPollLoop(key, runTask, resolveDelayMs) {
+    if (autoRefreshTimers[key]) {
+        clearTimeout(autoRefreshTimers[key]);
+        autoRefreshTimers[key] = null;
+    }
+    const token = ++autoRefreshLoopTokens[key];
+
+    const scheduleNext = () => {
+        if (token !== autoRefreshLoopTokens[key]) {
+            return;
+        }
+        autoRefreshTimers[key] = setTimeout(async () => {
+            autoRefreshTimers[key] = null;
+            if (token !== autoRefreshLoopTokens[key]) {
+                return;
+            }
+            try {
+                await runTask();
+            } finally {
+                scheduleNext();
+            }
+        }, resolveDelayMs());
+    };
+
+    scheduleNext();
+}
+
+function rescheduleChartPoll() {
+    startPollLoop("chart", () => refreshVisibleChart(false), resolveActiveChartDelayMs);
+}
+
+function rescheduleAutoRefresh() {
+    startPollLoop(
+        "snapshot",
+        () => loadSnapshot(),
+        () => resolveRefreshIntervals(latestSnapshot, Boolean(document.hidden)).snapshotMs,
+    );
+    rescheduleChartPoll();
+    startPollLoop(
+        "sparkline",
+        () => loadSparklines(),
+        () => resolveRefreshIntervals(latestSnapshot, Boolean(document.hidden)).sparklineMs,
+    );
+}
+
+document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+        loadSnapshot();
+        loadSparklines();
+        refreshVisibleChart(false);
+    }
+    rescheduleAutoRefresh();
+});
+
 // 启动初始化
 restoreSidebarCollapse();
 syncChartViewControls();
@@ -1147,13 +1375,4 @@ loadSparklines();
 loadOcrConfig();
 loadClearedPositions();
 loadMarketCacheStats();
-
-setInterval(loadSnapshot, 4000);
-setInterval(loadSparklines, 20000);
-setInterval(() => {
-  if (activeWorkspace === "monitor") {
-    refreshMonitorWall(false);
-  } else if ((activeWorkspace === "dashboard" || activeWorkspace === "watchlist") && inspectorState.symbol) {
-    refreshInspectorChart(false);
-  }
-}, 25000);
+rescheduleAutoRefresh();

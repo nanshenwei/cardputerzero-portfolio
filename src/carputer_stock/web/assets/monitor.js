@@ -865,13 +865,13 @@ async function fetchMonitorWallCharts(specs, forceRefresh) {
 }
 
 function refreshMonitorWall(forceRefresh) {
-  const preset = getActiveMonitorPreset();
-  if (!preset) {
-    return;
-  }
-  const specs = resolveMonitorTileSpecs(preset);
-  renderMonitorWall(false);
-  fetchMonitorWallCharts(specs, Boolean(forceRefresh));
+    const preset = getActiveMonitorPreset();
+    if (!preset) {
+        return Promise.resolve();
+    }
+    const specs = resolveMonitorTileSpecs(preset);
+    renderMonitorWall(false);
+    return fetchMonitorWallCharts(specs, Boolean(forceRefresh));
 }
 
 function updateActivePresetAndSave(mutator, statusText, refetch) {

@@ -11,7 +11,7 @@
 
 from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal, DecimalException
 import threading
@@ -23,6 +23,7 @@ from carputer_stock.domain.indicators import (
     compute_price_moving_averages,
     merge_live_quote_into_intraday,
     merge_live_quote_into_kline_bars,
+    minute_hhmm_to_slot,
 )
 from carputer_stock.domain.market_hours import (
     CHINA_TZ,
@@ -57,8 +58,10 @@ _LOGGER = get_logger("service.market_chart")
 
 _MAX_CHART_LRU_ENTRIES = 32
 _MAX_SPARKLINE_ENTRIES = 60
+_CHART_MEM_IDLE_TTL_TRADING = 300.0
+_CHART_MEM_IDLE_TTL_IDLE = 60.0
 _FULL_SYNC_MAX_AGE_DAYS = 7
-_SPARKLINE_WARM_INTERVAL_TRADING = 90.0
+_SPARKLINE_WARM_INTERVAL_TRADING = 45.0
 _SPARKLINE_WARM_INTERVAL_IDLE = 300.0
 _SPARKLINE_THROTTLE_SECONDS = 0.8
 _SPARKLINE_MAX_CONSECUTIVE_ERRORS = 2
@@ -140,6 +143,40 @@ def _downsample_for_sparkline(
     return tuple(sampled)
 
 
+def _merge_live_quote_into_sparkline(
+    spark: SparklineSnapshot,
+    quote: Quote | None,
+    now_dt: datetime,
+) -> SparklineSnapshot:
+    """盘中将实时 Quote 末价融合至缩略分时末端（不改底层缓存、不发公网请求）。"""
+    if quote is None or quote.is_suspended or quote.last_price <= ZERO:
+        return spark
+
+    if spark.trading_date and now_dt.date().isoformat() != spark.trading_date:
+        return spark
+
+    hhmm = now_dt.strftime("%H:%M")
+    slot = minute_hhmm_to_slot(hhmm)
+    if slot is None:
+        return spark
+
+    prev_close = quote.prev_close if quote.prev_close > ZERO else spark.prev_close
+    if not spark.points:
+        return replace(spark, prev_close=prev_close, points=((hhmm, quote.last_price),))
+
+    last_minute, _ = spark.points[-1]
+    last_slot = minute_hhmm_to_slot(last_minute)
+    if last_slot is not None and slot < last_slot:
+        return spark
+
+    if last_minute == hhmm:
+        updated_points = spark.points[:-1] + ((hhmm, quote.last_price),)
+    else:
+        updated_points = spark.points + ((hhmm, quote.last_price),)
+
+    return replace(spark, prev_close=prev_close, points=updated_points)
+
+
 def _days_between_iso(older_iso: str, newer_iso: str) -> int:
     """计算两个 'YYYY-MM-DD' 字符串相差天数，解析失败返回较大值触发校准。"""
     try:
@@ -183,6 +220,25 @@ def _normalize_cached_intraday_averages(points: tuple[IntradayPoint, ...]) -> tu
     return tuple(normalized)
 
 
+@dataclass(frozen=True)
+class _ChartBaseEntry:
+    """SQLite 基础行情序列的只读内存镜像（随缓存库写版本自动失效）。"""
+
+    store_revision: int
+    intraday_points: tuple[IntradayPoint, ...] = ()
+    intraday_meta: IntradayCacheMeta | None = None
+    kline_bars: tuple[KlineBar, ...] = ()
+    kline_meta: KlineCacheMeta | None = None
+
+
+@dataclass(frozen=True)
+class _ChartRenderEntry:
+    """含实时融合、MA 均线与成交标记的组装快照，输入签名未变时零计算直接复用。"""
+
+    signature: tuple[object, ...]
+    snapshot: ChartSnapshot
+
+
 class MarketChartService:
     """线程安全的个股分时/K 线走势协调与缓存服务。
 
@@ -212,7 +268,11 @@ class MarketChartService:
         self._lock = threading.RLock()
         self._active_provider_index = 0
         self._chart_lru: OrderedDict[tuple[str, ChartPeriod], ChartSnapshot] = OrderedDict()
+        self._base_lru: OrderedDict[tuple[str, ChartPeriod], _ChartBaseEntry] = OrderedDict()
+        self._render_lru: OrderedDict[tuple[str, ChartPeriod], _ChartRenderEntry] = OrderedDict()
         self._sparkline_lru: OrderedDict[str, SparklineSnapshot] = OrderedDict()
+        self._last_chart_access_epoch = 0.0
+        self._warmer_tls = threading.local()
         self._spark_trade_revision = portfolio_service.get_trade_revision()
         self._visible_spark_symbols: tuple[str, ...] = ()
         self._sparkline_warm_cursor = 0
@@ -255,7 +315,7 @@ class MarketChartService:
         period: ChartPeriod,
         force_refresh: bool = False,
     ) -> ChartSnapshot:
-        """获取指定标的与周期的走势快照（优先命中本地独立缓存库，必要时增量拉取并融合实时价）。"""
+        """获取标的走势快照（优先命中内存镜像与本地缓存，必要时增量拉取并融合实时价）。"""
         symbol = normalize_symbol(raw_symbol)
         now_dt = _to_china_dt(self._clock())
         now_epoch = self._epoch_clock()
@@ -263,6 +323,28 @@ class MarketChartService:
         effective_date = resolve_effective_trading_date(now_dt).isoformat()
         quote = self._portfolio_service.get_quote(symbol)
         stock_name = self._portfolio_service.get_symbol_display_name(symbol)
+        trade_revision = self._portfolio_service.get_trade_revision()
+        store_revision = self._store_write_revision()
+        is_warmer = self._is_background_warmer()
+        if not is_warmer:
+            with self._lock:
+                self._last_chart_access_epoch = now_epoch
+
+        if not force_refresh and store_revision is not None:
+            fast_snapshot = self._try_resolve_from_memory(
+                symbol=symbol,
+                period=period,
+                stock_name=stock_name,
+                quote=quote,
+                now_dt=now_dt,
+                now_epoch=now_epoch,
+                session_state=session_state,
+                effective_date=effective_date,
+                store_revision=store_revision,
+                trade_revision=trade_revision,
+            )
+            if fast_snapshot is not None:
+                return fast_snapshot
 
         if period == ChartPeriod.INTRADAY:
             snapshot = self._resolve_intraday_chart(
@@ -296,11 +378,26 @@ class MarketChartService:
         if date_range:
             trades = self._portfolio_service.get_chart_trades(symbol, *date_range)
             snapshot = replace(snapshot, trade_markers=group_chart_trades(snapshot, trades))
+        store_rev_after = self._store_write_revision()
         with self._lock:
             if revision == self._spark_revision_locked():
                 if period == ChartPeriod.INTRADAY:
                     self._update_sparkline_from_chart(snapshot)
-                self._put_chart_lru(symbol, period, snapshot)
+                if not is_warmer:
+                    self._put_chart_lru(symbol, period, snapshot)
+                    if store_rev_after is not None and not snapshot.is_stale and not snapshot.error_message:
+                        render_sig = self._build_render_signature(
+                            store_revision=store_rev_after,
+                            trade_revision=revision,
+                            stock_name=stock_name,
+                            period=period,
+                            session_state=session_state,
+                            effective_date=effective_date,
+                            now_dt=now_dt,
+                            quote=quote,
+                        )
+                        cached_copy = snapshot if snapshot.cache_hit else replace(snapshot, cache_hit=True)
+                        self._put_render_lru_locked(symbol, period, _ChartRenderEntry(render_sig, cached_copy))
         return snapshot
 
     def get_cached_chart_nonblocking(
@@ -317,6 +414,7 @@ class MarketChartService:
         with self._lock:
             cached = self._chart_lru.get((symbol, period))
             if cached is not None:
+                self._last_chart_access_epoch = self._epoch_clock()
                 self._chart_lru.move_to_end((symbol, period))
                 return cached
 
@@ -361,6 +459,7 @@ class MarketChartService:
         if revision != self._spark_trade_revision:
             self._sparkline_lru.clear()
             self._chart_lru.clear()
+            self._render_lru.clear()
             self._spark_trade_revision = revision
         return revision
 
@@ -417,7 +516,11 @@ class MarketChartService:
             if len(from_db) < len(missing_in_mem) and threading.current_thread() is not self._warmer_thread:
                 self._wake_event.set()
 
-        return result
+        now_dt = _to_china_dt(self._clock())
+        return {
+            sym: _merge_live_quote_into_sparkline(spark, self._portfolio_service.get_quote(sym), now_dt)
+            for sym, spark in result.items()
+        }
 
     def get_cache_stats(self) -> MarketCacheStats:
         """返回独立行情缓存库体积、条数与内存累计命中率统计。"""
@@ -431,9 +534,234 @@ class MarketChartService:
         """清空独立行情缓存库与内存图表缓存（绝不影响个人账本）。"""
         with self._lock:
             self._chart_lru.clear()
+            self._base_lru.clear()
+            self._render_lru.clear()
             self._sparkline_lru.clear()
+            self._last_chart_access_epoch = 0.0
         self._store.clear_all()
         return self.get_cache_stats()
+
+    def evict_idle_chart_cache(
+        self,
+        now_epoch: float | None = None,
+        session_state: MarketSessionState | None = None,
+    ) -> int:
+        """长期无人看图或非交易闲置时回收内存中的完整图表镜像，仅留 SQLite 与缩略线。"""
+        current_epoch = self._epoch_clock() if now_epoch is None else now_epoch
+        current_session = (
+            classify_market_session(_to_china_dt(self._clock()))
+            if session_state is None
+            else session_state
+        )
+        idle_ttl = (
+            _CHART_MEM_IDLE_TTL_TRADING
+            if current_session in _ACTIVE_SESSIONS
+            else _CHART_MEM_IDLE_TTL_IDLE
+        )
+        with self._lock:
+            if not (self._chart_lru or self._base_lru or self._render_lru):
+                return 0
+            if (
+                self._last_chart_access_epoch > 0.0
+                and (current_epoch - self._last_chart_access_epoch) < idle_ttl
+            ):
+                return 0
+            evicted = max(len(self._chart_lru), len(self._base_lru), len(self._render_lru))
+            self._chart_lru.clear()
+            self._base_lru.clear()
+            self._render_lru.clear()
+            return evicted
+
+    def _is_background_warmer(self) -> bool:
+        """判断当前调用是否来自后台预热，避免后台缩略线预热把完整图表塞满内存 LRU。"""
+        return bool(getattr(self._warmer_tls, "active", False)) or (
+            threading.current_thread() is self._warmer_thread
+        )
+
+    def _has_resident_chart_cache(self) -> bool:
+        """判断内存中是否仍驻留完整走势图镜像。"""
+        with self._lock:
+            return bool(self._chart_lru or self._base_lru or self._render_lru)
+
+    def _store_write_revision(self) -> int | None:
+        """读取底层 SQLite 缓存的写入版本号；测试替身未实现时返回 None 回退直读。"""
+        raw = getattr(self._store, "write_revision", None)
+        return raw if isinstance(raw, int) and not isinstance(raw, bool) else None
+
+    @staticmethod
+    def _build_render_signature(
+        store_revision: int,
+        trade_revision: int,
+        stock_name: str,
+        period: ChartPeriod,
+        session_state: MarketSessionState,
+        effective_date: str,
+        now_dt: datetime,
+        quote: Quote | None,
+    ) -> tuple[object, ...]:
+        """构建组装结果缓存签名，覆盖全部会影响曲线、均线与标记的输入。"""
+        if quote is None:
+            quote_sig: object = None
+        elif period == ChartPeriod.INTRADAY:
+            quote_sig = (
+                quote.last_price,
+                quote.prev_close,
+                quote.volume_lots,
+                quote.is_suspended,
+                now_dt.strftime("%H:%M"),
+            )
+        elif period in (ChartPeriod.D1, ChartPeriod.W1, ChartPeriod.MN1):
+            quote_sig = (
+                quote.last_price,
+                quote.prev_close,
+                quote.open_price,
+                quote.high_price,
+                quote.low_price,
+                quote.volume_lots,
+                quote.amount_wan,
+                quote.is_suspended,
+            )
+        else:
+            quote_sig = (quote.prev_close,)
+
+        return (store_revision, trade_revision, stock_name, session_state, effective_date, quote_sig)
+
+    def _try_resolve_from_memory(
+        self,
+        symbol: str,
+        period: ChartPeriod,
+        stock_name: str,
+        quote: Quote | None,
+        now_dt: datetime,
+        now_epoch: float,
+        session_state: MarketSessionState,
+        effective_date: str,
+        store_revision: int,
+        trade_revision: int,
+    ) -> ChartSnapshot | None:
+        """在写版本与 TTL 均有效时直接从内存镜像返回，跳过 SQLite 读与重复均线计算。"""
+        key = (symbol, period)
+        with self._lock:
+            base = self._base_lru.get(key)
+            if base is None or base.store_revision != store_revision:
+                return None
+            self._base_lru.move_to_end(key)
+
+        if period == ChartPeriod.INTRADAY:
+            if not self._is_intraday_cache_fresh(
+                points=base.intraday_points,
+                meta=base.intraday_meta,
+                now_epoch=now_epoch,
+                session_state=session_state,
+                effective_date=effective_date,
+            ):
+                return None
+        elif not self._is_kline_cache_fresh(
+            period=period,
+            bars=base.kline_bars,
+            meta=base.kline_meta,
+            now_epoch=now_epoch,
+            session_state=session_state,
+            effective_date=effective_date,
+        ):
+            return None
+
+        render_sig = self._build_render_signature(
+            store_revision=store_revision,
+            trade_revision=trade_revision,
+            stock_name=stock_name,
+            period=period,
+            session_state=session_state,
+            effective_date=effective_date,
+            now_dt=now_dt,
+            quote=quote,
+        )
+        with self._lock:
+            cached_render = self._render_lru.get(key)
+            if cached_render is not None and cached_render.signature == render_sig:
+                self._render_lru.move_to_end(key)
+                self._metrics.increment("chart_cache_hit")
+                return cached_render.snapshot
+
+        self._metrics.increment("chart_cache_hit")
+        if period == ChartPeriod.INTRADAY:
+            assert base.intraday_meta is not None
+            merged_points = merge_live_quote_into_intraday(
+                base.intraday_points, quote, now_dt, base.intraday_meta.trading_date
+            )
+            prev_close = self._resolve_prev_close(base.intraday_meta.prev_close, quote, merged_points)
+            fetched_str = datetime.fromtimestamp(base.intraday_meta.last_fetched_epoch, tz=CHINA_TZ).strftime(
+                "%H:%M:%S"
+            )
+            prices = [point.price for point in merged_points]
+            ma5, ma10, ma20 = compute_price_moving_averages(prices)
+            snapshot = ChartSnapshot(
+                symbol=symbol,
+                name=stock_name,
+                period=ChartPeriod.INTRADAY,
+                trading_date=base.intraday_meta.trading_date,
+                prev_close=prev_close,
+                intraday_points=merged_points,
+                ma5=ma5,
+                ma10=ma10,
+                ma20=ma20,
+                source=base.intraday_meta.source,
+                cache_hit=True,
+                fetched_at=fetched_str,
+            )
+        else:
+            assert base.kline_meta is not None
+            merged_bars = merge_live_quote_into_kline_bars(base.kline_bars, period, quote, effective_date)
+            ma5, ma10, ma20 = compute_kline_moving_averages(merged_bars)
+            prev_close = self._resolve_kline_prev_close(merged_bars, quote)
+            fetched_str = datetime.fromtimestamp(base.kline_meta.last_fetched_epoch, tz=CHINA_TZ).strftime("%H:%M:%S")
+            snapshot = ChartSnapshot(
+                symbol=symbol,
+                name=stock_name,
+                period=period,
+                trading_date=effective_date,
+                prev_close=prev_close,
+                bars=merged_bars,
+                ma5=ma5,
+                ma10=ma10,
+                ma20=ma20,
+                source=base.kline_meta.source,
+                cache_hit=True,
+                fetched_at=fetched_str,
+            )
+
+        revision = self._portfolio_service.get_trade_revision()
+        date_range = chart_trade_dates(snapshot)
+        if date_range:
+            trades = self._portfolio_service.get_chart_trades(symbol, *date_range)
+            snapshot = replace(snapshot, trade_markers=group_chart_trades(snapshot, trades))
+        with self._lock:
+            if revision == self._spark_revision_locked():
+                if period == ChartPeriod.INTRADAY:
+                    self._update_sparkline_from_chart(snapshot)
+                self._put_chart_lru(symbol, period, snapshot)
+                if revision == trade_revision and self._store_write_revision() == store_revision:
+                    self._put_render_lru_locked(symbol, period, _ChartRenderEntry(render_sig, snapshot))
+        return snapshot
+
+    def _put_base_lru(self, symbol: str, period: ChartPeriod, entry: _ChartBaseEntry) -> None:
+        """写入有界内存基础行情镜像 LRU（后台缩略线预热不写入）。"""
+        if self._is_background_warmer():
+            return
+        key = (symbol, period)
+        with self._lock:
+            self._base_lru[key] = entry
+            self._base_lru.move_to_end(key)
+            while len(self._base_lru) > _MAX_CHART_LRU_ENTRIES:
+                self._base_lru.popitem(last=False)
+
+    def _put_render_lru_locked(self, symbol: str, period: ChartPeriod, entry: _ChartRenderEntry) -> None:
+        """在持锁状态下写入有界组装结果 LRU。"""
+        key = (symbol, period)
+        self._render_lru[key] = entry
+        self._render_lru.move_to_end(key)
+        while len(self._render_lru) > _MAX_CHART_LRU_ENTRIES:
+            self._render_lru.popitem(last=False)
 
     def _resolve_intraday_chart(
         self,
@@ -447,6 +775,7 @@ class MarketChartService:
         force_refresh: bool,
     ) -> ChartSnapshot:
         """按交易时段策略解析单只标的的当日分时走势快照。"""
+        store_rev_before = self._store_write_revision()
         cached_points, meta = self._store.load_intraday_series(symbol)
         cached_points = _normalize_cached_intraday_averages(cached_points)
 
@@ -459,6 +788,16 @@ class MarketChartService:
         )
 
         if is_hit and meta is not None:
+            if store_rev_before is not None and self._store_write_revision() == store_rev_before:
+                self._put_base_lru(
+                    symbol,
+                    ChartPeriod.INTRADAY,
+                    _ChartBaseEntry(
+                        store_revision=store_rev_before,
+                        intraday_points=cached_points,
+                        intraday_meta=meta,
+                    ),
+                )
             self._metrics.increment("chart_cache_hit")
             merged_points = merge_live_quote_into_intraday(cached_points, quote, now_dt, meta.trading_date)
             prev_close = self._resolve_prev_close(meta.prev_close, quote, merged_points)
@@ -496,6 +835,25 @@ class MarketChartService:
                     fetched_epoch=now_epoch,
                     is_final=is_final,
                 )
+                saved_rev = self._store_write_revision()
+                if saved_rev is not None:
+                    saved_meta = IntradayCacheMeta(
+                        symbol=symbol,
+                        trading_date=resolved_date,
+                        prev_close=prev_close,
+                        last_fetched_epoch=now_epoch,
+                        source=remote.source,
+                        is_final=is_final,
+                    )
+                    self._put_base_lru(
+                        symbol,
+                        ChartPeriod.INTRADAY,
+                        _ChartBaseEntry(
+                            store_revision=saved_rev,
+                            intraday_points=_normalize_cached_intraday_averages(remote.points),
+                            intraday_meta=saved_meta,
+                        ),
+                    )
             merged_points = merge_live_quote_into_intraday(remote.points, quote, now_dt, resolved_date)
             return ChartSnapshot(
                 symbol=symbol,
@@ -550,6 +908,7 @@ class MarketChartService:
         force_refresh: bool,
     ) -> ChartSnapshot:
         """按分级缓存策略解析多周期前复权 K 线，并计算 MA5/MA10/MA20。"""
+        store_rev_before = self._store_write_revision()
         cached_bars, meta = self._store.load_kline_bars(symbol, period, limit=_INITIAL_FETCH_COUNTS[period])
         is_hit = (not force_refresh) and self._is_kline_cache_fresh(
             period=period,
@@ -561,6 +920,16 @@ class MarketChartService:
         )
 
         if is_hit and meta is not None:
+            if store_rev_before is not None and self._store_write_revision() == store_rev_before:
+                self._put_base_lru(
+                    symbol,
+                    period,
+                    _ChartBaseEntry(
+                        store_revision=store_rev_before,
+                        kline_bars=cached_bars,
+                        kline_meta=meta,
+                    ),
+                )
             self._metrics.increment("chart_cache_hit")
             merged_bars = merge_live_quote_into_kline_bars(cached_bars, period, quote, effective_date)
             ma5, ma10, ma20 = compute_kline_moving_averages(merged_bars)
@@ -613,7 +982,25 @@ class MarketChartService:
                     sync_date=effective_date if is_full_write else "",
                     max_keep=_MAX_KEEP_BARS[period],
                 )
-            reloaded_bars, _ = self._store.load_kline_bars(symbol, period, limit=_INITIAL_FETCH_COUNTS[period])
+            reload_rev = self._store_write_revision()
+            reloaded_bars, reloaded_meta = self._store.load_kline_bars(
+                symbol, period, limit=_INITIAL_FETCH_COUNTS[period]
+            )
+            if (
+                reload_rev is not None
+                and reloaded_meta is not None
+                and reloaded_bars
+                and self._store_write_revision() == reload_rev
+            ):
+                self._put_base_lru(
+                    symbol,
+                    period,
+                    _ChartBaseEntry(
+                        store_revision=reload_rev,
+                        kline_bars=reloaded_bars,
+                        kline_meta=reloaded_meta,
+                    ),
+                )
             final_bars = reloaded_bars if reloaded_bars else remote.bars
             merged_bars = merge_live_quote_into_kline_bars(final_bars, period, quote, effective_date)
             ma5, ma10, ma20 = compute_kline_moving_averages(merged_bars)
@@ -836,6 +1223,7 @@ class MarketChartService:
                 if visible:
                     self.get_sparklines(visible)
                 self.warm_sparklines_once()
+                self.evict_idle_chart_cache()
             except Exception as exc:
                 _LOGGER.warning("后台 Sparkline 预热轮次异常: %s", str(exc))
 
@@ -845,6 +1233,8 @@ class MarketChartService:
                 if session in _ACTIVE_SESSIONS
                 else _SPARKLINE_WARM_INTERVAL_IDLE
             )
+            if session not in _ACTIVE_SESSIONS and self._has_resident_chart_cache():
+                sleep_sec = min(sleep_sec, _CHART_MEM_IDLE_TTL_IDLE)
             self._wake_event.wait(timeout=sleep_sec)
 
     def warm_sparklines_once(self) -> int:
@@ -854,25 +1244,30 @@ class MarketChartService:
             return 0
         warmed = 0
         consecutive_errors = 0
-        for _ in range(min(len(symbols), _SPARKLINE_WARM_BATCH_SIZE)):
-            if self._stop_event.is_set():
-                break
-            with self._lock:
-                index = self._sparkline_warm_cursor % len(symbols)
-                sym = symbols[index]
-                self._sparkline_warm_cursor = (index + 1) % len(symbols)
-            snap = self.get_chart(sym, ChartPeriod.INTRADAY, force_refresh=False)
-            if snap.intraday_points and not snap.error_message:
-                warmed += 1
-                consecutive_errors = 0
-            elif snap.error_message:
-                consecutive_errors += 1
-                if consecutive_errors >= _SPARKLINE_MAX_CONSECUTIVE_ERRORS:
-                    _LOGGER.warning("后台 Sparkline 预热连续失败 %d 次，本轮提前退避", consecutive_errors)
+        prev_warmer = bool(getattr(self._warmer_tls, "active", False))
+        self._warmer_tls.active = True
+        try:
+            for _ in range(min(len(symbols), _SPARKLINE_WARM_BATCH_SIZE)):
+                if self._stop_event.is_set():
                     break
+                with self._lock:
+                    index = self._sparkline_warm_cursor % len(symbols)
+                    sym = symbols[index]
+                    self._sparkline_warm_cursor = (index + 1) % len(symbols)
+                snap = self.get_chart(sym, ChartPeriod.INTRADAY, force_refresh=False)
+                if snap.intraday_points and not snap.error_message:
+                    warmed += 1
+                    consecutive_errors = 0
+                elif snap.error_message:
+                    consecutive_errors += 1
+                    if consecutive_errors >= _SPARKLINE_MAX_CONSECUTIVE_ERRORS:
+                        _LOGGER.warning("后台 Sparkline 预热连续失败 %d 次，本轮提前退避", consecutive_errors)
+                        break
 
-            if not snap.cache_hit:
-                self._stop_event.wait(timeout=_SPARKLINE_THROTTLE_SECONDS)
+                if not snap.cache_hit:
+                    self._stop_event.wait(timeout=_SPARKLINE_THROTTLE_SECONDS)
+        finally:
+            self._warmer_tls.active = prev_warmer
 
         return warmed
 

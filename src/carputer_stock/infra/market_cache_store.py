@@ -75,11 +75,18 @@ class SqliteMarketCacheStore:
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
         self._lock = threading.RLock()
+        self._write_revision = 0
 
     @property
     def db_path(self) -> Path:
         """独立行情缓存 SQLite 文件路径。"""
         return self._db_path
+
+    @property
+    def write_revision(self) -> int:
+        """单调递增的缓存写入版本号，供上层内存镜像零 IO 检测落盘变更。"""
+        with self._lock:
+            return self._write_revision
 
     def save_kline_bars(
         self,
@@ -186,6 +193,7 @@ class SqliteMarketCacheStore:
                         ),
                     )
                     conn.commit()
+                    self._write_revision += 1
             except sqlite3.DatabaseError as exc:
                 _LOGGER.warning("行情缓存库写入 K 线异常，将自动重建缓存库: %s", str(exc))
                 self._rebuild_empty_db_locked()
@@ -348,6 +356,7 @@ class SqliteMarketCacheStore:
                         (symbol, symbol),
                     )
                     conn.commit()
+                    self._write_revision += 1
             except sqlite3.DatabaseError as exc:
                 _LOGGER.warning("行情缓存库写入分时异常，将自动重建缓存库: %s", str(exc))
                 self._rebuild_empty_db_locked()
@@ -522,6 +531,7 @@ class SqliteMarketCacheStore:
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             self._create_tables(conn)
+        self._write_revision += 1
 
     def _create_tables(self, conn: sqlite3.Connection) -> None:
         """创建行情缓存表与索引。"""

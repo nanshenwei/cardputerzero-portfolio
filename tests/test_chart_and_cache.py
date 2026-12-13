@@ -771,6 +771,230 @@ class TestMarketChartServiceAndWebApi(unittest.TestCase):
             # 连续失败 2 次后提前终止预热循环，不会打满全部 4 只股票
             self.assertEqual(failing.intraday_calls, 2)
 
+    def test_get_sparklines_fuses_live_quote_without_network_during_trading(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            trading_now = datetime(2026, 12, 2, 10, 15, tzinfo=CHINA_TZ)
+            store = SqliteMarketCacheStore(root / "market_cache.db")
+            store.save_intraday_series(
+                symbol="sh600519",
+                trading_date="2026-12-02",
+                prev_close=Decimal("1460.00"),
+                points=(
+                    IntradayPoint("09:30", Decimal("1465.00"), Decimal("1465.00"), Decimal("100"), Decimal("100")),
+                    IntradayPoint("10:14", Decimal("1470.00"), Decimal("1468.00"), Decimal("200"), Decimal("300")),
+                ),
+                source="tencent",
+                fetched_epoch=trading_now.timestamp(),
+                is_final=False,
+            )
+
+            live_quote = Quote(
+                symbol="sh600519",
+                name="贵州茅台",
+                last_price=Decimal("1488.50"),
+                prev_close=Decimal("1460.00"),
+                open_price=Decimal("1465.00"),
+                high_price=Decimal("1490.00"),
+                low_price=Decimal("1462.00"),
+                source="tencent",
+            )
+            portfolio = Mock()
+            portfolio.get_tracked_symbols.return_value = ["sh600519"]
+            portfolio.get_quote.return_value = live_quote
+            portfolio.get_trade_revision.return_value = 0
+            portfolio.get_chart_trades.return_value = ()
+
+            provider = _StubChartProvider("tencent", should_fail=True)
+            service = MarketChartService(
+                cache_store=store,
+                providers=[provider],
+                portfolio_service=portfolio,
+                metrics=MetricsRegistry(),
+                clock=lambda: trading_now,
+                epoch_clock=trading_now.timestamp,
+            )
+
+            sparks = service.get_sparklines(["sh600519"])
+            self.assertEqual(provider.intraday_calls, 0)
+            self.assertIn("sh600519", sparks)
+            self.assertEqual(sparks["sh600519"].points[-1], ("10:15", Decimal("1488.50")))
+
+            # 休市时段不再向历史日期或收市序列追加盘中点
+            closed_now = datetime(2026, 12, 2, 16, 0, tzinfo=CHINA_TZ)
+            service_closed = MarketChartService(
+                cache_store=store,
+                providers=[provider],
+                portfolio_service=portfolio,
+                metrics=MetricsRegistry(),
+                clock=lambda: closed_now,
+                epoch_clock=closed_now.timestamp,
+            )
+            closed_sparks = service_closed.get_sparklines(["sh600519"])
+            self.assertEqual(closed_sparks["sh600519"].points[-1], ("10:14", Decimal("1470.00")))
+
+    def test_memory_fast_path_skips_sqlite_and_ma_until_quote_or_store_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            trading_now = datetime(2026, 12, 2, 10, 15, tzinfo=CHINA_TZ)
+            store = SqliteMarketCacheStore(root / "market_cache.db")
+            store.save_intraday_series(
+                symbol="sh600519",
+                trading_date="2026-12-02",
+                prev_close=Decimal("1460.00"),
+                points=(
+                    IntradayPoint("09:30", Decimal("1465.00"), Decimal("1465.00"), Decimal("100"), Decimal("100")),
+                    IntradayPoint("10:14", Decimal("1470.00"), Decimal("1468.00"), Decimal("200"), Decimal("300")),
+                ),
+                source="tencent",
+                fetched_epoch=trading_now.timestamp(),
+                is_final=False,
+            )
+
+            current_quote = Quote(
+                symbol="sh600519",
+                name="贵州茅台",
+                last_price=Decimal("1472.00"),
+                prev_close=Decimal("1460.00"),
+                open_price=Decimal("1465.00"),
+                high_price=Decimal("1475.00"),
+                low_price=Decimal("1462.00"),
+                source="tencent",
+            )
+            portfolio = Mock()
+            portfolio.get_quote.side_effect = lambda _sym: current_quote
+            portfolio.get_symbol_display_name.return_value = "贵州茅台"
+            portfolio.get_trade_revision.return_value = 1
+            portfolio.get_chart_trades.return_value = ()
+
+            provider = _StubChartProvider("tencent", should_fail=True)
+            service = MarketChartService(
+                cache_store=store,
+                providers=[provider],
+                portfolio_service=portfolio,
+                metrics=MetricsRegistry(),
+                clock=lambda: trading_now,
+                epoch_clock=trading_now.timestamp,
+            )
+
+            # 首次查询从 SQLite 载入并写入内存镜像
+            first = service.get_chart("sh600519", ChartPeriod.INTRADAY)
+            self.assertTrue(first.cache_hit)
+            self.assertEqual(first.intraday_points[-1].price, Decimal("1472.00"))
+
+            # 同价同分钟再次查询：零 SQLite 读取、零均线重算
+            with (
+                patch.object(store, "load_intraday_series", wraps=store.load_intraday_series) as db_read,
+                patch(
+                    "carputer_stock.service.market_chart_service.compute_price_moving_averages",
+                    side_effect=AssertionError("同价缓存命中不应重算均线"),
+                ) as ma_calc,
+            ):
+                second = service.get_chart("sh600519", ChartPeriod.INTRADAY)
+                self.assertEqual(db_read.call_count, 0)
+                self.assertEqual(ma_calc.call_count, 0)
+                self.assertTrue(second.cache_hit)
+                self.assertEqual(second.intraday_points[-1].price, Decimal("1472.00"))
+
+            # 实时价跳动：仍跳过 SQLite 读取，直接从内存基础序列融合最新价
+            current_quote = Quote(
+                symbol="sh600519",
+                name="贵州茅台",
+                last_price=Decimal("1488.88"),
+                prev_close=Decimal("1460.00"),
+                open_price=Decimal("1465.00"),
+                high_price=Decimal("1490.00"),
+                low_price=Decimal("1462.00"),
+                source="tencent",
+            )
+            with patch.object(store, "load_intraday_series", wraps=store.load_intraday_series) as db_read:
+                third = service.get_chart("sh600519", ChartPeriod.INTRADAY)
+                self.assertEqual(db_read.call_count, 0)
+                self.assertTrue(third.cache_hit)
+                self.assertEqual(third.intraday_points[-1].price, Decimal("1488.88"))
+
+            # 底层 SQLite 发生写入后，write_revision 变化触发自动失效并重读
+            store.save_intraday_series(
+                symbol="sh600519",
+                trading_date="2026-12-02",
+                prev_close=Decimal("1460.00"),
+                points=(
+                    IntradayPoint("09:30", Decimal("1465.00"), Decimal("1465.00"), Decimal("100"), Decimal("100")),
+                    IntradayPoint("10:15", Decimal("1489.00"), Decimal("1475.00"), Decimal("500"), Decimal("800")),
+                ),
+                source="eastmoney",
+                fetched_epoch=trading_now.timestamp(),
+                is_final=False,
+            )
+            with patch.object(store, "load_intraday_series", wraps=store.load_intraday_series) as db_read:
+                fourth = service.get_chart("sh600519", ChartPeriod.INTRADAY)
+                self.assertEqual(db_read.call_count, 1)
+                self.assertEqual(fourth.source, "eastmoney")
+
+    def test_idle_chart_cache_eviction_and_warmer_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            now_holder = [datetime(2026, 12, 2, 10, 15, tzinfo=CHINA_TZ)]
+            store = SqliteMarketCacheStore(root / "market_cache.db")
+            store.save_intraday_series(
+                symbol="sh600519",
+                trading_date="2026-12-02",
+                prev_close=Decimal("1460.00"),
+                points=(
+                    IntradayPoint("09:30", Decimal("1465.00"), Decimal("1465.00"), Decimal("100"), Decimal("100")),
+                    IntradayPoint("10:15", Decimal("1470.00"), Decimal("1468.00"), Decimal("200"), Decimal("300")),
+                ),
+                source="tencent",
+                fetched_epoch=now_holder[0].timestamp(),
+                is_final=False,
+            )
+
+            portfolio = Mock()
+            portfolio.get_tracked_symbols.return_value = ["sh600519"]
+            portfolio.get_quote.return_value = None
+            portfolio.get_symbol_display_name.return_value = "贵州茅台"
+            portfolio.get_trade_revision.return_value = 0
+            portfolio.get_chart_trades.return_value = ()
+
+            provider = _StubChartProvider("tencent", should_fail=True)
+            service = MarketChartService(
+                cache_store=store,
+                providers=[provider],
+                portfolio_service=portfolio,
+                metrics=MetricsRegistry(),
+                clock=lambda: now_holder[0],
+                epoch_clock=lambda: now_holder[0].timestamp(),
+            )
+
+            # 1. 后台缩略线预热不应把完整图表塞进 _chart_lru / _base_lru / _render_lru
+            self.assertEqual(service.warm_sparklines_once(), 1)
+            self.assertEqual(service.get_cached_chart_nonblocking("sh600519", ChartPeriod.INTRADAY), None)
+            self.assertEqual(service.evict_idle_chart_cache(), 0)
+
+            # 2. 用户主动查询后写入内存镜像，盘中 5 分钟内不被回收
+            snap = service.get_chart("sh600519", ChartPeriod.INTRADAY)
+            self.assertTrue(snap.cache_hit)
+            self.assertIsNotNone(service.get_cached_chart_nonblocking("sh600519", ChartPeriod.INTRADAY))
+            t0 = now_holder[0].timestamp()
+            self.assertEqual(service.evict_idle_chart_cache(now_epoch=t0 + 299.0), 0)
+
+            # 3. 盘中超过 5 分钟无人访问自动回收内存镜像，释放后仍可从 SQLite 无网重读
+            self.assertEqual(service.evict_idle_chart_cache(now_epoch=t0 + 301.0), 1)
+            self.assertIsNone(service.get_cached_chart_nonblocking("sh600519", ChartPeriod.INTRADAY))
+            reloaded = service.get_chart("sh600519", ChartPeriod.INTRADAY)
+            self.assertTrue(reloaded.cache_hit)
+            self.assertEqual(provider.intraday_calls, 0)
+
+            # 4. 盘后/休市只需闲置 60 秒即回收内存镜像
+            closed_dt = datetime(2026, 12, 2, 16, 0, tzinfo=CHINA_TZ)
+            now_holder[0] = closed_dt
+            service.get_chart("sh600519", ChartPeriod.INTRADAY)
+            self.assertEqual(
+                service.evict_idle_chart_cache(now_epoch=closed_dt.timestamp() + 61.0),
+                1,
+            )
+            self.assertIsNone(service.get_cached_chart_nonblocking("sh600519", ChartPeriod.INTRADAY))
+
 
 if __name__ == "__main__":
     unittest.main()

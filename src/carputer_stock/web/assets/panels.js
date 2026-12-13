@@ -1342,6 +1342,9 @@ async function saveRuntimeSettings() {
   }
   if (latestLedger && data.runtime_settings) {
     latestLedger.runtime_settings = data.runtime_settings;
+    if (typeof rescheduleAutoRefresh === "function") {
+      rescheduleAutoRefresh();
+    }
   }
   setMsg("settingsMsg", "运行频率、显示风格与图表设置已保存并实时生效", false);
 }

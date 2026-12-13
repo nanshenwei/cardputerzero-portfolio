@@ -1046,3 +1046,254 @@ test("紧接着保存主题也会回退并提示失败的排序，启动读配�
     requests[5].resolve({ ok: true, json: async () => ({ ok: true, monitor_config: initial }) });
     assert.equal(await customReorder, true);
 });
+
+test("放大弹窗接入自适应静默刷新、正确填充估值与更新脚注，并在关闭时刷新底层视图", async () => {
+    const appSource = readFileSync(path.join(__dirname, "../src/carputer_stock/web/assets/app.js"), "utf8");
+    const elements = new Map();
+    const getEl = (id) => {
+        if (!elements.has(id)) {
+            const classes = new Set();
+            elements.set(id, {
+                id,
+                textContent: "",
+                innerHTML: "",
+                value: "",
+                checked: true,
+                style: {},
+                className: "",
+                classList: {
+                    add: name => classes.add(name),
+                    remove: name => classes.delete(name),
+                    toggle: (name, flag) => (flag === undefined
+                        ? (classes.has(name) ? (classes.delete(name), false) : (classes.add(name), true))
+                        : (flag ? (classes.add(name), true) : (classes.delete(name), false))),
+                    contains: name => classes.has(name),
+                },
+                setAttribute: () => {},
+                querySelector: () => ({ textContent: "" }),
+            });
+        }
+        return elements.get(id);
+    };
+
+    const docListeners = new Map();
+    const scheduled = [];
+    let nextTimerId = 1;
+    const chartRequests = [];
+    let chartResponses = [];
+    let monitorRefreshCalls = 0;
+
+    const documentStub = {
+        hidden: false,
+        body: { style: {} },
+        documentElement: {
+            dataset: { webTheme: "terminal" },
+            classList: { toggle: () => {} },
+            getAttribute: () => "terminal",
+            setAttribute: () => {},
+        },
+        getElementById: getEl,
+        querySelector: (selector) => {
+            if (selector === '[data-y-controls="modal"]' || selector === '[data-y-controls="inspector"]') {
+                const target = selector.includes("modal") ? "modal" : "inspector";
+                return {
+                    dataset: { yControls: target },
+                    style: {},
+                    querySelectorAll: () => [],
+                    querySelector: () => ({ textContent: "", style: {} }),
+                };
+            }
+            return null;
+        },
+        querySelectorAll: () => [],
+        addEventListener: (type, handler) => {
+            docListeners.set(type, handler);
+        },
+    };
+
+    class StubChartView {
+        constructor(canvas, redraw) {
+            this.canvas = canvas;
+            this.redraw = redraw;
+            this.meta = null;
+            this.hover = null;
+        }
+
+        selectSeries() {
+            this.meta = null;
+            this.hover = null;
+        }
+
+        draw(data) {
+            this.meta = {
+                mode: data.period === "intraday" ? "intraday" : "kline",
+                empty: false,
+                readoutHtml: `价格 ${data.valuation.last_price}`,
+                legendHtml: "",
+            };
+            return this.meta;
+        }
+    }
+
+    const context = {
+        URLSearchParams,
+        console,
+        performance: { now: () => 0 },
+        window: {
+            location: { hash: "" },
+            history: { state: null, replaceState: () => {} },
+            localStorage: { getItem: () => null, setItem: () => {} },
+            addEventListener: () => {},
+        },
+        document: documentStub,
+        requestAnimationFrame: cb => cb(),
+        setTimeout: (cb, ms) => {
+            const id = nextTimerId++;
+            scheduled.push({ id, cb, ms, cleared: false });
+            return id;
+        },
+        clearTimeout: (id) => {
+            const entry = scheduled.find(item => item.id === id);
+            if (entry) {
+                entry.cleared = true;
+            }
+        },
+        CHART_PERIODS: ["intraday", "1D", "1W", "1M", "5m", "15m", "30m", "60m"],
+        ChartView: StubChartView,
+        normalizeYScaleOption: value => value || "auto",
+        normalizeYZoomOption: value => Number(value) || 1,
+        sanitizeSymbolAttr: raw => String(raw || "").replace(/[^a-zA-Z0-9]/g, ""),
+        resolveChartPriceDecimals: data => (data && data.security_type === "ETF" ? 3 : 2),
+        buildValuationCardsHtml: data => `<div class="val">现价 ${data.valuation.last_price}</div>`,
+        syncKlineToolbar: () => {},
+        mountKlineToolbar: () => {},
+        redrawVisibleSparklines: () => {},
+        redrawAllMonitorTiles: () => {},
+        renderPositionsView: () => {},
+        renderWatchlistView: () => {},
+        renderClearedPositionsView: () => {},
+        syncMonitorToolbar: () => {},
+        renderMonitorWall: () => {},
+        updateMonitorTileHeaders: () => {},
+        refreshMonitorWall: () => {
+            monitorRefreshCalls += 1;
+            return Promise.resolve();
+        },
+        loadMonitorConfig: () => Promise.resolve(),
+        loadOcrConfig: () => Promise.resolve(),
+        loadClearedPositions: () => Promise.resolve(),
+        loadMarketCacheStats: () => Promise.resolve(),
+        initOcrPasteAndDrop: () => {},
+        monitorState: { config: { presets: [] }, tileViews: new Map(), focusFallback: false },
+        lookupLiveItemBySymbol: () => null,
+        fetch: async (url) => {
+            if (String(url).startsWith("/api/chart?")) {
+                chartRequests.push(String(url));
+                const next = chartResponses.shift();
+                if (next instanceof Error) {
+                    throw next;
+                }
+                return { ok: true, json: async () => next };
+            }
+            if (url === "/api/ledger") {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        account: { cash_available: "0", cash_frozen: "0" },
+                        positions: [],
+                        fee_profile: {},
+                        runtime_settings: { trading_poll_seconds: 2.0 },
+                    }),
+                };
+            }
+            if (url === "/api/snapshot") {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        session_state: "TRADING",
+                        session_label: "交易中",
+                        sync_health: "HEALTHY",
+                        positions: [],
+                        watchlist_groups: [],
+                    }),
+                };
+            }
+            return { ok: true, json: async () => ({ ok: true, items: {} }) };
+        },
+    };
+
+    const app = vm.runInNewContext(
+        appSource + "\n({ openChartModal, closeChartModal, refreshVisibleChart, resolveRefreshIntervals, " +
+        "switchWorkspace, triggerRefresh, modalChartState, setLedger: v => { latestLedger = v; }, " +
+        "setSnapshot: v => { latestSnapshot = v; } });",
+        context,
+    );
+    await new Promise(setImmediate);
+
+    // 1. 自适应频率随配置、时段和页面可见性变化
+    app.setLedger({ runtime_settings: { trading_poll_seconds: 2.0 } });
+    const tradingIntervals = app.resolveRefreshIntervals({ session_state: "TRADING" }, false);
+    assert.equal(tradingIntervals.snapshotMs, 2000);
+    assert.equal(tradingIntervals.singleChartMs, 2000);
+    assert.equal(tradingIntervals.monitorWallMs, 2000);
+    assert.equal(tradingIntervals.sparklineMs, 10000);
+
+    const closedIntervals = app.resolveRefreshIntervals({ session_state: "POST_CLOSE" }, false);
+    assert.equal(closedIntervals.snapshotMs, 15000);
+    assert.equal(closedIntervals.singleChartMs, 30000);
+    assert.equal(closedIntervals.monitorWallMs, 30000);
+
+    const hiddenIntervals = app.resolveRefreshIntervals({ session_state: "TRADING" }, true);
+    assert.equal(hiddenIntervals.snapshotMs, 15000);
+    assert.equal(hiddenIntervals.singleChartMs, 30000);
+
+    // 2. 切到监控墙后打开放大弹窗：估值区、成本勾选框与底部来源时间均应正确填充
+    app.switchWorkspace("monitor");
+    const firstPayload = {
+        ok: true,
+        symbol: "sh588710",
+        name: "科创半导体设备ETF",
+        period: "intraday",
+        security_type: "ETF",
+        avg_cost_price: "0.8230",
+        source: "tencent",
+        fetched_at: "10:01:05",
+        cache_hit: true,
+        valuation: { last_price: "0.831", prev_close: "0.820" },
+        intraday_points: [{ minute: "10:01", price: "0.831" }],
+    };
+    const secondPayload = {
+        ...firstPayload,
+        fetched_at: "10:01:08",
+        valuation: { last_price: "0.845", prev_close: "0.820" },
+        intraday_points: [{ minute: "10:01", price: "0.845" }],
+    };
+    chartResponses = [firstPayload, secondPayload, new Error("transient offline")];
+
+    app.openChartModal("sh588710", "intraday");
+    await new Promise(setImmediate);
+    assert.equal(getEl("chartModalPrice").textContent, "0.831");
+    assert.match(getEl("chartValGrid").innerHTML, /0\.831/);
+    assert.equal(getEl("chartCostWrap").style.display, "inline-flex");
+    assert.match(getEl("chartSourceFoot").textContent, /10:01:05/);
+    assert.equal(getEl("chartCanvasMsg").style.display, "none");
+
+    // 3. 自动刷新命中打开的大弹窗，静默更新现价与更新时间且不弹加载遮罩
+    const beforeRefreshMonitorCalls = monitorRefreshCalls;
+    await app.refreshVisibleChart(false);
+    assert.equal(monitorRefreshCalls, beforeRefreshMonitorCalls);
+    assert.equal(chartRequests.length, 2);
+    assert.equal(getEl("chartModalPrice").textContent, "0.845");
+    assert.match(getEl("chartValGrid").innerHTML, /0\.845/);
+    assert.match(getEl("chartSourceFoot").textContent, /10:01:08/);
+    assert.equal(getEl("chartCanvasMsg").style.display, "none");
+
+    // 4. 静默刷新偶发网络失败时，不应用错误遮罩覆盖已绘制的大图
+    await app.refreshVisibleChart(false);
+    assert.equal(getEl("chartCanvasMsg").style.display, "none");
+
+    // 5. 关闭大弹窗后立刻刷新底层的监控墙
+    app.closeChartModal();
+    assert.equal(app.modalChartState.open, false);
+    assert.equal(monitorRefreshCalls, beforeRefreshMonitorCalls + 1);
+});
