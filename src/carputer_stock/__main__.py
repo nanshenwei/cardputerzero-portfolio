@@ -38,9 +38,12 @@ from carputer_stock.web.server import StockWebServer
 
 if TYPE_CHECKING:
     from carputer_stock.platform.hardware import DeviceTelemetry, PlatformBackend
+    from carputer_stock.platform.zeropower import ZeroPowerScreenGuard
     from carputer_stock.ui.controller import UiController
 
 _LOGGER = get_logger("app.main")
+_ZEROPOWER_LEASE_FILENAME = "zeropower_takeover.json"
+_ZEROPOWER_STALE_CHECK_INTERVAL_SECONDS = 5.0
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -158,16 +161,30 @@ def main(argv: list[str] | None = None) -> int:
             daemon_client = candidate
             _LOGGER.info("已附着常驻后台守护进程(%s)，前台仅负责屏幕显示与按键交互", probe_url)
 
+    zeropower_guard: ZeroPowerScreenGuard | None = None
+    if sys.platform.startswith("linux") and mode in ("fb", "headless"):
+        from carputer_stock.platform.zeropower import ZeroPowerScreenGuard
+
+        zeropower_guard = ZeroPowerScreenGuard(
+            lease_path=config.db_path.parent / _ZEROPOWER_LEASE_FILENAME,
+        )
+
     if daemon_client is not None and backend is not None and controller is not None:
         try:
             daemon_client.start()
             last_render_key: object = None
             while not stop_requested and not controller.state.should_quit:
+                current_settings = daemon_client.get_runtime_settings()
+                if zeropower_guard is not None and mode == "fb":
+                    zeropower_guard.sync_takeover(
+                        current_settings.zeropower_takeover and current_settings.has_screen_power_control()
+                    )
+
                 last_render_key = _step_ui_loop(
                     backend=backend,
                     controller=controller,
                     snapshot=daemon_client.get_snapshot(),
-                    runtime_settings=daemon_client.get_runtime_settings(),
+                    runtime_settings=current_settings,
                     metric_snapshot=daemon_client.get_metrics(),
                     web_port=web_port,
                     frame_interval=frame_interval,
@@ -181,6 +198,8 @@ def main(argv: list[str] | None = None) -> int:
                     settings_updater=daemon_client.update_runtime_settings_async,
                 )
         finally:
+            if zeropower_guard is not None and mode == "fb":
+                zeropower_guard.release()
             backend.close()
             daemon_client.stop()
 
@@ -240,17 +259,33 @@ def main(argv: list[str] | None = None) -> int:
         market_chart.start()
         web_server.start()
         if backend is None or controller is None:
+            if zeropower_guard is not None:
+                zeropower_guard.recover_stale_lease()
+            last_stale_check = time.monotonic()
             while not stop_requested:
+                now_mono = time.monotonic()
+                if (
+                    zeropower_guard is not None
+                    and (now_mono - last_stale_check) >= _ZEROPOWER_STALE_CHECK_INTERVAL_SECONDS
+                ):
+                    zeropower_guard.recover_stale_lease()
+                    last_stale_check = now_mono
                 time.sleep(0.25)
             return 0
         last_render_key: object = None
 
         while not stop_requested and not controller.state.should_quit:
+            current_settings = portfolio_service.get_runtime_settings()
+            if zeropower_guard is not None and mode == "fb":
+                zeropower_guard.sync_takeover(
+                    current_settings.zeropower_takeover and current_settings.has_screen_power_control()
+                )
+
             last_render_key = _step_ui_loop(
                 backend=backend,
                 controller=controller,
                 snapshot=portfolio_service.get_snapshot(),
-                runtime_settings=portfolio_service.get_runtime_settings(),
+                runtime_settings=current_settings,
                 metric_snapshot=portfolio_service.get_metrics(),
                 web_port=web_server.bound_port,
                 frame_interval=frame_interval,
@@ -264,6 +299,8 @@ def main(argv: list[str] | None = None) -> int:
                 settings_updater=lambda patch: portfolio_service.update_runtime_settings(patch),
             )
     finally:
+        if zeropower_guard is not None and mode == "fb":
+            zeropower_guard.release()
         if backend is not None:
             backend.close()
         web_server.stop()
@@ -409,11 +446,12 @@ def _step_ui_loop(
         active_sym = controller.active_chart_symbol(snapshot)
         if active_sym and chart_reader is not None:
             active_chart_snapshot = chart_reader(active_sym, controller.state.chart_period)
-            refresh_intraday = (
-                controller.state.chart_period == ChartPeriod.INTRADAY
-                and controller.intraday_refresh_due(now_mono, snapshot.session_state)
+            refresh_due = controller.chart_refresh_due(
+                now_mono,
+                snapshot.session_state,
+                controller.state.chart_period,
             )
-            if chart_requester is not None and (active_chart_snapshot is None or refresh_intraday):
+            if chart_requester is not None and (active_chart_snapshot is None or refresh_due):
                 chart_requester(active_sym, controller.state.chart_period, False)
 
     sparklines = sparklines_reader(controller.visible_sparkline_symbols(snapshot)) if sparklines_reader else {}

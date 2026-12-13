@@ -669,11 +669,11 @@
             <div class="form-grid">
               <label class="field">盘中行情刷新间隔(秒)<input id="sTradingPoll" type="number" step="0.5" min="1" max="60" /></label>
               <label class="field">休市行情刷新间隔(秒)<input id="sIdlePoll" type="number" step="5" min="5" max="600" /></label>
-              <label class="field">无操作自动关屏(秒，0=关闭)<input id="sScreenOffIdle" type="number" step="30" min="0" max="86400" /></label>
+              <label class="field">无操作自动关屏(秒，0=关闭，开屏保护时不关)<input id="sScreenOffIdle" type="number" step="30" min="0" max="86400" /></label>
               <label class="field">定时自动开关屏
                 <select id="sScreenScheduleEnabled">
                   <option value="false">关闭</option>
-                  <option value="true">开启（按设定时刻自动亮/关屏）</option>
+                  <option value="true">开启（按设定时段自动亮/关屏）</option>
                 </select>
               </label>
               <label class="field">自动亮屏时间<input id="sScreenWakeTime" type="time" value="09:10" /></label>
@@ -684,15 +684,27 @@
                   <option value="false">每天</option>
                 </select>
               </label>
-              <label class="field">正常/唤醒亮度(10~100%)<input id="sBacklightActive" type="number" min="10" max="100" /></label>
-              <label class="field">盘后自动调暗
-                <select id="sBacklightTakeover">
-                  <option value="false">关闭</option>
-                  <option value="true">开启</option>
+              <label class="field">开屏时段不自动关屏
+                <select id="sScreenScheduleKeepOn">
+                  <option value="true">开启（定时开屏时段内不关屏，午休只变暗）</option>
+                  <option value="false">关闭（开屏时段内也按无操作超时关屏）</option>
                 </select>
               </label>
-              <label class="field">盘后调暗亮度(0=息屏)<input id="sBacklightDim" type="number" min="0" max="100" /></label>
-              <label class="field">收盘调暗超时(秒)<input id="sBacklightTimeout" type="number" min="10" max="3600" /></label>
+              <label class="field">正常/唤醒亮度(10~100%)<input id="sBacklightActive" type="number" min="10" max="100" /></label>
+              <label class="field">休盘/盘后自动调暗
+                <select id="sBacklightTakeover">
+                  <option value="false">关闭</option>
+                  <option value="true">开启（午休可变暗不关屏，休市可调暗）</option>
+                </select>
+              </label>
+              <label class="field">自动调暗亮度(0~100%)<input id="sBacklightDim" type="number" min="0" max="100" /></label>
+              <label class="field">自动调暗超时(秒)<input id="sBacklightTimeout" type="number" min="10" max="3600" /></label>
+              <label class="field">接管 ZeroPower 后台息屏
+                <select id="sZeropowerTakeover">
+                  <option value="true">开启（进前台暂停系统息屏，退出自动恢复）</option>
+                  <option value="false">关闭（不改动 ZeroPower 配置）</option>
+                </select>
+              </label>
               <label class="field">CardputerZero 屏幕风格（物理机按 T 热切）
                 <select id="sUiStyle">
                   <option value="terminal">像素终端风（默认）</option>

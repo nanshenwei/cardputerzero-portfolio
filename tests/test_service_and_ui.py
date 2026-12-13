@@ -784,6 +784,309 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
         )
         self.assertFalse(controller.state.is_screen_off)
 
+    def test_backlight_takeover_does_not_wake_at_midnight_or_outside_schedule(self) -> None:
+        """回归测试：盘前零点不解除调暗，定时开关屏窗口外也不因盘后调暗误亮屏。"""
+        from carputer_stock.domain.models import RuntimeSettings
+
+        # 场景 1：仅开启盘后调暗，零点 PRE_OPEN 保持调暗，直到 09:15 集合竞价才恢复亮度
+        takeover_only = RuntimeSettings(
+            backlight_takeover=True,
+            backlight_active_percent=80,
+            backlight_dim_percent=15,
+            backlight_idle_timeout_seconds=300,
+            screen_schedule_enabled=False,
+        )
+        ctrl = UiController(visible_rows=3, initial_monotonic=1000.0)
+        self.assertEqual(ctrl.evaluate_power_saving(MarketSessionState.CLOSED_WEEKEND, 1000.0, takeover_only), 80)
+        self.assertEqual(ctrl.evaluate_power_saving(MarketSessionState.CLOSED_WEEKEND, 1305.0, takeover_only), 15)
+        self.assertTrue(ctrl.state.is_auto_dimmed)
+        self.assertIsNone(ctrl.evaluate_power_saving(MarketSessionState.PRE_OPEN, 1400.0, takeover_only))
+        self.assertTrue(ctrl.state.is_auto_dimmed)
+        self.assertEqual(ctrl.evaluate_power_saving(MarketSessionState.CALL_AUCTION, 1500.0, takeover_only), 80)
+        self.assertFalse(ctrl.state.is_auto_dimmed)
+
+        # 场景 2：同时开启定时开关屏（09:30~15:30）与盘后调暗，窗口外不主动亮屏，进窗才亮
+        combined = RuntimeSettings(
+            backlight_takeover=True,
+            backlight_active_percent=80,
+            backlight_dim_percent=15,
+            backlight_idle_timeout_seconds=300,
+            screen_off_idle_seconds=0,
+            screen_schedule_enabled=True,
+            screen_wake_time="09:30",
+            screen_sleep_time="15:30",
+            screen_schedule_trading_days_only=True,
+        )
+        ctrl2 = UiController(visible_rows=3, initial_monotonic=1000.0)
+        sun_2350 = datetime(2026, 12, 6, 23, 50, tzinfo=CHINA_TZ)
+        sun_2356 = datetime(2026, 12, 6, 23, 56, tzinfo=CHINA_TZ)
+        mon_0000 = datetime(2026, 12, 7, 0, 0, tzinfo=CHINA_TZ)
+        mon_0915 = datetime(2026, 12, 7, 9, 15, tzinfo=CHINA_TZ)
+        mon_0930 = datetime(2026, 12, 7, 9, 30, tzinfo=CHINA_TZ)
+
+        # 窗口外首次接管不拉亮
+        self.assertIsNone(
+            ctrl2.evaluate_power_saving(MarketSessionState.CLOSED_WEEKEND, 1000.0, combined, now_dt=sun_2350)
+        )
+        # 超时后调暗
+        self.assertEqual(
+            ctrl2.evaluate_power_saving(MarketSessionState.CLOSED_WEEKEND, 1360.0, combined, now_dt=sun_2356),
+            15,
+        )
+        self.assertTrue(ctrl2.state.is_auto_dimmed)
+        # 周一 00:00 PRE_OPEN 保持调暗，不误亮
+        self.assertIsNone(
+            ctrl2.evaluate_power_saving(MarketSessionState.PRE_OPEN, 1600.0, combined, now_dt=mon_0000)
+        )
+        self.assertTrue(ctrl2.state.is_auto_dimmed)
+        # 周一 09:15 集合竞价但仍在 09:30 定时窗外，仍不提前亮屏
+        self.assertIsNone(
+            ctrl2.evaluate_power_saving(MarketSessionState.CALL_AUCTION, 2000.0, combined, now_dt=mon_0915)
+        )
+        self.assertTrue(ctrl2.state.is_auto_dimmed)
+        # 周一 09:30 进入定时窗口，准时亮屏至 80%
+        self.assertEqual(
+            ctrl2.evaluate_power_saving(MarketSessionState.TRADING, 2900.0, combined, now_dt=mon_0930),
+            80,
+        )
+        self.assertFalse(ctrl2.state.is_auto_dimmed)
+        self.assertFalse(ctrl2.state.is_screen_off)
+
+    def test_midday_break_dims_without_screen_off_and_post_close_auto_off(self) -> None:
+        """验证午间休盘仅变暗不关屏、下午复亮、收盘后打开前台按无操作时间自动关屏及可关保护。"""
+        from carputer_stock.domain.models import RuntimeSettings
+
+        settings = RuntimeSettings(
+            screen_schedule_enabled=True,
+            screen_wake_time="09:10",
+            screen_sleep_time="15:30",
+            screen_schedule_trading_days_only=True,
+            screen_schedule_keep_on=True,
+            screen_off_idle_seconds=180,
+            backlight_takeover=True,
+            backlight_active_percent=80,
+            backlight_dim_percent=15,
+            backlight_idle_timeout_seconds=60,
+        )
+        ctrl = UiController(visible_rows=3, initial_monotonic=1000.0)
+        mon_1000 = datetime(2026, 12, 7, 10, 0, tzinfo=CHINA_TZ)
+        mon_1140 = datetime(2026, 12, 7, 11, 40, tzinfo=CHINA_TZ)
+        mon_1301 = datetime(2026, 12, 7, 13, 1, tzinfo=CHINA_TZ)
+        mon_2200 = datetime(2026, 12, 7, 22, 0, tzinfo=CHINA_TZ)
+
+        # 上午盘中：应用正常亮度，超 180s 也不关屏、不变暗
+        self.assertEqual(
+            ctrl.evaluate_power_saving(MarketSessionState.TRADING, 1000.0, settings, now_dt=mon_1000),
+            80,
+        )
+        self.assertIsNone(
+            ctrl.evaluate_power_saving(MarketSessionState.TRADING, 1300.0, settings, now_dt=mon_1000)
+        )
+        self.assertFalse(ctrl.state.is_auto_dimmed)
+        self.assertFalse(ctrl.state.is_screen_off)
+
+        # 午间休盘：达到调暗超时自动变暗到 15%，即便超过无操作关屏时长也不关屏
+        self.assertEqual(
+            ctrl.evaluate_power_saving(MarketSessionState.MIDDAY_BREAK, 1360.0, settings, now_dt=mon_1140),
+            15,
+        )
+        self.assertTrue(ctrl.state.is_auto_dimmed)
+        self.assertFalse(ctrl.state.is_screen_off)
+        self.assertIsNone(
+            ctrl.evaluate_power_saving(MarketSessionState.MIDDAY_BREAK, 2000.0, settings, now_dt=mon_1140)
+        )
+        self.assertFalse(ctrl.state.is_screen_off)
+
+        # 下午开盘：自动从午休调暗恢复到正常亮度 80%
+        self.assertEqual(
+            ctrl.evaluate_power_saving(MarketSessionState.TRADING, 2100.0, settings, now_dt=mon_1301),
+            80,
+        )
+        self.assertFalse(ctrl.state.is_auto_dimmed)
+        self.assertFalse(ctrl.state.is_screen_off)
+
+        # 午休保护兜底：即便 dim_percent 误设为 0，在开屏不关屏保护窗内也保底不写 0
+        dim_zero_settings = RuntimeSettings.from_dict({**settings.to_dict(), "backlight_dim_percent": 0})
+        ctrl_dim_guard = UiController(visible_rows=3, initial_monotonic=3000.0)
+        self.assertEqual(
+            ctrl_dim_guard.evaluate_power_saving(
+                MarketSessionState.MIDDAY_BREAK, 3000.0, dim_zero_settings, now_dt=mon_1140
+            ),
+            80,
+        )
+        dim_level = ctrl_dim_guard.evaluate_power_saving(
+            MarketSessionState.MIDDAY_BREAK, 3070.0, dim_zero_settings, now_dt=mon_1140
+        )
+        self.assertIsNotNone(dim_level)
+        self.assertGreaterEqual(dim_level, 5)
+        self.assertFalse(ctrl_dim_guard.state.is_screen_off)
+
+        # 收盘后新开前台应用（22:00）：先按 60s 调暗，满 180s 自动关屏 (0%)
+        ctrl_after_close = UiController(visible_rows=3, initial_monotonic=5000.0)
+        self.assertIsNone(
+            ctrl_after_close.evaluate_power_saving(
+                MarketSessionState.POST_CLOSE, 5000.0, settings, now_dt=mon_2200
+            )
+        )
+        self.assertEqual(
+            ctrl_after_close.evaluate_power_saving(
+                MarketSessionState.POST_CLOSE, 5065.0, settings, now_dt=mon_2200
+            ),
+            15,
+        )
+        self.assertFalse(ctrl_after_close.state.is_screen_off)
+        self.assertEqual(
+            ctrl_after_close.evaluate_power_saving(
+                MarketSessionState.POST_CLOSE, 5185.0, settings, now_dt=mon_2200
+            ),
+            0,
+        )
+        self.assertTrue(ctrl_after_close.state.is_screen_off)
+        self.assertFalse(ctrl_after_close.state.is_auto_dimmed)
+
+        # 关闭“开屏时段不关屏”后，即便在 09:10~15:30 窗口内无操作满 180s 也正常自动关屏
+        allow_off_in_window = RuntimeSettings.from_dict({**settings.to_dict(), "screen_schedule_keep_on": False})
+        ctrl_no_keep = UiController(visible_rows=3, initial_monotonic=7000.0)
+        self.assertEqual(
+            ctrl_no_keep.evaluate_power_saving(
+                MarketSessionState.TRADING, 7000.0, allow_off_in_window, now_dt=mon_1000
+            ),
+            80,
+        )
+        self.assertEqual(
+            ctrl_no_keep.evaluate_power_saving(
+                MarketSessionState.TRADING, 7185.0, allow_off_in_window, now_dt=mon_1000
+            ),
+            0,
+        )
+        self.assertTrue(ctrl_no_keep.state.is_screen_off)
+
+    def test_zeropower_screen_guard_lifecycle_and_crash_recovery(self) -> None:
+        """验证 ZeroPower screen_timeout 的原子接管、退出恢复、崩溃/重启兜底及用户改值保护。"""
+        from carputer_stock.platform.zeropower import (
+            ZeroPowerScreenGuard,
+            read_screen_timeout,
+            resolve_zeropower_config_path,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            conf_path = root / "zeropower" / "power.conf"
+            lease_path = root / "data" / "zeropower_takeover.json"
+
+            # 1. XDG_CONFIG_HOME 路径解析与缺失配置安全无操作
+            resolved = resolve_zeropower_config_path(env={"XDG_CONFIG_HOME": str(root)})
+            self.assertEqual(resolved, conf_path)
+            guard_missing = ZeroPowerScreenGuard(
+                lease_path=lease_path,
+                power_conf_path=conf_path,
+                owner_pid=4001,
+                boot_id_provider=lambda: "boot-1",
+                pid_alive_checker=lambda _pid: True,
+            )
+            self.assertFalse(guard_missing.sync_takeover(True))
+            self.assertFalse(lease_path.exists())
+
+            # 2. screen_timeout=0 时不改文件、不写租约
+            conf_path.parent.mkdir(parents=True, exist_ok=True)
+            base_conf = (
+                "# ZeroPower: options for zeropowerd (changed from the app)\n"
+                "idle_audio=on\n"
+                "screen_timeout=0\n"
+                "desktop_unplug=0\n"
+            )
+            conf_path.write_text(base_conf, encoding="utf-8")
+            guard_zero = ZeroPowerScreenGuard(
+                lease_path=lease_path,
+                power_conf_path=conf_path,
+                owner_pid=4001,
+                boot_id_provider=lambda: "boot-1",
+                pid_alive_checker=lambda _pid: True,
+            )
+            self.assertFalse(guard_zero.sync_takeover(True))
+            self.assertFalse(lease_path.exists())
+
+            # 3. 正常接管 300s -> 0s，保留其他配置，释放时恢复 300s
+            conf_with_timeout = base_conf.replace("screen_timeout=0", "screen_timeout=300")
+            conf_path.write_text(conf_with_timeout, encoding="utf-8")
+            guard = ZeroPowerScreenGuard(
+                lease_path=lease_path,
+                power_conf_path=conf_path,
+                owner_pid=4001,
+                boot_id_provider=lambda: "boot-1",
+                pid_alive_checker=lambda pid: pid == 4001,
+            )
+            self.assertTrue(guard.sync_takeover(True))
+            self.assertTrue(guard.is_holding)
+            self.assertEqual(read_screen_timeout(conf_path.read_text(encoding="utf-8")), 0)
+            self.assertIn("idle_audio=on", conf_path.read_text(encoding="utf-8"))
+            self.assertTrue(lease_path.exists())
+
+            # 关闭接管开关立即恢复原值
+            self.assertFalse(guard.sync_takeover(False))
+            self.assertFalse(guard.is_holding)
+            self.assertEqual(read_screen_timeout(conf_path.read_text(encoding="utf-8")), 300)
+            self.assertFalse(lease_path.exists())
+
+            # 4. 模拟前台崩溃：后台守护巡检在进程存活时不动，进程死亡后自动恢复 300s
+            self.assertTrue(guard.acquire())
+            self.assertEqual(read_screen_timeout(conf_path.read_text(encoding="utf-8")), 0)
+            daemon_guard_alive = ZeroPowerScreenGuard(
+                lease_path=lease_path,
+                power_conf_path=conf_path,
+                owner_pid=9000,
+                boot_id_provider=lambda: "boot-1",
+                pid_alive_checker=lambda pid: pid == 4001,
+            )
+            self.assertFalse(daemon_guard_alive.recover_stale_lease())
+            self.assertEqual(read_screen_timeout(conf_path.read_text(encoding="utf-8")), 0)
+
+            daemon_guard_dead = ZeroPowerScreenGuard(
+                lease_path=lease_path,
+                power_conf_path=conf_path,
+                owner_pid=9000,
+                boot_id_provider=lambda: "boot-1",
+                pid_alive_checker=lambda _pid: False,
+            )
+            self.assertTrue(daemon_guard_dead.recover_stale_lease())
+            self.assertEqual(read_screen_timeout(conf_path.read_text(encoding="utf-8")), 300)
+            self.assertFalse(lease_path.exists())
+
+            # 5. 模拟断电重启（boot_id 变化，即使 PID 被复用）与新前台继承原值 300s
+            self.assertTrue(guard.acquire())
+            daemon_after_reboot = ZeroPowerScreenGuard(
+                lease_path=lease_path,
+                power_conf_path=conf_path,
+                owner_pid=9000,
+                boot_id_provider=lambda: "boot-2",
+                pid_alive_checker=lambda _pid: True,
+            )
+            self.assertTrue(daemon_after_reboot.recover_stale_lease())
+            self.assertEqual(read_screen_timeout(conf_path.read_text(encoding="utf-8")), 300)
+
+            # 6. 前台崩溃后尚未被后台恢复，新前台再次接管应继承原值 300s 而非 0s
+            self.assertTrue(guard.acquire())
+            next_fg = ZeroPowerScreenGuard(
+                lease_path=lease_path,
+                power_conf_path=conf_path,
+                owner_pid=4002,
+                boot_id_provider=lambda: "boot-1",
+                pid_alive_checker=lambda pid: pid == 4002,
+            )
+            self.assertTrue(next_fg.acquire())
+            self.assertTrue(next_fg.release())
+            self.assertEqual(read_screen_timeout(conf_path.read_text(encoding="utf-8")), 300)
+
+            # 7. 若用户在运行期间手动把 power.conf 改为 120s，释放时不覆盖用户新值
+            self.assertTrue(next_fg.acquire())
+            conf_path.write_text(
+                base_conf.replace("screen_timeout=0", "screen_timeout=120"),
+                encoding="utf-8",
+            )
+            self.assertFalse(next_fg.release())
+            self.assertEqual(read_screen_timeout(conf_path.read_text(encoding="utf-8")), 120)
+            self.assertFalse(lease_path.exists())
+
     def test_dual_style_rgb_and_chart_rendering(self) -> None:
         """验证 terminal 与 pixel 双风格对走势图、估值详情、Sparkline 与长按退出条均可正常渲染。"""
         from carputer_stock.domain.models import (
@@ -1151,6 +1454,26 @@ class TestMarketSyncFailoverAndUi(unittest.TestCase):
                     )
                     if rgb is not None:
                         self.assertEqual(len(rgb), 320 * 170 * 3)
+
+    def test_chart_refresh_due_covers_intraday_and_kline_periods(self) -> None:
+        """验证 CardputerZero 走势图在盘中对分时与各 K 线周期均按节拍触发自动刷新。"""
+        from carputer_stock.domain.models import ChartPeriod
+
+        ctrl = UiController(visible_rows=4)
+        # 非盘中时段不自动刷新
+        self.assertFalse(ctrl.chart_refresh_due(100.0, MarketSessionState.POST_CLOSE, ChartPeriod.INTRADAY))
+        self.assertFalse(ctrl.chart_refresh_due(100.0, MarketSessionState.CLOSED_WEEKEND, ChartPeriod.D1))
+
+        # 盘中分时按 5 秒节拍触发
+        self.assertTrue(ctrl.chart_refresh_due(100.0, MarketSessionState.TRADING, ChartPeriod.INTRADAY))
+        self.assertFalse(ctrl.chart_refresh_due(104.0, MarketSessionState.TRADING, ChartPeriod.INTRADAY))
+        self.assertTrue(ctrl.chart_refresh_due(105.0, MarketSessionState.TRADING, ChartPeriod.INTRADAY))
+
+        # 盘中/集合竞价 K 线按 15 秒节拍触发（不再永久停住）
+        self.assertFalse(ctrl.chart_refresh_due(115.0, MarketSessionState.TRADING, ChartPeriod.M5))
+        self.assertTrue(ctrl.chart_refresh_due(120.0, MarketSessionState.TRADING, ChartPeriod.M5))
+        self.assertFalse(ctrl.chart_refresh_due(130.0, MarketSessionState.CALL_AUCTION, ChartPeriod.D1))
+        self.assertTrue(ctrl.chart_refresh_due(135.0, MarketSessionState.CALL_AUCTION, ChartPeriod.D1))
 
 
 if __name__ == "__main__":

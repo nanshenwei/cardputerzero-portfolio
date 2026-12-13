@@ -59,6 +59,18 @@ class SortColumn(str, Enum):
 _TOP_LEVEL_VIEWS = (UiView.HOME, UiView.POSITIONS, UiView.WATCHLIST, UiView.STATUS)
 _SORT_COLUMNS = (SortColumn.MARKET_VALUE, SortColumn.DAILY, SortColumn.HOLDING)
 _BACKLIGHT_LEVELS = (100, 70, 40, 15)
+# 非盘中活跃交易时段（盘前、午间休盘、盘后与周末休市）：允许按超时自动调暗；
+# 处于定时开屏保护窗内（如午间休盘）时只调暗不关屏，恢复活跃时段或按键即恢复正常亮度
+_DIM_ELIGIBLE_SESSIONS = frozenset(
+    {
+        MarketSessionState.PRE_OPEN,
+        MarketSessionState.MIDDAY_BREAK,
+        MarketSessionState.POST_CLOSE,
+        MarketSessionState.CLOSED_WEEKEND,
+    }
+)
+# 处于“开屏时段不自动关屏”保护窗内时，自动调暗的最低保底亮度（避免 dim=0 误关屏）
+_KEEP_ON_MIN_DIM_PERCENT = 5
 
 # CardputerZero K 线水平缩放档位（260px 绘图区：1px=260根全览 ~ 14px=18根特写，默认索引3=5px/52根）
 KLINE_ZOOM_SLOT_WIDTHS: tuple[int, ...] = (1, 2, 3, 5, 7, 10, 14)
@@ -129,7 +141,9 @@ _SORT_KEY_EXTRACTORS: dict[SortMode, Callable[[PositionSnapshot], Decimal]] = {
 
 
 _INTRADAY_WINDOW_MINUTES = (A_SHARE_INTRADAY_MAX_SLOT, 120, 60, 30, 15)
-_INTRADAY_REFRESH_SECONDS = 15
+_INTRADAY_REFRESH_SECONDS = 5
+_KLINE_REFRESH_SECONDS = 15
+_CHART_REFRESH_SESSIONS = frozenset({MarketSessionState.CALL_AUCTION, MarketSessionState.TRADING})
 
 
 @dataclass(frozen=True)
@@ -325,7 +339,7 @@ class UiController:
         self._sparkline_visible_rows = max(1, sparkline_visible_rows)
         self._state = UiState()
         self._settings_synced = False
-        self._next_intraday_refresh = 0.0
+        self._last_chart_refresh: float | None = None
         self._last_interaction_monotonic: float = (
             initial_monotonic if initial_monotonic is not None else time.monotonic()
         )
@@ -338,12 +352,26 @@ class UiController:
         """返回当前 UI 状态对象。"""
         return self._state
 
-    def intraday_refresh_due(self, now: float, session: MarketSessionState) -> bool:
-        """屏幕停在盘中分时页时定期获取新快照，平移和缩放本身只操作已有数据。"""
-        if session != MarketSessionState.TRADING or now < self._next_intraday_refresh:
+    def chart_refresh_due(
+        self,
+        now: float,
+        session: MarketSessionState,
+        period: ChartPeriod,
+    ) -> bool:
+        """屏幕停在盘中走势图页时按周期定期获取新快照，平移和缩放本身只操作已有数据。"""
+        if session not in _CHART_REFRESH_SESSIONS:
             return False
-        self._next_intraday_refresh = now + _INTRADAY_REFRESH_SECONDS
+
+        interval = _INTRADAY_REFRESH_SECONDS if period == ChartPeriod.INTRADAY else _KLINE_REFRESH_SECONDS
+        if self._last_chart_refresh is not None and (now - self._last_chart_refresh) < interval:
+            return False
+
+        self._last_chart_refresh = now
         return True
+
+    def intraday_refresh_due(self, now: float, session: MarketSessionState) -> bool:
+        """兼容入口：按分时周期判定盘中图表是否到期刷新。"""
+        return self.chart_refresh_due(now, session, ChartPeriod.INTRADAY)
 
     @property
     def visible_rows(self) -> int:
@@ -432,12 +460,18 @@ class UiController:
         settings: RuntimeSettings,
         now_dt: datetime | None = None,
     ) -> int | None:
-        """按用户显式配置评估定时开关屏、无操作自动息屏与盘后自动调暗。"""
+        """按用户显式配置评估定时开关屏、无操作自动息屏与休盘/盘后自动调暗。
+
+        规则契约：
+        - 定时开屏窗口内且开启 screen_schedule_keep_on 时，禁止无操作自动关屏，
+          午间休盘仅允许自动调暗（且不低于 _KEEP_ON_MIN_DIM_PERCENT），下午开盘或按键自动复亮；
+        - 定时开屏窗口外（或未开启窗口不关屏保护）时，无操作达到 screen_off_idle_seconds 自动关屏（0%）。
+        """
         has_schedule = settings.screen_schedule_enabled
         has_idle_off = settings.screen_off_idle_seconds > 0
         has_takeover = settings.backlight_takeover
 
-        if not (has_schedule or has_idle_off or has_takeover):
+        if not settings.has_screen_power_control():
             self._state.is_auto_dimmed = False
             self._state.is_screen_off = False
             self._last_applied_takeover = False
@@ -471,8 +505,9 @@ class UiController:
         else:
             self._last_schedule_in_window = None
 
+        keep_screen_on = has_schedule and in_schedule_window and settings.screen_schedule_keep_on
         idle_elapsed = max(0.0, now_monotonic - self._last_interaction_monotonic)
-        if has_idle_off and not (has_schedule and in_schedule_window):
+        if has_idle_off and not keep_screen_on:
             if idle_elapsed >= float(settings.screen_off_idle_seconds):
                 if not self._state.is_screen_off:
                     self._state.is_screen_off = True
@@ -488,20 +523,25 @@ class UiController:
             self._last_applied_takeover = False
             return None
 
+        outside_schedule_window = has_schedule and not in_schedule_window
         if not self._last_applied_takeover:
             self._last_applied_takeover = True
             self._last_interaction_monotonic = now_monotonic
             self._state.is_auto_dimmed = False
+            if outside_schedule_window:
+                return None
             return active_pct
 
-        is_closed = session_state in (MarketSessionState.POST_CLOSE, MarketSessionState.CLOSED_WEEKEND)
-        if is_closed and idle_elapsed >= float(settings.backlight_idle_timeout_seconds):
+        is_dim_eligible = session_state in _DIM_ELIGIBLE_SESSIONS
+        if is_dim_eligible and idle_elapsed >= float(settings.backlight_idle_timeout_seconds):
             if not self._state.is_auto_dimmed:
                 self._state.is_auto_dimmed = True
+                if keep_screen_on:
+                    return max(_KEEP_ON_MIN_DIM_PERCENT, settings.backlight_dim_percent)
                 return settings.backlight_dim_percent
             return None
 
-        if not is_closed and self._state.is_auto_dimmed:
+        if not is_dim_eligible and self._state.is_auto_dimmed and not outside_schedule_window:
             self._state.is_auto_dimmed = False
             return active_pct
 

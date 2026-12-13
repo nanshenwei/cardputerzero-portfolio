@@ -599,10 +599,20 @@ class RuntimeSettings:
     screen_wake_time: str = "09:10"
     screen_sleep_time: str = "15:30"
     screen_schedule_trading_days_only: bool = True
+    screen_schedule_keep_on: bool = True
+    zeropower_takeover: bool = True
     ui_style: str = UiStyle.TERMINAL.value
     chart_default_period: str = ChartPeriod.INTRADAY.value
     chart_show_ma: bool = True
     chart_show_cost_line: bool = True
+
+    def has_screen_power_control(self) -> bool:
+        """判断是否启用了任意一项应用内屏幕省电或定时开关屏规则。"""
+        return (
+            self.screen_schedule_enabled
+            or self.screen_off_idle_seconds > 0
+            or self.backlight_takeover
+        )
 
     def to_dict(self) -> dict[str, object]:
         """序列化为 JSON 兼容字典。"""
@@ -618,6 +628,8 @@ class RuntimeSettings:
             "screen_wake_time": self.screen_wake_time,
             "screen_sleep_time": self.screen_sleep_time,
             "screen_schedule_trading_days_only": self.screen_schedule_trading_days_only,
+            "screen_schedule_keep_on": self.screen_schedule_keep_on,
+            "zeropower_takeover": self.zeropower_takeover,
             "ui_style": self.ui_style,
             "chart_default_period": self.chart_default_period,
             "chart_show_ma": self.chart_show_ma,
@@ -688,6 +700,14 @@ class RuntimeSettings:
             raw_data.get("screen_schedule_trading_days_only"),
             default.screen_schedule_trading_days_only,
         )
+        schedule_keep_on = _parse_bool_flag(
+            raw_data.get("screen_schedule_keep_on"),
+            default.screen_schedule_keep_on,
+        )
+        zeropower_takeover = _parse_bool_flag(
+            raw_data.get("zeropower_takeover"),
+            default.zeropower_takeover,
+        )
 
         raw_ui_style = raw_data.get("ui_style", default.ui_style)
         ui_style_clean = str(raw_ui_style).strip().lower() if raw_ui_style is not None else default.ui_style
@@ -729,6 +749,8 @@ class RuntimeSettings:
             screen_wake_time=wake_time,
             screen_sleep_time=sleep_time,
             screen_schedule_trading_days_only=trading_days_only,
+            screen_schedule_keep_on=schedule_keep_on,
+            zeropower_takeover=zeropower_takeover,
             ui_style=ui_style_clean,
             chart_default_period=chart_default_period,
             chart_show_ma=chart_show_ma,

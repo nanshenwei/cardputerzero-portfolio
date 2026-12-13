@@ -954,10 +954,12 @@ async function loadLedger() {
   document.getElementById("sScreenWakeTime").value = rs.screen_wake_time || "09:10";
   document.getElementById("sScreenSleepTime").value = rs.screen_sleep_time || "15:30";
   document.getElementById("sScreenTradingOnly").value = rs.screen_schedule_trading_days_only === false ? "false" : "true";
+  document.getElementById("sScreenScheduleKeepOn").value = rs.screen_schedule_keep_on === false ? "false" : "true";
   document.getElementById("sBacklightTakeover").value = rs.backlight_takeover ? "true" : "false";
   document.getElementById("sBacklightActive").value = rs.backlight_active_percent ?? 80;
   document.getElementById("sBacklightDim").value = rs.backlight_dim_percent ?? 15;
   document.getElementById("sBacklightTimeout").value = rs.backlight_idle_timeout_seconds ?? 300;
+  document.getElementById("sZeropowerTakeover").value = rs.zeropower_takeover === false ? "false" : "true";
   document.getElementById("sUiStyle").value = rs.ui_style || "terminal";
   document.getElementById("sChartDefaultPeriod").value = rs.chart_default_period || "intraday";
   document.getElementById("sChartShowMa").value = rs.chart_show_ma === false ? "false" : "true";

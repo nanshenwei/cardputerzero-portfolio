@@ -445,11 +445,15 @@ class PortfolioService:
 
         self._notify_listeners(snapshot)
         _LOGGER.info(
-            "已更新运行设置: poll=%ss idle=%ss ui_style=%s backlight_takeover=%s",
+            "已更新运行设置: poll=%ss idle=%ss ui_style=%s backlight_takeover=%s "
+            "screen_off_idle=%ss keep_on=%s zeropower_takeover=%s",
             str(new_settings.trading_poll_seconds),
             str(new_settings.idle_poll_seconds),
             new_settings.ui_style,
             str(new_settings.backlight_takeover),
+            str(new_settings.screen_off_idle_seconds),
+            str(new_settings.screen_schedule_keep_on),
+            str(new_settings.zeropower_takeover),
         )
         return Result.success(new_settings)
 
