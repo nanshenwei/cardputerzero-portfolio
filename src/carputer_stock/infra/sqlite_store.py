@@ -27,6 +27,7 @@ from carputer_stock.domain.models import (
     ActivityLogItem,
     ActivityLogPage,
     CashTransferRecord,
+    DailyPnlRecord,
     PortfolioLedger,
     PositionRecord,
     TradeRecord,
@@ -261,6 +262,7 @@ class SqliteLedgerStore:
                     conn.execute("DELETE FROM trades")
                     conn.execute("DELETE FROM cash_transfers")
                     conn.execute("DELETE FROM archived_positions")
+                    conn.execute("DELETE FROM daily_pnl_records")
 
                 for trade in new_trades:
                     self._insert_trade_row(conn, trade)
@@ -281,7 +283,8 @@ class SqliteLedgerStore:
         self._create_backup_snapshot()
         all_trades = [*ledger.trade_history, *ledger.intraday_trades]
         all_transfers = list(ledger.cash_transfers)
-        self._write_full_ledger(ledger, all_trades, all_transfers)
+        all_daily_pnl = list(ledger.daily_pnl_records)
+        self._write_full_ledger(ledger, all_trades, all_transfers, all_daily_pnl)
 
         hot_ledger = self._strip_to_hot_ledger(ledger, all_trades)
         return hot_ledger
@@ -661,18 +664,124 @@ class SqliteLedgerStore:
             )
         return all_trades, archived
 
+    def load_all_trades_and_transfers(
+        self,
+        ledger: PortfolioLedger,
+    ) -> tuple[list[TradeRecord], list[CashTransferRecord]]:
+        """读取 SQLite 全部买卖流水与银证转账流水，供历史每日盈亏回溯计算。"""
+        _ = ledger
+        self._ensure_schema()
+        with self._connect(self._db_path) as conn:
+            return self._fetch_all_trades(conn), self._fetch_all_transfers(conn)
+
+    def upsert_daily_pnl_record(self, ledger: PortfolioLedger, record: DailyPnlRecord) -> None:
+        """原子写入或更新单个交易日的盈亏记录。"""
+        self.upsert_daily_pnl_records(ledger, [record])
+
+    def upsert_daily_pnl_records(
+        self,
+        ledger: PortfolioLedger,
+        records: Sequence[DailyPnlRecord],
+    ) -> None:
+        """在单个 SQLite 事务内批量写入或更新多个交易日的盈亏记录。"""
+        _ = ledger
+        if not records:
+            return
+
+        self._maybe_create_daily_backup()
+        self._ensure_schema()
+        try:
+            with self._connect(self._db_path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                for record in records:
+                    self._upsert_daily_pnl_row(conn, record)
+                conn.commit()
+        except (OSError, sqlite3.Error) as exc:
+            self._record_write_error("SQLite 每日盈亏写入失败", exc)
+            raise OSError(f"SQLite 每日盈亏写入失败: {exc}") from exc
+
+        self._record_write_ok()
+
+    def delete_daily_pnl_record(self, ledger: PortfolioLedger, trading_date: str) -> bool:
+        """删除指定交易日的每日盈亏记录；存在并删除返回 True。"""
+        _ = ledger
+        self._maybe_create_daily_backup()
+        self._ensure_schema()
+        try:
+            with self._connect(self._db_path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                cursor = conn.execute(
+                    "DELETE FROM daily_pnl_records WHERE trading_date = ?",
+                    (trading_date,),
+                )
+                deleted = cursor.rowcount > 0
+                conn.commit()
+        except (OSError, sqlite3.Error) as exc:
+            self._record_write_error("SQLite 每日盈亏删除失败", exc)
+            raise OSError(f"SQLite 每日盈亏删除失败: {exc}") from exc
+
+        self._record_write_ok()
+        return deleted
+
+    def query_daily_pnl_records(
+        self,
+        ledger: PortfolioLedger,
+        date_from: str = "",
+        date_to: str = "",
+    ) -> list[DailyPnlRecord]:
+        """按日期范围升序查询已落盘的交易日盈亏记录。"""
+        _ = ledger
+        self._ensure_schema()
+        conditions: list[str] = []
+        params: list[object] = []
+        if date_from.strip():
+            conditions.append("trading_date >= ?")
+            params.append(date_from.strip())
+        if date_to.strip():
+            conditions.append("trading_date <= ?")
+            params.append(date_to.strip())
+
+        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        with self._connect(self._db_path) as conn:
+            rows = conn.execute(
+                "SELECT trading_date, daily_pnl, daily_pnl_rate, total_asset, "
+                "prev_close_total_asset, net_cash_transfer, source, note, updated_at "
+                f"FROM daily_pnl_records {where_clause} ORDER BY trading_date ASC",
+                params,
+            ).fetchall()
+
+        return [self._row_to_daily_pnl(row) for row in rows]
+
+    def get_daily_pnl_years(self, ledger: PortfolioLedger) -> list[int]:
+        """返回已有每日盈亏记录涵盖的年份列表（升序）。"""
+        _ = ledger
+        self._ensure_schema()
+        with self._connect(self._db_path) as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT substr(trading_date, 1, 4) AS y FROM daily_pnl_records ORDER BY y ASC"
+            ).fetchall()
+
+        years: list[int] = []
+        for row in rows:
+            raw_year = str(row[0] or "")
+            if len(raw_year) == 4 and raw_year.isdigit():
+                years.append(int(raw_year))
+        return years
+
     def export_json_text(self, ledger: PortfolioLedger) -> str:
-        """汇总热状态与 SQLite 全部买卖/转账历史，导出完整的 UTF-8 JSON 兼容备份。"""
+        """汇总热状态与 SQLite 全部买卖/转账/每日盈亏历史，导出完整的 UTF-8 JSON 兼容备份。"""
         self._ensure_schema()
         with self._connect(self._db_path) as conn:
             all_trades = self._fetch_all_trades(conn)
             all_transfers = self._fetch_all_transfers(conn)
+            all_daily_pnl = self._fetch_all_daily_pnl(conn)
 
         full_ledger = deepcopy(ledger)
         today_str = full_ledger.trading_date
         full_ledger.intraday_trades = [t for t in all_trades if today_str and t.trade_date == today_str]
         full_ledger.trade_history = [t for t in all_trades if not (today_str and t.trade_date == today_str)]
         full_ledger.cash_transfers = all_transfers
+        full_ledger.daily_pnl_records = all_daily_pnl
         return json.dumps(full_ledger.to_dict(), ensure_ascii=False, indent=2) + "\n"
 
     def parse_json_text(self, json_text: str) -> PortfolioLedger:
@@ -817,21 +926,34 @@ class SqliteLedgerStore:
             "CREATE INDEX IF NOT EXISTS idx_archived_pos_symbol ON archived_positions(symbol)"
         )
         conn.execute(
+            "CREATE TABLE IF NOT EXISTS daily_pnl_records ("
+            "trading_date TEXT PRIMARY KEY, "
+            "daily_pnl TEXT NOT NULL, "
+            "daily_pnl_rate TEXT NOT NULL, "
+            "total_asset TEXT NOT NULL DEFAULT '0', "
+            "prev_close_total_asset TEXT NOT NULL DEFAULT '0', "
+            "net_cash_transfer TEXT NOT NULL DEFAULT '0', "
+            "source TEXT NOT NULL DEFAULT 'auto', "
+            "note TEXT NOT NULL DEFAULT '', "
+            "updated_at TEXT NOT NULL DEFAULT '')"
+        )
+        conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES('db_schema_version', ?)",
             (_DB_SCHEMA_VERSION,),
         )
 
     def _initialize_empty_db(self, ledger: PortfolioLedger) -> None:
         """初始化全新的空 SQLite 账本文件。"""
-        self._write_full_ledger(ledger, [], [])
+        self._write_full_ledger(ledger, [], [], [])
 
     def _write_full_ledger(
         self,
         ledger: PortfolioLedger,
         trades: Sequence[TradeRecord],
         transfers: Sequence[CashTransferRecord],
+        daily_pnl_records: Sequence[DailyPnlRecord] = (),
     ) -> None:
-        """在单事务中完整写入热状态与全部买卖/转账流水。"""
+        """在单事务中完整写入热状态与全部买卖/转账/每日盈亏历史。"""
         self._ensure_schema()
         hot_payload = self._serialize_hot_state(ledger)
         with self._connect(self._db_path) as conn:
@@ -840,10 +962,13 @@ class SqliteLedgerStore:
             conn.execute("DELETE FROM trades")
             conn.execute("DELETE FROM cash_transfers")
             conn.execute("DELETE FROM archived_positions")
+            conn.execute("DELETE FROM daily_pnl_records")
             for trade in trades:
                 self._insert_trade_row(conn, trade)
             for transfer in transfers:
                 self._insert_transfer_row(conn, transfer)
+            for record in daily_pnl_records:
+                self._upsert_daily_pnl_row(conn, record)
             self._close_trade_undo_range(conn)
             conn.commit()
         self._record_write_ok()
@@ -1044,6 +1169,36 @@ class SqliteLedgerStore:
             ),
         )
 
+    def _upsert_daily_pnl_row(self, conn: sqlite3.Connection, record: DailyPnlRecord) -> None:
+        """向 daily_pnl_records 表写入或覆盖单个交易日记录。"""
+        serialized = record.to_dict()
+        conn.execute(
+            "INSERT INTO daily_pnl_records("
+            "trading_date, daily_pnl, daily_pnl_rate, total_asset, "
+            "prev_close_total_asset, net_cash_transfer, source, note, updated_at"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(trading_date) DO UPDATE SET "
+            "daily_pnl=excluded.daily_pnl, "
+            "daily_pnl_rate=excluded.daily_pnl_rate, "
+            "total_asset=excluded.total_asset, "
+            "prev_close_total_asset=excluded.prev_close_total_asset, "
+            "net_cash_transfer=excluded.net_cash_transfer, "
+            "source=excluded.source, "
+            "note=excluded.note, "
+            "updated_at=excluded.updated_at",
+            (
+                str(serialized["trading_date"]),
+                str(serialized["daily_pnl"]),
+                str(serialized["daily_pnl_rate"]),
+                str(serialized["total_asset"]),
+                str(serialized["prev_close_total_asset"]),
+                str(serialized["net_cash_transfer"]),
+                str(serialized["source"]),
+                str(serialized["note"]),
+                str(serialized["updated_at"]),
+            ),
+        )
+
     def _read_hot_ledger(self, path: Path) -> PortfolioLedger:
         """校验 SQLite 文件并加载热状态及当日 intraday_trades。"""
         self._validate_db_file(path)
@@ -1053,6 +1208,7 @@ class SqliteLedgerStore:
             ledger = self._read_hot_state(conn)
             ledger.trade_history = []
             ledger.cash_transfers = []
+            ledger.daily_pnl_records = []
             if ledger.trading_date:
                 ledger.intraday_trades = self._fetch_trades_for_date(conn, ledger.trading_date)
             else:
@@ -1091,6 +1247,8 @@ class SqliteLedgerStore:
             # 校验流水表数据可正常反序列化，避免损坏数值进入线上库
             self._fetch_all_trades(conn)
             self._fetch_all_transfers(conn)
+            if "daily_pnl_records" in tables:
+                self._fetch_all_daily_pnl(conn)
 
     @staticmethod
     def _trade_columns(conn: sqlite3.Connection) -> str:
@@ -1148,6 +1306,31 @@ class SqliteLedgerStore:
         ).fetchall()
         return [self._row_to_transfer(row) for row in rows]
 
+    def _fetch_all_daily_pnl(self, conn: sqlite3.Connection) -> list[DailyPnlRecord]:
+        """按日期升序读取全部每日盈亏记录。"""
+        rows = conn.execute(
+            "SELECT trading_date, daily_pnl, daily_pnl_rate, total_asset, "
+            "prev_close_total_asset, net_cash_transfer, source, note, updated_at "
+            "FROM daily_pnl_records ORDER BY trading_date ASC"
+        ).fetchall()
+        return [self._row_to_daily_pnl(row) for row in rows]
+
+    def _row_to_daily_pnl(self, row: tuple[object, ...]) -> DailyPnlRecord:
+        """将 daily_pnl_records 表行数据校验转换为 DailyPnlRecord。"""
+        return DailyPnlRecord.from_dict(
+            {
+                "trading_date": row[0],
+                "daily_pnl": row[1],
+                "daily_pnl_rate": row[2],
+                "total_asset": row[3],
+                "prev_close_total_asset": row[4],
+                "net_cash_transfer": row[5],
+                "source": row[6],
+                "note": row[7],
+                "updated_at": row[8],
+            }
+        )
+
     def _row_to_trade(self, row: tuple[object, ...]) -> TradeRecord:
         """将 trades 表行数据校验转换为 TradeRecord。"""
         price = to_decimal(row[5], "price")
@@ -1194,6 +1377,7 @@ class SqliteLedgerStore:
         hot_ledger.intraday_trades = [t for t in all_trades if today_str and t.trade_date == today_str]
         hot_ledger.trade_history = []
         hot_ledger.cash_transfers = []
+        hot_ledger.daily_pnl_records = []
         return hot_ledger
 
     def _try_migrate_from_legacy_json(self) -> PortfolioLedger | None:
@@ -1209,7 +1393,8 @@ class SqliteLedgerStore:
         legacy_ledger = legacy_store.load()
         all_trades = [*legacy_ledger.trade_history, *legacy_ledger.intraday_trades]
         all_transfers = list(legacy_ledger.cash_transfers)
-        self._write_full_ledger(legacy_ledger, all_trades, all_transfers)
+        all_daily_pnl = list(legacy_ledger.daily_pnl_records)
+        self._write_full_ledger(legacy_ledger, all_trades, all_transfers, all_daily_pnl)
         self._create_backup_snapshot()
         _LOGGER.info(
             "已自动将旧版 JSON 账本迁移至 SQLite: %s -> %s（买卖 %d 笔，转账 %d 笔）",

@@ -41,6 +41,7 @@ _STATIC_ASSET_MIME_TYPES: dict[str, str] = {
     "styles.css": "text/css; charset=utf-8",
     "charts.js": "application/javascript; charset=utf-8",
     "monitor.js": "application/javascript; charset=utf-8",
+    "calendar.js": "application/javascript; charset=utf-8",
     "panels.js": "application/javascript; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
 }
@@ -427,6 +428,37 @@ class WebApiRouter:
                     "total_fees": f"{total_fees:.2f}",
                 },
             )
+
+        if path == "/api/pnl-calendar":
+            view = self._parse_query_str(query_params, "view") or "month"
+            raw_year = self._parse_query_str(query_params, "year")
+            raw_month = self._parse_query_str(query_params, "month")
+            year_val: int | None = None
+            month_val: int | None = None
+            if raw_year:
+                try:
+                    year_val = int(raw_year)
+                except ValueError:
+                    return _json_response(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error_code": "INVALID_CALENDAR_YEAR", "message": "year 参数必须为整数"},
+                    )
+            if raw_month:
+                try:
+                    month_val = int(raw_month)
+                except ValueError:
+                    return _json_response(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error_code": "INVALID_CALENDAR_MONTH", "message": "month 参数必须为整数"},
+                    )
+
+            cal_result = self._service.get_pnl_calendar(view=view, year=year_val, month=month_val)
+            if not cal_result.ok or cal_result.value is None:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": cal_result.error_code, "message": cal_result.message},
+                )
+            return _json_response(HTTPStatus.OK, cal_result.value)
 
         if path == "/api/ocr-config":
             return _json_response(HTTPStatus.OK, {"ok": True, "ocr": self._service.get_ocr_public_config()})
@@ -893,6 +925,52 @@ class WebApiRouter:
                 )
 
             return _json_response(HTTPStatus.OK, {"ok": True, "draft": result.value})
+
+        if path == "/api/pnl-calendar/record":
+            result = self._service.upsert_daily_pnl_record(
+                trading_date_raw=body.get("trading_date"),
+                daily_pnl_raw=body.get("daily_pnl"),
+                daily_pnl_rate_raw=body.get("daily_pnl_rate"),
+                total_asset_raw=body.get("total_asset"),
+                prev_close_total_asset_raw=body.get("prev_close_total_asset"),
+                net_cash_transfer_raw=body.get("net_cash_transfer"),
+                note=str(body.get("note", "")),
+            )
+            if not result.ok or result.value is None:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": result.error_code, "message": result.message},
+                )
+            return _json_response(HTTPStatus.OK, {"ok": True, "record": result.value.to_dict()})
+
+        if path == "/api/pnl-calendar/delete":
+            result = self._service.delete_daily_pnl_record(body.get("trading_date"))
+            if not result.ok or result.value is None:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": result.error_code, "message": result.message},
+                )
+            return _json_response(HTTPStatus.OK, {"ok": True, "deleted": result.value})
+
+        if path == "/api/pnl-calendar/backfill":
+            if self._chart_service is None:
+                return _json_response(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"ok": False, "error_code": "CHART_UNAVAILABLE", "message": "图表服务未启用，无法拉取日 K 回填"},
+                )
+
+            overwrite_existing = bool(body.get("overwrite_existing", False))
+            chart_service = self._chart_service
+            result = self._service.backfill_daily_pnl_from_history(
+                kline_loader=lambda sym: chart_service.get_chart(sym, ChartPeriod.D1, force_refresh=False).bars,
+                overwrite_existing=overwrite_existing,
+            )
+            if not result.ok or result.value is None:
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": result.error_code, "message": result.message},
+                )
+            return _json_response(HTTPStatus.OK, {"ok": True, **result.value})
 
         return _json_response(
             HTTPStatus.NOT_FOUND,

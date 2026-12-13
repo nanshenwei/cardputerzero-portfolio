@@ -40,13 +40,15 @@ from carputer_stock.domain.calculator import (
     upsert_watchlist_group,
 )
 from carputer_stock.domain.fees import estimate_trade_fee
-from carputer_stock.domain.market_hours import now_china, resolve_effective_trading_date
+from carputer_stock.domain.market_hours import CHINA_TZ, MarketSessionState, now_china, resolve_effective_trading_date
 from carputer_stock.domain.models import (
     ActivityLogItem,
     ActivityLogPage,
     ClearedPositionSummary,
+    DailyPnlRecord,
     FeeBreakdown,
     FeeProfile,
+    KlineBar,
     PortfolioLedger,
     PortfolioSnapshot,
     Quote,
@@ -58,7 +60,14 @@ from carputer_stock.domain.models import (
     TradeUndoFinancialView,
     TradeUndoPreview,
     WebMonitorConfig,
+    ZERO,
+    normalize_iso_date,
     to_decimal,
+)
+from carputer_stock.domain.pnl_calendar import (
+    build_month_calendar_report,
+    build_year_calendar_report,
+    reconstruct_daily_pnl_records,
 )
 from carputer_stock.domain.symbol import SecurityType, infer_security_type, normalize_symbol
 from carputer_stock.infra.broker_import import parse_broker_holdings_table
@@ -162,6 +171,7 @@ class PortfolioService:
         self._active_source: str = ""
         self._last_quote_monotonic: float | None = None
         self._last_error: str = ""
+        self._last_persisted_daily_pnl_sig: tuple[str, Decimal, Decimal, Decimal, Decimal] | None = None
         self._listeners: list[SnapshotListener] = []
         self._cached_snapshot: PortfolioSnapshot = self._rebuild_snapshot_locked()
 
@@ -359,6 +369,7 @@ class PortfolioService:
             self._trade_revision += 1
             self._ledger = updated_ledger
             self._cached_snapshot = self._rebuild_snapshot_locked()
+            self._maybe_persist_daily_pnl_locked(self._cached_snapshot)
             snapshot = self._cached_snapshot
 
         self._notify_listeners(snapshot)
@@ -416,6 +427,7 @@ class PortfolioService:
 
             self._trade_revision += 1
             self._cached_snapshot = self._rebuild_snapshot_locked()
+            self._maybe_persist_daily_pnl_locked(self._cached_snapshot)
             snapshot = self._cached_snapshot
 
         self._notify_listeners(snapshot)
@@ -461,6 +473,7 @@ class PortfolioService:
             self._store.commit_cash_transfer(updated_ledger, transfer_record)
             self._ledger = updated_ledger
             self._cached_snapshot = self._rebuild_snapshot_locked()
+            self._maybe_persist_daily_pnl_locked(self._cached_snapshot)
             snapshot = self._cached_snapshot
 
         self._notify_listeners(snapshot)
@@ -499,6 +512,7 @@ class PortfolioService:
                 return Result.failure("CALIBRATION_REJECTED", str(exc))
 
             snapshot = self._commit_ledger_locked(updated_ledger, close_undo_range=True)
+            self._maybe_persist_daily_pnl_locked(snapshot)
 
         self._notify_listeners(snapshot)
         _LOGGER.info("已完成持仓快照校准，当前持仓数=%d", len(snapshot.positions))
@@ -703,6 +717,235 @@ class PortfolioService:
             name_map=name_map,
         )
 
+    def get_pnl_calendar(
+        self,
+        view: str = "month",
+        year: int | None = None,
+        month: int | None = None,
+    ) -> Result[dict[str, object]]:
+        """返回月度或年度交易日收益日历（历史落盘记录 + 当日实时快照叠层）。"""
+        clean_view = (view or "month").strip().lower()
+        if clean_view not in ("month", "year"):
+            return Result.failure("INVALID_CALENDAR_VIEW", "view 参数仅支持 month 或 year")
+
+        with self._lock:
+            snapshot = self._cached_snapshot
+            now_dt = self._clock()
+            effective_today = snapshot.trading_date or resolve_effective_trading_date(now_dt).isoformat()
+            default_year = int(effective_today[:4])
+            default_month = int(effective_today[5:7])
+            target_year = default_year if year is None else year
+            target_month = default_month if month is None else month
+
+            if not (2000 <= target_year <= 2100):
+                return Result.failure("INVALID_CALENDAR_YEAR", "年份须在 2000~2100 之间")
+            if clean_view == "month" and not (1 <= target_month <= 12):
+                return Result.failure("INVALID_CALENDAR_MONTH", "月份须在 1~12 之间")
+
+            if clean_view == "month":
+                date_from = f"{target_year:04d}-{target_month:02d}-01"
+                date_to = f"{target_year:04d}-{target_month:02d}-31"
+            else:
+                date_from = f"{target_year:04d}-01-01"
+                date_to = f"{target_year:04d}-12-31"
+
+            stored_records = self._store.query_daily_pnl_records(
+                self._ledger,
+                date_from=date_from,
+                date_to=date_to,
+            )
+            available_years = self._store.get_daily_pnl_years(self._ledger)
+            records_by_date = {record.trading_date: record for record in stored_records}
+
+            if date_from <= effective_today <= date_to:
+                existing_today = records_by_date.get(effective_today)
+                should_overlay_live = (
+                    existing_today is None or existing_today.source != "manual"
+                ) and (
+                    self._last_quote_monotonic is not None
+                    or (existing_today is None and snapshot.daily_pnl != ZERO)
+                )
+                if should_overlay_live:
+                    records_by_date[effective_today] = self._build_daily_pnl_record_from_snapshot_locked(
+                        snapshot=snapshot,
+                        source="live",
+                        note=existing_today.note if existing_today is not None else "",
+                    )
+
+            merged_records = [records_by_date[key] for key in sorted(records_by_date)]
+            years_with_today = sorted({*available_years, default_year})
+
+        if clean_view == "month":
+            report = build_month_calendar_report(
+                year=target_year,
+                month=target_month,
+                records=merged_records,
+                today_date=effective_today,
+                available_years=years_with_today,
+            )
+        else:
+            report = build_year_calendar_report(
+                year=target_year,
+                records=merged_records,
+                today_date=effective_today,
+                available_years=years_with_today,
+            )
+
+        return Result.success(report)
+
+    def upsert_daily_pnl_record(
+        self,
+        trading_date_raw: object,
+        daily_pnl_raw: object,
+        daily_pnl_rate_raw: object | None = None,
+        total_asset_raw: object | None = None,
+        prev_close_total_asset_raw: object | None = None,
+        net_cash_transfer_raw: object | None = None,
+        note: str = "",
+    ) -> Result[DailyPnlRecord]:
+        """手动补录或校准单个交易日的盈亏金额与收益率并原子落盘。"""
+        try:
+            trading_date = normalize_iso_date(trading_date_raw, "trading_date")
+            daily_pnl = to_decimal(daily_pnl_raw, "daily_pnl")
+            total_asset = (
+                to_decimal(total_asset_raw, "total_asset")
+                if total_asset_raw is not None and str(total_asset_raw).strip() != ""
+                else ZERO
+            )
+            prev_close_asset = (
+                to_decimal(prev_close_total_asset_raw, "prev_close_total_asset")
+                if prev_close_total_asset_raw is not None and str(prev_close_total_asset_raw).strip() != ""
+                else ZERO
+            )
+            net_transfer = (
+                to_decimal(net_cash_transfer_raw, "net_cash_transfer")
+                if net_cash_transfer_raw is not None and str(net_cash_transfer_raw).strip() != ""
+                else ZERO
+            )
+
+            if daily_pnl_rate_raw is not None and str(daily_pnl_rate_raw).strip() != "":
+                daily_pnl_rate = to_decimal(daily_pnl_rate_raw, "daily_pnl_rate")
+            else:
+                denom = prev_close_asset + max(ZERO, net_transfer)
+                daily_pnl_rate = (daily_pnl / denom) if denom > ZERO else ZERO
+
+            if daily_pnl_rate < Decimal("-1") or daily_pnl_rate > Decimal("100"):
+                raise ValueError("当日收益率超出合理范围（-100% ~ +10000%）")
+
+            now_iso = self._clock().isoformat(timespec="seconds")
+            record = DailyPnlRecord.from_dict(
+                {
+                    "trading_date": trading_date,
+                    "daily_pnl": daily_pnl,
+                    "daily_pnl_rate": daily_pnl_rate,
+                    "total_asset": total_asset,
+                    "prev_close_total_asset": prev_close_asset,
+                    "net_cash_transfer": net_transfer,
+                    "source": "manual",
+                    "note": str(note or "").strip(),
+                    "updated_at": now_iso,
+                }
+            )
+        except (ValueError, TypeError) as exc:
+            return Result.failure("INVALID_DAILY_PNL", str(exc))
+
+        with self._lock:
+            try:
+                self._store.upsert_daily_pnl_record(self._ledger, record)
+            except OSError as exc:
+                return Result.failure("DAILY_PNL_SAVE_FAILED", str(exc))
+            if trading_date == self._ledger.trading_date:
+                self._last_persisted_daily_pnl_sig = None
+
+        _LOGGER.info("已手动记录交易日盈亏: %s pnl=%s rate=%s", trading_date, str(record.daily_pnl), str(record.daily_pnl_rate))
+        return Result.success(record)
+
+    def delete_daily_pnl_record(self, trading_date_raw: object) -> Result[bool]:
+        """删除指定交易日的每日盈亏持久化记录。"""
+        try:
+            trading_date = normalize_iso_date(trading_date_raw, "trading_date")
+        except ValueError as exc:
+            return Result.failure("INVALID_DAILY_PNL_DATE", str(exc))
+
+        with self._lock:
+            try:
+                deleted = self._store.delete_daily_pnl_record(self._ledger, trading_date)
+            except OSError as exc:
+                return Result.failure("DAILY_PNL_DELETE_FAILED", str(exc))
+            if trading_date == self._ledger.trading_date:
+                self._last_persisted_daily_pnl_sig = None
+
+        return Result.success(deleted)
+
+    def backfill_daily_pnl_from_history(
+        self,
+        kline_loader: Callable[[str], Sequence[KlineBar]],
+        overwrite_existing: bool = False,
+    ) -> Result[dict[str, object]]:
+        """结合历史成交/转账流水与各标的日 K 线收盘价，倒推回填历史交易日每日盈亏。
+
+        线程安全：日 K 线拉取在锁外执行，避免阻塞行情同步与快照读取。
+        """
+        with self._lock:
+            all_trades, _ = self._store.load_all_trades_and_transfers(self._ledger)
+            symbols = sorted(
+                {
+                    *(pos.symbol for pos in self._ledger.positions if pos.quantity > 0),
+                    *(trade.symbol for trade in all_trades if trade.symbol),
+                }
+            )
+
+        kline_bars_by_symbol: dict[str, Sequence[KlineBar]] = {}
+        fetch_warnings: list[str] = []
+        for symbol in symbols:
+            try:
+                bars = tuple(kline_loader(symbol))
+            except Exception as exc:
+                _LOGGER.warning("回填历史收益拉取日 K 失败(%s): %s", symbol, str(exc))
+                fetch_warnings.append(f"{symbol} 日 K 获取失败，可能影响部分交易日回填")
+                continue
+            if bars:
+                kline_bars_by_symbol[symbol] = bars
+
+        with self._lock:
+            now_dt = self._clock()
+            today_date = self._ledger.trading_date or resolve_effective_trading_date(now_dt).isoformat()
+            all_trades, all_transfers = self._store.load_all_trades_and_transfers(self._ledger)
+            existing_list = self._store.query_daily_pnl_records(self._ledger)
+            existing_map = {item.trading_date: item for item in existing_list}
+
+            generated, skipped_existing, calc_warnings = reconstruct_daily_pnl_records(
+                current_ledger=self._ledger,
+                all_trades=all_trades,
+                all_transfers=all_transfers,
+                kline_bars_by_symbol=kline_bars_by_symbol,
+                exclude_date=today_date,
+                updated_at=now_dt.isoformat(timespec="seconds"),
+                existing_records=existing_map,
+                overwrite_existing=overwrite_existing,
+            )
+            if generated:
+                try:
+                    self._store.upsert_daily_pnl_records(self._ledger, generated)
+                except OSError as exc:
+                    return Result.failure("DAILY_PNL_BACKFILL_SAVE_FAILED", str(exc))
+
+        all_warnings = [*fetch_warnings, *calc_warnings]
+        _LOGGER.info(
+            "已完成历史每日盈亏回填: 新增/更新=%d 跳过已有=%d 涉及标的=%d",
+            len(generated),
+            skipped_existing,
+            len(symbols),
+        )
+        return Result.success(
+            {
+                "filled_count": len(generated),
+                "skipped_count": skipped_existing,
+                "symbols_queried": len(symbols),
+                "warnings": all_warnings,
+            }
+        )
+
     def parse_broker_export_draft(self, raw_bytes: bytes) -> Result[dict[str, object]]:
         """解析长江证券汇智版/同花顺持仓导出表，返回草稿与 Diff 供人工确认。"""
         try:
@@ -837,6 +1080,7 @@ class PortfolioService:
             self._trade_revision += 1
             self._ledger = updated_ledger
             self._cached_snapshot = self._rebuild_snapshot_locked()
+            self._maybe_persist_daily_pnl_locked(self._cached_snapshot)
             snapshot = self._cached_snapshot
 
         self._notify_listeners(snapshot)
@@ -1096,6 +1340,7 @@ class PortfolioService:
             self._last_quote_monotonic = self._monotonic()
             self._last_error = ""
             self._cached_snapshot = self._rebuild_snapshot_locked()
+            self._maybe_persist_daily_pnl_locked(self._cached_snapshot)
             snapshot = self._cached_snapshot
 
         self._notify_listeners(snapshot)
@@ -1134,12 +1379,34 @@ class PortfolioService:
         return self._cached_snapshot
 
     def _rollover_if_needed_locked(self, now_dt: datetime) -> bool:
-        """跨交易日切换；归档当日已清仓零股，使用外部历史库时保持内存 trade_history 为空。"""
+        """跨交易日切换；先封存上一交易日收盘盈亏与清仓零股，再切入新交易日。"""
         prev_trading_date = self._ledger.trading_date
+        effective_today = resolve_effective_trading_date(now_dt).isoformat()
+        if prev_trading_date and prev_trading_date < effective_today and self._last_quote_monotonic is not None:
+            try:
+                closing_dt = datetime.fromisoformat(prev_trading_date).replace(
+                    hour=15,
+                    minute=0,
+                    tzinfo=CHINA_TZ,
+                )
+            except ValueError:
+                closing_dt = now_dt
+            closing_snapshot = compute_portfolio_snapshot(
+                ledger=self._ledger,
+                quotes=self._quotes,
+                current_time=closing_dt,
+                sync_health=self._sync_health,
+                active_source=self._active_source,
+                stale_seconds=self._compute_stale_seconds_locked(),
+                last_error=self._last_error,
+            )
+            self._maybe_persist_daily_pnl_locked(closing_snapshot, force=True, target_date=prev_trading_date)
+
         zero_positions = [deepcopy(pos) for pos in self._ledger.positions if pos.quantity <= 0]
         did_rollover = rollover_trading_day_if_needed(self._ledger, self._quotes, now_dt)
         if did_rollover:
             self._trade_revision += 1
+            self._last_persisted_daily_pnl_sig = None
             if zero_positions:
                 try:
                     self._store.archive_cleared_positions(zero_positions, prev_trading_date)
@@ -1148,6 +1415,84 @@ class PortfolioService:
             if self._store.keeps_history_external:
                 self._ledger.trade_history = []
         return did_rollover
+
+    def _build_daily_pnl_record_from_snapshot_locked(
+        self,
+        snapshot: PortfolioSnapshot,
+        source: str,
+        note: str = "",
+        target_date: str = "",
+    ) -> DailyPnlRecord:
+        """基于当前只读 PortfolioSnapshot 与账户状态构造单日盈亏记录。"""
+        resolved_date = target_date or snapshot.trading_date
+        net_transfer = self._ledger.account.net_cash_transfer_today
+        if self._ledger.account.prev_close_total_asset > ZERO:
+            prev_asset = self._ledger.account.prev_close_total_asset
+        else:
+            prev_asset = max(ZERO, snapshot.total_asset - snapshot.daily_pnl - net_transfer)
+
+        return DailyPnlRecord.from_dict(
+            {
+                "trading_date": resolved_date,
+                "daily_pnl": snapshot.daily_pnl,
+                "daily_pnl_rate": snapshot.daily_pnl_rate,
+                "total_asset": snapshot.total_asset,
+                "prev_close_total_asset": prev_asset,
+                "net_cash_transfer": net_transfer,
+                "source": source,
+                "note": note,
+                "updated_at": snapshot.generated_at,
+            }
+        )
+
+    def _maybe_persist_daily_pnl_locked(
+        self,
+        snapshot: PortfolioSnapshot,
+        *,
+        force: bool = False,
+        target_date: str = "",
+    ) -> None:
+        """在收盘/休市或跨日切换前自动留存当日最终盈亏（跳过无变化重复写与用户手动记录）。"""
+        resolved_date = target_date or snapshot.trading_date
+        if not resolved_date or self._last_quote_monotonic is None:
+            return
+        if not force and snapshot.session_state not in (
+            MarketSessionState.POST_CLOSE,
+            MarketSessionState.CLOSED_WEEKEND,
+        ):
+            return
+
+        net_transfer = self._ledger.account.net_cash_transfer_today
+        sig = (
+            resolved_date,
+            snapshot.daily_pnl,
+            snapshot.daily_pnl_rate,
+            snapshot.total_asset,
+            net_transfer,
+        )
+        if not force and sig == self._last_persisted_daily_pnl_sig:
+            return
+
+        try:
+            existing = self._store.query_daily_pnl_records(
+                self._ledger,
+                date_from=resolved_date,
+                date_to=resolved_date,
+            )
+            if existing and existing[0].source == "manual":
+                self._last_persisted_daily_pnl_sig = sig
+                return
+
+            record = self._build_daily_pnl_record_from_snapshot_locked(
+                snapshot=snapshot,
+                source="auto",
+                note=existing[0].note if existing else "",
+                target_date=resolved_date,
+            )
+            self._store.upsert_daily_pnl_record(self._ledger, record)
+            self._last_persisted_daily_pnl_sig = sig
+        except (OSError, ValueError) as exc:
+            _LOGGER.warning("自动留存每日盈亏失败（不阻塞行情刷新）: %s", str(exc))
 
     def _build_symbol_name_map_locked(self) -> dict[str, str]:
         """构建证券代码到已知中文简称的只读映射，用于补全历史成交中的空名称。"""

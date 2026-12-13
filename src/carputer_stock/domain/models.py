@@ -5,8 +5,8 @@
 """
 
 from dataclasses import dataclass, field, replace
-from decimal import Decimal, InvalidOperation
-from datetime import time
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from datetime import date, time
 from enum import Enum
 import re
 from typing import Generic, TypeVar
@@ -555,6 +555,111 @@ class CashTransferRecord:
             amount=amount,
             timestamp=timestamp,
             note=note,
+        )
+
+
+_DAILY_PNL_MONEY_PREC = Decimal("0.01")
+_DAILY_PNL_RATE_PREC = Decimal("0.000001")
+_VALID_DAILY_PNL_SOURCES = frozenset({"auto", "backfill", "manual", "live"})
+
+
+def normalize_iso_date(raw_value: object, field_name: str = "trading_date") -> str:
+    """校验并规范化 YYYY-MM-DD 日期字符串。"""
+    text = str(raw_value or "").strip()
+    if len(text) == 8 and text.isdigit():
+        text = f"{text[:4]}-{text[4:6]}-{text[6:8]}"
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+        raise ValueError(f"{field_name} 须为 YYYY-MM-DD 格式: {raw_value!r}")
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} 不是有效日期: {raw_value!r}") from exc
+    return parsed.isoformat()
+
+
+@dataclass(frozen=True)
+class DailyPnlRecord:
+    """单个交易日的账户盈亏金额与收益率持久化记录。
+
+    source 取值：
+    - auto: 收盘/跨日时由后台根据实时行情自动记录；
+    - backfill: 根据历史成交、转账与前复权日 K 线回溯推算；
+    - manual: 用户手动补录或校准（自动记录与回填均不覆盖手动记录）；
+    - live: 仅用于当日实时快照内存叠层展示，不写入持久化表。
+    """
+
+    trading_date: str
+    daily_pnl: Decimal
+    daily_pnl_rate: Decimal
+    total_asset: Decimal = ZERO
+    prev_close_total_asset: Decimal = ZERO
+    net_cash_transfer: Decimal = ZERO
+    source: str = "auto"
+    note: str = ""
+    updated_at: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        """序列化为 JSON 兼容字典（保留固定精度字符串）。"""
+        return {
+            "trading_date": self.trading_date,
+            "daily_pnl": str(self.daily_pnl.quantize(_DAILY_PNL_MONEY_PREC, rounding=ROUND_HALF_UP)),
+            "daily_pnl_rate": str(self.daily_pnl_rate.quantize(_DAILY_PNL_RATE_PREC, rounding=ROUND_HALF_UP)),
+            "total_asset": str(self.total_asset.quantize(_DAILY_PNL_MONEY_PREC, rounding=ROUND_HALF_UP)),
+            "prev_close_total_asset": str(
+                self.prev_close_total_asset.quantize(_DAILY_PNL_MONEY_PREC, rounding=ROUND_HALF_UP)
+            ),
+            "net_cash_transfer": str(self.net_cash_transfer.quantize(_DAILY_PNL_MONEY_PREC, rounding=ROUND_HALF_UP)),
+            "source": self.source,
+            "note": self.note,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, raw_data: dict[str, object]) -> "DailyPnlRecord":
+        """从字典校验并构造 DailyPnlRecord。"""
+        if not isinstance(raw_data, dict):
+            raise ValueError("每日盈亏记录必须为对象")
+
+        trading_date = normalize_iso_date(raw_data.get("trading_date"), "trading_date")
+        daily_pnl = to_decimal(raw_data.get("daily_pnl", "0"), "daily_pnl").quantize(
+            _DAILY_PNL_MONEY_PREC, rounding=ROUND_HALF_UP
+        )
+        daily_pnl_rate = to_decimal(raw_data.get("daily_pnl_rate", "0"), "daily_pnl_rate").quantize(
+            _DAILY_PNL_RATE_PREC, rounding=ROUND_HALF_UP
+        )
+        total_asset = to_decimal(raw_data.get("total_asset", "0"), "total_asset").quantize(
+            _DAILY_PNL_MONEY_PREC, rounding=ROUND_HALF_UP
+        )
+        prev_close_total_asset = to_decimal(
+            raw_data.get("prev_close_total_asset", "0"),
+            "prev_close_total_asset",
+        ).quantize(_DAILY_PNL_MONEY_PREC, rounding=ROUND_HALF_UP)
+        net_cash_transfer = to_decimal(
+            raw_data.get("net_cash_transfer", "0"),
+            "net_cash_transfer",
+        ).quantize(_DAILY_PNL_MONEY_PREC, rounding=ROUND_HALF_UP)
+
+        if total_asset < ZERO:
+            raise ValueError("收盘总资产不能为负数")
+        if prev_close_total_asset < ZERO:
+            raise ValueError("昨日收盘总资产不能为负数")
+
+        source = str(raw_data.get("source", "auto") or "auto").strip().lower()
+        if source not in _VALID_DAILY_PNL_SOURCES:
+            raise ValueError(f"不支持的每日盈亏来源: {source!r}")
+
+        note = str(raw_data.get("note", "") or "").strip()[:120]
+        updated_at = str(raw_data.get("updated_at", "") or "").strip()
+        return cls(
+            trading_date=trading_date,
+            daily_pnl=daily_pnl,
+            daily_pnl_rate=daily_pnl_rate,
+            total_asset=total_asset,
+            prev_close_total_asset=prev_close_total_asset,
+            net_cash_transfer=net_cash_transfer,
+            source=source,
+            note=note,
+            updated_at=updated_at,
         )
 
 
@@ -1145,6 +1250,7 @@ class PortfolioLedger:
     intraday_trades: list[TradeRecord] = field(default_factory=list)
     trade_history: list[TradeRecord] = field(default_factory=list)
     cash_transfers: list[CashTransferRecord] = field(default_factory=list)
+    daily_pnl_records: list[DailyPnlRecord] = field(default_factory=list)
 
     def to_hot_state_dict(self) -> dict[str, object]:
         """仅序列化不含历史流水数组的热状态（供 SQLite meta 紧凑原子保存）。"""
@@ -1166,6 +1272,7 @@ class PortfolioLedger:
         payload["intraday_trades"] = [trade.to_dict() for trade in self.intraday_trades]
         payload["trade_history"] = [trade.to_dict() for trade in self.trade_history]
         payload["cash_transfers"] = [transfer.to_dict() for transfer in self.cash_transfers]
+        payload["daily_pnl_records"] = [record.to_dict() for record in self.daily_pnl_records]
         return payload
 
     @classmethod
@@ -1247,6 +1354,17 @@ class PortfolioLedger:
             raise ValueError("cash_transfers 必须为数组")
         cash_transfers = [CashTransferRecord.from_dict(item) for item in transfers_raw if isinstance(item, dict)]
 
+        daily_pnl_raw = raw_data.get("daily_pnl_records", [])
+        if not isinstance(daily_pnl_raw, list):
+            raise ValueError("daily_pnl_records 必须为数组")
+        daily_pnl_by_date: dict[str, DailyPnlRecord] = {}
+        for item in daily_pnl_raw:
+            if not isinstance(item, dict):
+                continue
+            record = DailyPnlRecord.from_dict(item)
+            daily_pnl_by_date[record.trading_date] = record
+        daily_pnl_records = [daily_pnl_by_date[key] for key in sorted(daily_pnl_by_date)]
+
         return cls(
             schema_version=raw_version,
             updated_at=str(raw_data.get("updated_at", "")).strip(),
@@ -1260,6 +1378,7 @@ class PortfolioLedger:
             intraday_trades=intraday_trades,
             trade_history=trade_history,
             cash_transfers=cash_transfers,
+            daily_pnl_records=daily_pnl_records,
         )
 
 

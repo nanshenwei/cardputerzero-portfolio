@@ -320,6 +320,9 @@ function togglePrivacy() {
   if (activeWorkspace === "monitor") {
     redrawAllMonitorTiles();
   }
+  if (typeof renderPnlCalendar === "function" && calendarState.data) {
+    renderPnlCalendar();
+  }
 }
 
 function mountInspectorIntoWorkspace(wsName) {
@@ -341,7 +344,7 @@ function mountInspectorIntoWorkspace(wsName) {
 }
 
 function switchWorkspace(wsName) {
-  const valid = ["dashboard", "monitor", "watchlist", "trade", "import", "settings"];
+  const valid = ["dashboard", "calendar", "monitor", "watchlist", "trade", "import", "settings"];
   if (!valid.includes(wsName)) {
     return;
   }
@@ -370,6 +373,8 @@ function switchWorkspace(wsName) {
                 refreshInspectorChart(false);
             }
         }, 30);
+    } else if (wsName === "calendar") {
+        loadPnlCalendar();
     } else if (wsName === "monitor") {
         syncMonitorToolbar();
         setTimeout(() => renderMonitorWall(true), 30);
@@ -965,6 +970,9 @@ async function loadSnapshot() {
     renderTopHud(data);
     renderPositionsView();
     renderWatchlistView();
+    if (typeof syncCalendarWithLiveSnapshot === "function") {
+        syncCalendarWithLiveSnapshot(data);
+    }
     if (modalChartState.open && modalChartState.symbol) {
         syncChartHeaderFromSnapshot("modal", modalChartState.symbol, modalChartState.data);
     }
@@ -1206,11 +1214,12 @@ function initGlobalInteractions() {
 
     const wsShortcuts = {
       1: "dashboard",
-      2: "monitor",
-      3: "watchlist",
-      4: "trade",
-      5: "import",
-      6: "settings",
+      2: "calendar",
+      3: "monitor",
+      4: "watchlist",
+      5: "trade",
+      6: "import",
+      7: "settings",
     };
     if (wsShortcuts[ev.key]) {
       switchWorkspace(wsShortcuts[ev.key]);

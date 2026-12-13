@@ -16,7 +16,7 @@
     </div>
 
     <div class="hud-metrics">
-      <div class="hud-metric">
+      <div class="hud-metric hud-metric-link" onclick="switchWorkspace('calendar')" title="点击查看交易日收益日历">
         <div class="hud-label">当日盈亏</div>
         <div class="hud-val-row">
           <span id="dailyPnl" class="hud-val">--</span>
@@ -84,6 +84,10 @@
               onclick="switchWorkspace('dashboard')">
         <span class="nav-icon"><svg viewBox="0 0 12 12" width="14" height="14" shape-rendering="crispEdges" fill="currentColor"><rect x="1" y="1" width="4" height="4"/><rect x="7" y="1" width="4" height="6"/><rect x="1" y="7" width="4" height="4"/><rect x="7" y="9" width="4" height="2"/></svg></span><span class="nav-text">总览看板</span>
       </button>
+      <button class="nav-item" data-ws="calendar" type="button" title="收益日历"
+              onclick="switchWorkspace('calendar')">
+        <span class="nav-icon"><svg viewBox="0 0 12 12" width="14" height="14" shape-rendering="crispEdges" fill="currentColor"><rect x="2" y="1" width="2" height="2"/><rect x="8" y="1" width="2" height="2"/><rect x="1" y="2" width="10" height="2"/><rect x="1" y="5" width="2" height="2"/><rect x="5" y="5" width="2" height="2"/><rect x="9" y="5" width="2" height="2"/><rect x="1" y="8" width="2" height="2"/><rect x="5" y="8" width="2" height="2"/><rect x="9" y="8" width="2" height="2"/></svg></span><span class="nav-text">收益日历</span>
+      </button>
       <button class="nav-item" data-ws="monitor" type="button" title="实时监控墙"
               onclick="switchWorkspace('monitor')">
         <span class="nav-icon"><svg viewBox="0 0 12 12" width="14" height="14" shape-rendering="crispEdges" fill="currentColor"><rect x="1" y="1" width="4" height="4"/><rect x="7" y="1" width="4" height="4"/><rect x="1" y="7" width="4" height="4"/><rect x="7" y="7" width="4" height="4"/></svg></span><span class="nav-text">实时监控墙</span>
@@ -104,7 +108,7 @@
       </button>
 
       <div class="nav-footer-hint">
-        快捷键：1–6 切工作区<br />
+        快捷键：1–7 切工作区<br />
         F 监控墙全屏沉浸<br />
         ESC 关闭大图弹窗
       </div>
@@ -256,7 +260,118 @@
         </div>
       </section>
 
-      <!-- ==================== 工作区 2：多行多列实时监控墙（Monitor Wall） ==================== -->
+      <!-- ==================== 工作区 2：交易日收益日历（月度 / 年度） ==================== -->
+      <section id="ws-calendar" class="workspace">
+        <div class="cal-toolbar">
+          <div class="cal-toolbar-group">
+            <div id="calViewToggle" class="period-group" role="tablist" aria-label="收益日历视角">
+              <button class="period-btn active" type="button" data-cal-view="month"
+                      onclick="switchCalendarView('month')">月度日历</button>
+              <button class="period-btn" type="button" data-cal-view="year"
+                      onclick="switchCalendarView('year')">年度总览</button>
+            </div>
+            <span class="muted">|</span>
+            <button class="ghost xs" type="button" onclick="stepCalendarPeriod(-1)" title="上一月 / 上一年">◀</button>
+            <select id="calYearSelect" onchange="onCalendarPeriodSelectChange()" aria-label="选择年份"></select>
+            <select id="calMonthSelect" onchange="onCalendarPeriodSelectChange()" aria-label="选择月份">
+              <option value="1">1月</option>
+              <option value="2">2月</option>
+              <option value="3">3月</option>
+              <option value="4">4月</option>
+              <option value="5">5月</option>
+              <option value="6">6月</option>
+              <option value="7">7月</option>
+              <option value="8">8月</option>
+              <option value="9">9月</option>
+              <option value="10">10月</option>
+              <option value="11">11月</option>
+              <option value="12">12月</option>
+            </select>
+            <button class="ghost xs" type="button" onclick="stepCalendarPeriod(1)" title="下一月 / 下一年">▶</button>
+            <button id="calTodayBtn" class="ghost xs" type="button" onclick="jumpCalendarToday()">回到本月</button>
+          </div>
+
+          <div class="cal-toolbar-group">
+            <button id="calBackfillBtn" class="ghost xs" type="button" onclick="backfillPnlCalendar()"
+                    title="结合历史买卖/转账流水与日 K 线收盘价倒推历史交易日盈亏（不覆盖手动记录）">从历史日K回填</button>
+            <button class="primary" type="button" onclick="focusCalendarManualEntry()">+ 补录/校准单日</button>
+          </div>
+        </div>
+
+        <div id="calSummaryStrip" class="cal-kpi-strip"></div>
+        <div id="calStatusMsg" class="msg" style="margin-top:0;margin-bottom:8px;"></div>
+
+        <!-- 月度日历视图 -->
+        <div id="calMonthSection">
+          <div class="cal-month-layout">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <span id="calMonthTitle" class="card-title">月度交易日收益日历</span>
+                  <span class="sub" style="margin-left:8px;">红盈绿亏 · 颜色深浅反映当日盈亏幅度 · 点击任意日期查看或补录</span>
+                </div>
+                <div class="cal-legend">
+                  <span class="cal-legend-item"><i class="cal-swatch heat-up-2"></i>盈利</span>
+                  <span class="cal-legend-item"><i class="cal-swatch heat-down-2"></i>亏损</span>
+                  <span class="cal-legend-item"><span class="cal-tag">手</span>手动</span>
+                  <span class="cal-legend-item"><span class="cal-tag">回</span>日K回填</span>
+                </div>
+              </div>
+              <div class="cal-weekdays">
+                <div>周一</div>
+                <div>周二</div>
+                <div>周三</div>
+                <div>周四</div>
+                <div>周五</div>
+                <div class="is-weekend">周六</div>
+                <div class="is-weekend">周日</div>
+              </div>
+              <div id="calMonthGrid" class="cal-month-grid"></div>
+            </div>
+
+            <aside id="calDayPanel" class="card cal-detail-panel">
+              <div class="card-head">
+                <span id="calDetailDate" class="card-title">选择日期查看详情</span>
+                <span id="calDetailSource" class="badge">--</span>
+              </div>
+              <div id="calDetailMetrics"></div>
+              <div class="pill-row" style="margin-top:10px;">
+                <button class="ghost xs" type="button" onclick="jumpToActivityForCalendarDay()">查看当日成交/转账流水</button>
+              </div>
+              <hr class="sep" />
+              <div class="label" style="margin-bottom:8px;">手动补录 / 校准该日盈亏（留空比例时按昨收基准自动计算）</div>
+              <div class="form-grid cal-edit-grid">
+                <label class="field">交易日期<input id="calEditDate" type="date" /></label>
+                <label class="field">当日盈亏金额(元)<input id="calEditPnl" type="number" step="0.01" placeholder="正盈负亏，如 1250.50" /></label>
+                <label class="field">当日盈亏比例(%)<input id="calEditRatePct" type="number" step="0.01" placeholder="如 1.25（留空自动算）" /></label>
+                <label class="field">收盘总资产(元, 可选)<input id="calEditTotalAsset" type="number" step="0.01" placeholder="可选" /></label>
+                <label class="field">昨收基准资产(元, 可选)<input id="calEditPrevAsset" type="number" step="0.01" placeholder="可选" /></label>
+                <label class="field">备注(可选)<input id="calEditNote" placeholder="如：盘后券商对账校准" /></label>
+              </div>
+              <div class="pill-row" style="margin-bottom:0;">
+                <button class="primary" type="button" onclick="saveCalendarDayRecord()">保存该日记录</button>
+                <button id="calDeleteRecordBtn" class="danger-ghost xs" type="button" style="display:none;"
+                        onclick="deleteCalendarDayRecord()">删除记录</button>
+              </div>
+            </aside>
+          </div>
+        </div>
+
+        <!-- 年度总览视图（12个月度卡片 + 迷你交易日热力日历） -->
+        <div id="calYearSection" style="display:none;">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <span id="calYearTitle" class="card-title">年度收益日历</span>
+                <span class="sub" style="margin-left:8px;">每个月显示月度盈亏额、复合收益率与每日热力格 · 点击月份或日期钻取月度明细</span>
+              </div>
+            </div>
+            <div id="calYearGrid" class="cal-year-grid"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 工作区 3：多行多列实时监控墙（Monitor Wall） ==================== -->
       <section id="ws-monitor" class="workspace">
         <div class="monitor-toolbar">
           <div class="monitor-toolbar-group">
@@ -900,6 +1015,7 @@
   </template>
   <script src="/assets/charts.js"></script>
   <script src="/assets/monitor.js"></script>
+  <script src="/assets/calendar.js"></script>
   <script src="/assets/panels.js"></script>
   <script src="/assets/app.js"></script>
 </body>

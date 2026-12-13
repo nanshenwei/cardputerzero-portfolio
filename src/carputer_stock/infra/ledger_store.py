@@ -18,6 +18,7 @@ from carputer_stock.domain.models import (
     ActivityLogItem,
     ActivityLogPage,
     CashTransferRecord,
+    DailyPnlRecord,
     PortfolioLedger,
     PositionRecord,
     TradeRecord,
@@ -243,6 +244,69 @@ class LedgerStore:
     ) -> tuple[list[TradeRecord], list[tuple[str, PositionRecord]]]:
         """返回全部内存买卖流水与空的归档清仓列表。"""
         return [*ledger.trade_history, *ledger.intraday_trades], []
+
+    def load_all_trades_and_transfers(
+        self,
+        ledger: PortfolioLedger,
+    ) -> tuple[list[TradeRecord], list[CashTransferRecord]]:
+        """返回全部内存买卖流水与银证转账流水。"""
+        return [*ledger.trade_history, *ledger.intraday_trades], list(ledger.cash_transfers)
+
+    def upsert_daily_pnl_record(self, ledger: PortfolioLedger, record: DailyPnlRecord) -> None:
+        """写入或更新单个交易日的盈亏记录并落盘。"""
+        self.upsert_daily_pnl_records(ledger, [record])
+
+    def upsert_daily_pnl_records(
+        self,
+        ledger: PortfolioLedger,
+        records: Sequence[DailyPnlRecord],
+    ) -> None:
+        """批量写入或更新多个交易日的盈亏记录并原子保存 JSON 账本。"""
+        if not records:
+            return
+        by_date = {item.trading_date: item for item in ledger.daily_pnl_records}
+        for record in records:
+            by_date[record.trading_date] = record
+        ledger.daily_pnl_records = [by_date[key] for key in sorted(by_date)]
+        self.save(ledger)
+
+    def delete_daily_pnl_record(self, ledger: PortfolioLedger, trading_date: str) -> bool:
+        """删除指定交易日的每日盈亏记录并落盘。"""
+        before = len(ledger.daily_pnl_records)
+        ledger.daily_pnl_records = [
+            item for item in ledger.daily_pnl_records if item.trading_date != trading_date
+        ]
+        if len(ledger.daily_pnl_records) == before:
+            return False
+        self.save(ledger)
+        return True
+
+    def query_daily_pnl_records(
+        self,
+        ledger: PortfolioLedger,
+        date_from: str = "",
+        date_to: str = "",
+    ) -> list[DailyPnlRecord]:
+        """按日期范围升序查询内存账本中的每日盈亏记录。"""
+        clean_from = date_from.strip()
+        clean_to = date_to.strip()
+        matched = [
+            item
+            for item in ledger.daily_pnl_records
+            if (not clean_from or item.trading_date >= clean_from)
+            and (not clean_to or item.trading_date <= clean_to)
+        ]
+        matched.sort(key=lambda item: item.trading_date)
+        return matched
+
+    def get_daily_pnl_years(self, ledger: PortfolioLedger) -> list[int]:
+        """返回内存账本中每日盈亏记录涵盖的年份列表（升序）。"""
+        years: set[int] = set()
+        for item in ledger.daily_pnl_records:
+            prefix = item.trading_date[:4]
+            if len(prefix) == 4 and prefix.isdigit():
+                years.add(int(prefix))
+        return sorted(years)
 
     def export_db_bytes(self) -> bytes | None:
         """JSON 存储不支持导出 SQLite 数据库文件。"""
