@@ -4,20 +4,24 @@
       快照校准、长江导出表导入草稿、OCR 未配置显式提示与 JSON 备份导出恢复全链路。
 """
 
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 import base64
 import json
 import os
 import re
+import sqlite3
 import stat
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from carputer_stock.config import load_app_config
+from carputer_stock.domain.calculator import record_trade
 from carputer_stock.domain.market_hours import CHINA_TZ
-from carputer_stock.domain.models import ChartPeriod, IntradayPoint, KlineBar
+from carputer_stock.domain.models import ChartPeriod, IntradayPoint, KlineBar, PortfolioLedger, TradeSide
 from carputer_stock.infra.chart_provider import ChartProvider, IntradaySeriesResult, KlineSeriesResult
 from carputer_stock.infra.ledger_store import LedgerStore
 from carputer_stock.infra.market_cache_store import SqliteMarketCacheStore
@@ -201,6 +205,10 @@ class TestWebApiIntegration(unittest.TestCase):
             {
                 "trading_poll_seconds": "2.5",
                 "idle_poll_seconds": "60",
+                "screen_off_idle_seconds": 180,
+                "screen_schedule_enabled": True,
+                "screen_schedule_keep_on": False,
+                "zeropower_takeover": False,
                 "backlight_takeover": True,
                 "backlight_active_percent": 80,
                 "backlight_dim_percent": 15,
@@ -210,6 +218,10 @@ class TestWebApiIntegration(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(settings_res["runtime_settings"]["trading_poll_seconds"], 2.5)
+        self.assertEqual(settings_res["runtime_settings"]["screen_off_idle_seconds"], 180)
+        self.assertTrue(settings_res["runtime_settings"]["screen_schedule_enabled"])
+        self.assertFalse(settings_res["runtime_settings"]["screen_schedule_keep_on"])
+        self.assertFalse(settings_res["runtime_settings"]["zeropower_takeover"])
         self.assertTrue(settings_res["runtime_settings"]["backlight_takeover"])
 
         # 8. AI 视觉接口配置热更新与脱敏回显
@@ -974,6 +986,208 @@ class TestSqliteWebApiAndOcrDedup(unittest.TestCase):
 
             bad_font = router.dispatch("GET", "/assets/fonts/../secret.txt", {})
             self.assertEqual(int(bad_font.status), 404)
+
+
+class TestSingleTradeUndo(unittest.TestCase):
+    """用临时 SQLite 账本验证旧流水、身份确认及原子单笔撤销。"""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.now = datetime(2026, 12, 4, 14, 40, tzinfo=CHINA_TZ)
+        self.open_service()
+        self.call("POST", "/api/calibrate", {
+            "cash_available": "50000",
+            "cash_frozen": "0",
+            "positions": [{"symbol": "600183", "quantity": 300, "avg_cost_price": "40.0000"}],
+        })
+
+    def open_service(self) -> None:
+        metrics = MetricsRegistry()
+        self.store = SqliteLedgerStore(self.root / "ledger.db", self.root / "backups", metrics=metrics)
+        self.service = PortfolioService(store=self.store, metrics=metrics, clock=lambda: self.now)
+        self.router = WebApiRouter(portfolio_service=self.service, metrics=metrics, write_pin="2468")
+
+    def call(self, method, path, payload=None, *, pin="2468", expected=200):
+        body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+        headers = {"Content-Type": "application/json", "X-Write-Pin": pin}
+        response = self.router.dispatch(method, path, headers, body)
+        decoded = json.loads(response.body)
+        self.assertEqual(int(response.status), expected, decoded)
+        return decoded
+
+    def record(self, side, quantity, price, fee, symbol="600183", **fields):
+        return self.call("POST", "/api/trades", {
+            "symbol": symbol, "side": side, "quantity": quantity, "price": price, "fee_override": fee,
+            **fields,
+        })
+
+    def trades(self):
+        return self.call("GET", "/api/activity-log?action=TRADE")["items"]
+
+    def preview(self, trade, *, pin="2468", expected=200):
+        return self.call("POST", "/api/trades/undo/preview", {
+            "record_id": trade["record_id"], "undo_token": trade["undo_token"],
+        }, pin=pin, expected=expected)
+
+    def confirm(self, trade, token, *, pin="2468", expected=200):
+        return self.call("POST", "/api/trades/undo", {
+            "record_id": trade["record_id"], "undo_token": trade["undo_token"], "confirmation_token": token,
+        }, pin=pin, expected=expected)
+
+    def undo(self, trade):
+        return self.confirm(trade, self.preview(trade)["confirmation_token"])
+
+    def test_legacy_trade_replays_only_from_verified_backup_and_keeps_later_trades(self) -> None:
+        backup = self.store.export_db_bytes()
+        self.assertIsNotNone(backup)
+        self.store._backup_dir.mkdir(exist_ok=True)
+        candidate = self.store._backup_dir / "ledger_20261204T064335123456Z.db"
+        candidate.write_bytes(backup)
+
+        # 模拟上线前入账。正常保留流水，但不写入新版本的事前基线。
+        self.now = self.now.replace(minute=43, second=35)
+        ledger = PortfolioLedger.from_dict(self.service.get_ledger_dict())
+        updated, mistaken = record_trade(
+            ledger, "600183", TradeSide.BUY, 100, Decimal("44"), self.now, fee_override=Decimal("5"),
+        )
+        self.store.commit_trade(updated, mistaken)
+        self.open_service()
+        self.record("BUY", 100, "20", "3", symbol="600519")
+        self.record("SELL", 50, "45", "2")
+        before = self.trades()
+        mistaken_row = next(trade for trade in before if trade["symbol"] == "sh600183" and trade["action"] == "BUY")
+        preview = self.preview(mistaken_row)
+        self.assertEqual(preview["basis"], "backup")
+        self.assertEqual(preview["after"]["quantity"], 250)
+        self.assertEqual(preview["after"]["avg_cost_price"], "40.0000")
+        self.call("POST", "/api/trades/undo", {
+            "record_id": mistaken_row["record_id"], "undo_token": mistaken_row["undo_token"],
+        }, expected=400)
+        self.assertEqual(self.trades(), before)
+        old_revision = self.service.get_trade_revision()
+        self.confirm(mistaken_row, preview["confirmation_token"])
+
+        after = self.trades()
+        self.assertEqual(after, [trade for trade in before if trade != mistaken_row])
+        state = self.service.get_ledger_dict()
+        self.assertEqual(Decimal(state["account"]["cash_available"]), Decimal("50245"))
+        position = next(item for item in state["positions"] if item["symbol"] == "sh600183")
+        self.assertEqual(position["quantity"], 250)
+        self.assertEqual(Decimal(position["avg_cost_price"]), Decimal("40"))
+        self.assertEqual(Decimal(position["realized_pnl_cum"]), Decimal("248"))
+        self.assertEqual(self.service.get_trade_revision(), old_revision + 1)
+        self.assertEqual([trade.side for trade in self.service.get_chart_trades(
+            "sh600183", "2026-12-04", "2026-12-04",
+        )], [TradeSide.SELL])
+
+        self.open_service()
+        self.assertEqual([item["record_id"] for item in self.trades()], [item["record_id"] for item in after])
+        self.assertEqual(self.service.get_ledger_dict(), state)
+        self.record("SELL", 100, "44", "5")
+        updated_positions = self.service.get_ledger_dict()["positions"]
+        updated_position = next(item for item in updated_positions if item["symbol"] == "sh600183")
+        self.assertEqual(updated_position["quantity"], 150)
+
+    def test_identical_trades_are_individually_addressable_and_retry_is_safe(self) -> None:
+        self.record("BUY", 100, "44", "5", execution_time="14:11:12")
+        self.record("BUY", 100, "44", "5", execution_time="14:13:16")
+        newest, oldest = self.trades()
+        self.assertNotEqual(newest["undo_token"], oldest["undo_token"])
+        self.assertEqual(newest["execution_time"], "14:13:16")
+        self.assertEqual(oldest["execution_time"], "14:11:12")
+        self.preview(oldest, pin="wrong", expected=401)
+        self.preview({**oldest, "undo_token": newest["undo_token"]}, expected=409)
+        self.preview({**oldest, "record_id": 2**63}, expected=400)
+        self.preview({**oldest, "undo_token": "!" * 64}, expected=400)
+        preview = self.preview(oldest)
+        invalid = self.service.undo_trade(oldest["record_id"], oldest["undo_token"], 3)
+        self.assertEqual(invalid.error_code, "INVALID_TRADE_UNDO")
+        self.confirm(oldest, preview["confirmation_token"], pin="wrong", expected=401)
+        self.confirm(oldest, preview["confirmation_token"])
+        self.assertEqual(self.trades(), [newest])
+        self.confirm(oldest, preview["confirmation_token"], expected=409)
+
+        self.open_service()
+        self.preview(newest, expected=409)
+        self.undo(self.trades()[0])
+        self.assertEqual(self.trades(), [])
+        self.assertEqual(self.service.get_ledger_dict()["positions"][0]["quantity"], 300)
+
+    def test_dependent_sell_and_write_failure_leave_state_untouched(self) -> None:
+        self.record("BUY", 100, "44", "5")
+        self.record("SELL", 350, "45", "2")
+        sale, buy = self.trades()
+        original_state = self.service.get_ledger_dict()
+        rejected = self.preview(buy, expected=409)
+        self.assertIn("后续成交", rejected["message"])
+        self.assertEqual(self.trades(), [sale, buy])
+        self.assertEqual(self.service.get_ledger_dict(), original_state)
+
+        preview = self.preview(sale)
+        with patch.object(self.store, "_upsert_hot_state", side_effect=sqlite3.OperationalError):
+            rejected = self.confirm(sale, preview["confirmation_token"], expected=500)
+            self.assertEqual(rejected["error_code"], "TRADE_UNDO_SAVE_FAILED")
+        self.open_service()
+        self.assertEqual([item["record_id"] for item in self.trades()], [sale["record_id"], buy["record_id"]])
+        self.assertEqual(self.service.get_ledger_dict(), original_state)
+
+    def test_later_cash_transfer_and_new_trading_day_block_undo(self) -> None:
+        self.record("BUY", 100, "44", "5")
+        before_transfer = self.trades()[0]
+        self.call("POST", "/api/cash-transfer", {"amount": "1000"})
+        self.preview(before_transfer, expected=409)
+        self.assertEqual(self.trades()[0]["undo_token"], "")
+        self.record("SELL", 100, "45", "5")
+        after_transfer = self.trades()[0]
+        self.assertTrue(after_transfer["undo_token"])
+        self.now += timedelta(days=3)
+        self.preview(after_transfer, expected=409)
+        self.assertEqual(len(self.trades()), 2)
+
+    def test_rebuilding_position_replays_the_original_security_type(self) -> None:
+        self.record("BUY", 100, "20", "3", symbol="600519", security_type="STOCK")
+        self.record("BUY", 100, "21", "3", symbol="600519", security_type="ETF")
+        _, first_trade = self.trades()
+        self.undo(first_trade)
+        position = next(item for item in self.service.get_ledger_dict()["positions"] if item["symbol"] == "sh600519")
+        self.assertEqual(position["security_type"], "ETF")
+        self.assertEqual(position["quantity"], 100)
+
+    def test_restore_and_changed_preview_require_new_confirmation(self) -> None:
+        db_bytes = self.store.export_db_bytes()
+        self.assertIsNotNone(db_bytes)
+        self.record("BUY", 100, "44", "5")
+        previous = self.trades()[0]
+        self.call("POST", "/api/import/db", {"content_base64": base64.b64encode(db_bytes).decode("ascii")})
+        self.record("BUY", 100, "44", "5")
+        current = self.trades()[0]
+        self.assertEqual(current["record_id"], previous["record_id"])
+        self.assertNotEqual(current["undo_token"], previous["undo_token"])
+        self.preview(previous, expected=409)
+
+        preview = self.preview(current)
+        self.record("BUY", 100, "20", "3", symbol="600519")
+        rejected = self.confirm(current, preview["confirmation_token"], expected=409)
+        self.assertIn("预览已变化", rejected["message"])
+        self.assertEqual(len(self.trades()), 2)
+
+    def test_corrupt_undo_metadata_preserves_read_only_activity_log(self) -> None:
+        self.record("BUY", 100, "44", "5")
+        recorded = self.trades()[0]
+        with closing(sqlite3.connect(self.root / "ledger.db")) as connection:
+            with connection:
+                connection.execute(
+                    "UPDATE meta SET value = ? WHERE key = 'trade_undo_barrier'", ("invalid",),
+                )
+        self.assertEqual(self.trades()[0]["undo_token"], "")
+        self.preview(recorded, expected=409)
+        self.record("SELL", 100, "45", "5")
+        sale = self.trades()[0]
+        self.assertTrue(sale["undo_token"])
+        self.undo(sale)
+        self.assertEqual(len(self.trades()), 1)
 
 
 if __name__ == "__main__":

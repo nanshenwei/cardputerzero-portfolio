@@ -123,8 +123,11 @@ class LedgerStore:
         symbol_filter: str = "",
         date_from: str = "",
         date_to: str = "",
+        undo_generation: str = "",
     ) -> ActivityLogPage:
         """基于内存账本过滤、倒序排序并分页返回买卖与银证转账流水。"""
+        # 兼容 SQLite 查询接口。JSON 后端的流水行号按次重建，不能充当撤销标识。
+        _ = undo_generation
         clean_page = max(1, page)
         clean_size = max(1, min(200, page_size))
         clean_action = action_filter.strip().upper()
@@ -151,6 +154,7 @@ class LedgerStore:
                     fee_total=trade.fee_total,
                     fee_is_estimated=trade.fee_is_estimated,
                     note="",
+                    execution_time=trade.execution_time,
                 )
             )
             seq += 1

@@ -16,6 +16,7 @@ let latestClearedData = null;
 let clearedCollapsed = true;
 let activityPage = 1;
 let activityTotalPages = 1;
+let calibrationNeedsUndoReview = false;
 
 function sortItems(list, state) {
   const copied = (list || []).slice();
@@ -619,79 +620,183 @@ function actionBadgeHtml(action) {
   return `<span class="act-pill act-${escapeHtml(action)}">${label}</span>`;
 }
 
+/** 用流水身份和服务预览生成确认文本，沿用页面脱敏设置。 */
+function describeTradeUndo(item, preview) {
+    const side = item.action === "BUY" ? "买入" : "卖出";
+    const recordedAt = (item.timestamp || "").slice(11, 19);
+    const clock = item.execution_time ? `成交 ${item.execution_time}` : `记账 ${recordedAt}`;
+    const name = item.name || item.symbol;
+    const { before, after } = preview;
+    const price = value => {
+        if (privacyMode) {
+            return "****";
+        }
+        return value === null ? "—" : `¥${Number(value).toFixed(4)}`;
+    };
+    return [
+        `撤销流水 #${item.record_id}？`,
+        `${item.trade_date} ${clock} ${name}（${item.symbol}）`,
+        `${side} ${fmtQty(item.quantity)} 股，成交价 ¥${item.price}`,
+        "",
+        preview.basis === "backup" ? "这笔旧成交按事前备份推算，请核对结果。" : "请核对撤销后的结果。",
+        `持仓 ${fmtQty(before.quantity)} → ${fmtQty(after.quantity)} 股`,
+        `持仓均价 ${price(before.avg_cost_price)} → ${price(after.avg_cost_price)}`,
+        `可用现金 ${fmtMoney(before.cash_available, false)} → ${fmtMoney(after.cash_available, false)}`,
+        `累计已实现盈亏 ${fmtMoney(before.realized_pnl_cum, true)} → ${fmtMoney(after.realized_pnl_cum, true)}`,
+    ].join("\n");
+}
+
+/** 先取得只读结果，再用确认指纹提交。用户取消时不发写入请求。 */
+async function undoActivityTrade(item, button) {
+    const status = document.getElementById("logUndoMsg");
+    status.hidden = true;
+    button.disabled = true;
+    const identity = { record_id: item.record_id, undo_token: item.undo_token };
+    let submitting = false;
+    let succeeded = false;
+    let message = "";
+    try {
+        const previewResponse = await fetch("/api/trades/undo/preview", {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify(identity),
+        });
+        const preview = await previewResponse.json();
+        if (!previewResponse.ok || preview.ok !== true) {
+            message = preview.message || "未能读取撤销预览";
+            return;
+        }
+        if (privacyMode && preview.basis === "backup") {
+            message = "这笔旧成交需要核对备份推算结果，请关闭脱敏后再撤销";
+            return;
+        }
+        if (!window.confirm(describeTradeUndo(item, preview))) {
+            return;
+        }
+
+        submitting = true;
+        const response = await fetch("/api/trades/undo", {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify({ ...identity, confirmation_token: preview.confirmation_token }),
+        });
+        const payload = await response.json();
+        succeeded = response.ok && payload.ok === true;
+        const side = item.action === "BUY" ? "买入" : "卖出";
+        message = succeeded ? `已撤销 ${item.name || item.symbol} 的这笔${side}` : payload.message || "撤销失败";
+    } catch {
+        message = submitting ? "网络异常，未能确认撤销结果，请刷新流水" : "网络异常，未能读取撤销预览";
+    } finally {
+        button.disabled = false;
+        if (message) {
+            setMsg(status.id, message, !succeeded);
+            status.hidden = false;
+        }
+    }
+
+    if (succeeded) {
+        calibrationNeedsUndoReview = true;
+        setMsg("calMsg", "成交已撤销，保存校准前请核对现有表单", false);
+        loadSnapshot();
+        loadActivityLog(1);
+        loadClearedPositions();
+        loadSparklines();
+        if (inspectorState.symbol) {
+            refreshInspectorChart(false);
+        }
+        if (modalChartState.open) {
+            refreshActiveChart(false);
+        }
+    }
+}
+
 async function loadActivityLog(page) {
-  const targetPage = Math.max(1, Number(page || 1));
-  const pageSizeEl = document.getElementById("logPageSize");
-  const pageSize = pageSizeEl ? Number(pageSizeEl.value || 25) : 25;
-  const params = new URLSearchParams();
-  params.set("page", String(targetPage));
-  params.set("page_size", String(pageSize));
-  const action = document.getElementById("logActionFilter").value.trim();
-  const symbol = document.getElementById("logSymbolFilter").value.trim();
-  const dateFrom = document.getElementById("logDateFrom").value.trim();
-  const dateTo = document.getElementById("logDateTo").value.trim();
-  if (action) {
-    params.set("action", action);
-  }
-  if (symbol) {
-    params.set("symbol", symbol);
-  }
-  if (dateFrom) {
-    params.set("date_from", dateFrom);
-  }
-  if (dateTo) {
-    params.set("date_to", dateTo);
-  }
+    const targetPage = Math.max(1, Number(page || 1));
+    const pageSizeEl = document.getElementById("logPageSize");
+    const pageSize = pageSizeEl ? Number(pageSizeEl.value || 25) : 25;
 
-  const res = await fetch("/api/activity-log?" + params.toString());
-  const data = await res.json();
-  if (!res.ok || !data.ok) {
-    document.getElementById("logSummary").textContent = data.message || "流水加载失败";
-    return;
-  }
+    const params = new URLSearchParams();
+    params.set("page", String(targetPage));
+    params.set("page_size", String(pageSize));
+    const action = document.getElementById("logActionFilter").value.trim();
+    const symbol = document.getElementById("logSymbolFilter").value.trim();
+    const dateFrom = document.getElementById("logDateFrom").value.trim();
+    const dateTo = document.getElementById("logDateTo").value.trim();
+    if (action) {
+        params.set("action", action);
+    }
+    if (symbol) {
+        params.set("symbol", symbol);
+    }
+    if (dateFrom) {
+        params.set("date_from", dateFrom);
+    }
+    if (dateTo) {
+        params.set("date_to", dateTo);
+    }
 
-  activityPage = data.page || 1;
-  activityTotalPages = data.total_pages || 1;
-  document.getElementById("logSummary").textContent = `共 ${data.total} 条 · ${activityPage}/${activityTotalPages}页`;
-  document.getElementById("logPageInfo").textContent = `${activityPage} / ${activityTotalPages}`;
-  document.getElementById("logPrevBtn").disabled = activityPage <= 1;
-  document.getElementById("logNextBtn").disabled = activityPage >= activityTotalPages;
+    const res = await fetch("/api/activity-log?" + params.toString());
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+        document.getElementById("logSummary").textContent = data.message || "流水加载失败";
+        return;
+    }
 
-  const tbody = document.getElementById("activityLogBody");
-  tbody.innerHTML = "";
-  const items = data.items || [];
-  if (!items.length) {
-    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">暂无匹配的成交或银证转账记录</td></tr>`;
-    return;
-  }
+    activityPage = data.page || 1;
+    activityTotalPages = data.total_pages || 1;
+    document.getElementById("logSummary").textContent = `共 ${data.total} 条 · ${activityPage}/${activityTotalPages}页`;
+    document.getElementById("logPageInfo").textContent = `${activityPage} / ${activityTotalPages}`;
+    document.getElementById("logPrevBtn").disabled = activityPage <= 1;
+    document.getElementById("logNextBtn").disabled = activityPage >= activityTotalPages;
 
-  items.forEach((item) => {
-    const tr = document.createElement("tr");
-    const timePart = (item.timestamp || "").length >= 19 ? item.timestamp.slice(11, 19) : "";
-    const dateHtml =
-      `<strong>${escapeHtml(item.trade_date || "-")}</strong>` +
-      (timePart ? `<div class="sub">${escapeHtml(timePart)}</div>` : "");
-    const targetHtml =
-      item.record_type === "TRADE"
-        ? `<strong>${escapeHtml(item.name || item.symbol)}</strong><div class="sub">${escapeHtml(item.symbol)}</div>`
-        : `<strong>${escapeHtml(item.name || "-")}</strong><div class="sub">资金流水</div>`;
-    const qtyStr = item.record_type === "TRADE" ? fmtQty(item.quantity) : "-";
-    const priceStr = item.record_type === "TRADE" ? Number(item.price || 0).toFixed(3) : "-";
-    const amountStr = fmtMoney(item.amount, false);
-    const feeStr =
-      item.record_type === "TRADE"
-        ? privacyMode
-          ? "****"
-          : `¥${Number(item.fee_total || 0).toFixed(2)}` + (item.fee_is_estimated ? '<div class="sub">估算</div>' : "")
-        : "-";
+    const tbody = document.getElementById("activityLogBody");
+    tbody.innerHTML = "";
+    const items = data.items || [];
+    if (!items.length) {
+        tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:18px;">' +
+            '暂无匹配的成交或银证转账记录</td></tr>';
+        return;
+    }
 
-    tr.innerHTML =
-      `<td>${dateHtml}</td>` +
-      `<td style="text-align:left;">${actionBadgeHtml(item.action)}</td>` +
-      `<td style="text-align:left;">${targetHtml}</td>` +
-      `<td>${qtyStr}</td><td>${priceStr}</td><td>${amountStr}</td><td>${feeStr}</td>`;
-    tbody.appendChild(tr);
-  });
+    for (const item of items) {
+        const tr = document.createElement("tr");
+        const isTrade = item.record_type === "TRADE";
+        const recordedAt = (item.timestamp || "").slice(11, 19);
+        const timePart = item.execution_time ? `成交 ${item.execution_time}` : recordedAt;
+        const dateHtml =
+            `<strong>${escapeHtml(item.trade_date || "-")}</strong>` +
+            (timePart ? `<div class="sub">${escapeHtml(timePart)}</div>` : "");
+        const label = item.name || item.symbol || "-";
+        const description = isTrade ? item.symbol : "资金流水";
+        const targetHtml = `<strong>${escapeHtml(label)}</strong><div class="sub">${escapeHtml(description)}</div>`;
+        const qtyStr = isTrade ? fmtQty(item.quantity) : "-";
+        const priceStr = isTrade ? Number(item.price || 0).toFixed(3) : "-";
+        const amountStr = fmtMoney(item.amount, false);
+        const feeLabel = `¥${Number(item.fee_total || 0).toFixed(2)}`;
+        const estimated = item.fee_is_estimated ? '<div class="sub">估算</div>' : "";
+        const visibleFee = privacyMode ? "****" : feeLabel + estimated;
+        const feeStr = isTrade ? visibleFee : "-";
+
+        tr.innerHTML =
+            `<td>${dateHtml}</td>` +
+            `<td style="text-align:left;">${actionBadgeHtml(item.action)}</td>` +
+            `<td style="text-align:left;">${targetHtml}</td>` +
+            `<td>${qtyStr}</td><td>${priceStr}</td><td>${amountStr}</td><td>${feeStr}</td>`;
+        const actions = tr.insertCell();
+        if (item.undo_token) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "danger-ghost xs";
+            button.textContent = "撤销";
+            button.addEventListener("click", () => {
+                undoActivityTrade(item, button);
+            });
+            actions.appendChild(button);
+        } else {
+            actions.textContent = "—";
+        }
+        tbody.appendChild(tr);
+    }
 }
 
 function stepActivityPage(delta) {
@@ -710,34 +815,39 @@ function resetActivityFilter() {
 }
 
 async function submitCalibrate() {
-  const positions = [];
-  document.querySelectorAll(".cal-row").forEach((row) => {
-    const sym = row.querySelector(".cal-sym").value.trim();
-    const qty = parseInt(row.querySelector(".cal-qty").value, 10);
-    const cost = row.querySelector(".cal-cost").value.trim();
-    const name = row.querySelector(".cal-name").value.trim();
-    if (sym && qty > 0) {
-      positions.push({ symbol: sym, name, quantity: qty, avg_cost_price: cost || "0" });
+    if (calibrationNeedsUndoReview &&
+        !window.confirm("校准表单可能是在撤销成交之前载入的。已按实际持仓和现金更新表单？")) {
+        return;
     }
-  });
-  const res = await fetch("/api/calibrate", {
-    method: "POST",
-    headers: authHeaders(),
-    body: JSON.stringify({
-      cash_available: document.getElementById("cCashAvail").value || "0",
-      cash_frozen: document.getElementById("cCashFrozen").value || "0",
-      prev_close_total_asset: document.getElementById("cPrevAsset").value.trim(),
-      positions,
-    }),
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    setMsg("calMsg", data.message || "校准失败", true);
-    return;
-  }
-  setMsg("calMsg", "快照校准已原子保存并同步至屏幕", false);
-  loadSnapshot();
-  loadClearedPositions();
+    const positions = [];
+    document.querySelectorAll(".cal-row").forEach((row) => {
+        const sym = row.querySelector(".cal-sym").value.trim();
+        const qty = parseInt(row.querySelector(".cal-qty").value, 10);
+        const cost = row.querySelector(".cal-cost").value.trim();
+        const name = row.querySelector(".cal-name").value.trim();
+        if (sym && qty > 0) {
+            positions.push({ symbol: sym, name, quantity: qty, avg_cost_price: cost || "0" });
+        }
+    });
+    const res = await fetch("/api/calibrate", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+            cash_available: document.getElementById("cCashAvail").value || "0",
+            cash_frozen: document.getElementById("cCashFrozen").value || "0",
+            prev_close_total_asset: document.getElementById("cPrevAsset").value.trim(),
+            positions,
+        }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+        setMsg("calMsg", data.message || "校准失败", true);
+        return;
+    }
+    setMsg("calMsg", "快照校准已原子保存并同步至屏幕", false);
+    calibrationNeedsUndoReview = false;
+    loadSnapshot();
+    loadClearedPositions();
 }
 
 function toggleOcrTargetGroup() {

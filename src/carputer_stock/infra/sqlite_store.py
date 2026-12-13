@@ -9,17 +9,20 @@
 边界：只负责持久化读写、迁移、备份恢复与索引查询，不执行财务计算。
 """
 
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import closing, contextmanager
 from copy import deepcopy
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
+from hashlib import sha256
 from pathlib import Path
 import json
 import os
 import sqlite3
 import tempfile
 
+from carputer_stock.domain.calculator import TradeUndoBaselineMismatch, TradeUndoEntry
 from carputer_stock.domain.models import (
     ActivityLogItem,
     ActivityLogPage,
@@ -50,6 +53,35 @@ _REQUIRED_TRADE_COLS = frozenset(
     {"id", "trade_date", "symbol", "name", "side", "quantity", "price", "fee_total", "fee_is_estimated", "timestamp"}
 )
 _REQUIRED_TRANSFER_COLS = frozenset({"id", "transfer_date", "direction", "amount", "timestamp", "note"})
+_UNDO_ANCHOR_KEY = "trade_undo_anchor"
+_UNDO_BARRIER_KEY = "trade_undo_barrier"
+MAX_SQLITE_RECORD_ID = 2**63 - 1
+
+
+@dataclass(frozen=True)
+class _TradeUndoAnchor:
+    """热状态财务基线与其已包含的最后一条成交、转账 SQLite 行号。"""
+
+    trade_floor: int
+    transfer_floor: int
+    ledger: PortfolioLedger
+    from_backup: bool = False
+
+
+@dataclass(frozen=True)
+class TradeUndoReview:
+    """用于用户确认的候选结果，确认指纹绑定当前账本和拟写入的财务状态。"""
+
+    target: TradeRecord
+    updated: PortfolioLedger
+    from_backup: bool
+    confirmation_token: str
+
+
+def _trade_undo_token(record_id: int, trade: TradeRecord, generation: str) -> str:
+    """绑定本次账本代次和流水原始内容，避免旧页面撤销还原后复用行号的新成交。"""
+    payload = json.dumps([generation, record_id, trade.to_dict()], ensure_ascii=False, sort_keys=True)
+    return sha256(payload.encode("utf-8")).hexdigest()
 
 
 class SqliteLedgerStore:
@@ -120,8 +152,17 @@ class SqliteLedgerStore:
             _LOGGER.warning("无可用 SQLite 备份，回退为空账本")
             return PortfolioLedger()
 
-    def save(self, ledger: PortfolioLedger, *, rollover_from: PortfolioLedger | None = None) -> None:
-        """保存热状态；若本次提交同时切日，旧日清仓明细与新状态在同一事务内落盘。"""
+    def save(
+        self,
+        ledger: PortfolioLedger,
+        *,
+        rollover_from: PortfolioLedger | None = None,
+        close_undo_range: bool = False,
+    ) -> None:
+        """保存热状态，并在同一事务内归档 rollover_from 或关闭旧撤销范围。
+
+        close_undo_range 用于校准等重设财务起点的操作，同时使先前流水失去撤销凭据。
+        """
         self._maybe_create_daily_backup()
         self._ensure_schema()
         hot_payload = self._serialize_hot_state(ledger)
@@ -133,6 +174,8 @@ class SqliteLedgerStore:
                     closed = [position for position in rollover_from.positions if position.quantity == 0]
                     self._insert_cleared_positions(conn, closed, rollover_from.trading_date)
                 self._upsert_hot_state(conn, hot_payload)
+                if close_undo_range:
+                    self._close_trade_undo_range(conn)
                 conn.commit()
         except (OSError, sqlite3.Error) as exc:
             self._record_write_error("SQLite 热状态写入失败", exc)
@@ -140,8 +183,18 @@ class SqliteLedgerStore:
 
         self._record_write_ok()
 
-    def commit_trade(self, ledger: PortfolioLedger, trade: TradeRecord) -> None:
-        """在单个 SQLite 事务内原子更新热状态并追加一笔买卖成交记录。"""
+    def commit_trade(
+        self,
+        ledger: PortfolioLedger,
+        trade: TradeRecord,
+        *,
+        baseline: PortfolioLedger | None = None,
+        security_type_input: SecurityType | None = None,
+    ) -> None:
+        """原子更新热状态并追加成交。若传入 baseline，则在同一事务内留存当日重放起点。
+
+        baseline 是入账前的内存账本，旧调用可省略。security_type_input 保留原始显式品种参数。
+        """
         self._maybe_create_daily_backup()
         self._ensure_schema()
         hot_payload = self._serialize_hot_state(ledger)
@@ -149,8 +202,15 @@ class SqliteLedgerStore:
         try:
             with self._connect(self._db_path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                if baseline is not None:
+                    self._ensure_trade_undo_anchor(conn, baseline)
                 self._upsert_hot_state(conn, hot_payload)
-                self._insert_trade_row(conn, trade)
+                record_id = self._insert_trade_row(conn, trade)
+                if baseline is not None:
+                    conn.execute(
+                        "INSERT INTO trade_undo_inputs(trade_id, security_type) VALUES(?, ?)",
+                        (record_id, security_type_input.value if security_type_input is not None else ""),
+                    )
                 conn.commit()
         except (OSError, sqlite3.Error) as exc:
             self._record_write_error("SQLite 成交流水提交失败", exc)
@@ -169,6 +229,7 @@ class SqliteLedgerStore:
                 conn.execute("BEGIN IMMEDIATE")
                 self._upsert_hot_state(conn, hot_payload)
                 self._insert_transfer_row(conn, transfer)
+                self._close_trade_undo_range(conn)
                 conn.commit()
         except (OSError, sqlite3.Error) as exc:
             self._record_write_error("SQLite 银证转账提交失败", exc)
@@ -207,6 +268,7 @@ class SqliteLedgerStore:
                 for transfer in new_transfers:
                     self._insert_transfer_row(conn, transfer)
 
+                self._close_trade_undo_range(conn)
                 conn.commit()
         except (OSError, sqlite3.Error) as exc:
             self._record_write_error("SQLite 批量流水提交失败", exc)
@@ -224,6 +286,133 @@ class SqliteLedgerStore:
         hot_ledger = self._strip_to_hot_ledger(ledger, all_trades)
         return hot_ledger
 
+    def undo_trade(
+        self,
+        ledger: PortfolioLedger,
+        record_id: int,
+        undo_token: str,
+        undo_generation: str,
+        confirmation_token: str,
+        replay: Callable[[PortfolioLedger, Sequence[TradeUndoEntry], int], PortfolioLedger],
+    ) -> PortfolioLedger:
+        """持写锁核对流水、寻找重放起点并提交单笔撤销。
+
+        replay 是纯计算回调，消费候选基线、后缀和被选序号，返回通过核对的新账本。
+        ValueError 表示冲突或无法核对。OSError 表示 SQLite 写入失败。两者均回滚事务。
+        """
+        try:
+            self._ensure_schema()
+            with self._connect(self._db_path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                anchor, review = self._review_trade_undo(conn, ledger, record_id, undo_token, undo_generation, replay)
+                if confirmation_token != review.confirmation_token:
+                    raise ValueError("撤销预览已变化，请重新核对后确认")
+                conn.execute("DELETE FROM trades WHERE id = ?", (record_id,))
+                conn.execute("DELETE FROM trade_undo_inputs WHERE trade_id = ?", (record_id,))
+                self._write_trade_undo_anchor(conn, anchor)
+                self._upsert_hot_state(conn, self._serialize_hot_state(review.updated))
+                conn.commit()
+        except (OSError, sqlite3.Error) as exc:
+            self._record_write_error("SQLite 单笔撤销提交失败", exc)
+            raise OSError("未能保存撤销，账本未修改") from exc
+
+        self._record_write_ok()
+        return review.updated
+
+    def preview_trade_undo(
+        self,
+        ledger: PortfolioLedger,
+        record_id: int,
+        undo_token: str,
+        undo_generation: str,
+        replay: Callable[[PortfolioLedger, Sequence[TradeUndoEntry], int], PortfolioLedger],
+    ) -> TradeUndoReview:
+        """在一致的 SQLite 只读快照上计算拟撤销结果，既不迁移也不修改账本。"""
+        database_uri = self._db_path.resolve().as_uri() + "?mode=ro"
+        try:
+            with closing(sqlite3.connect(database_uri, uri=True, timeout=5.0)) as conn:
+                conn.execute("BEGIN")
+                _, review = self._review_trade_undo(conn, ledger, record_id, undo_token, undo_generation, replay)
+                return review
+        except sqlite3.Error as exc:
+            _LOGGER.warning("SQLite 撤销预览读取失败: %s", type(exc).__name__)
+            raise OSError("未能读取撤销预览") from exc
+
+    def _review_trade_undo(
+        self,
+        conn: sqlite3.Connection,
+        ledger: PortfolioLedger,
+        record_id: int,
+        undo_token: str,
+        undo_generation: str,
+        replay: Callable[[PortfolioLedger, Sequence[TradeUndoEntry], int], PortfolioLedger],
+    ) -> tuple[_TradeUndoAnchor, TradeUndoReview]:
+        anchor, target, updated = self._resolve_trade_undo(conn, ledger, record_id, undo_token, undo_generation, replay)
+        proposed_state = updated.to_dict()
+        proposed_state.pop("updated_at")
+        proof = json.dumps([undo_token, ledger.to_dict(), proposed_state, anchor.from_backup], sort_keys=True)
+        confirmation_token = sha256(proof.encode("utf-8")).hexdigest()
+        return anchor, TradeUndoReview(target, updated, anchor.from_backup, confirmation_token)
+
+    def _resolve_trade_undo(
+        self,
+        conn: sqlite3.Connection,
+        ledger: PortfolioLedger,
+        record_id: int,
+        undo_token: str,
+        undo_generation: str,
+        replay: Callable[[PortfolioLedger, Sequence[TradeUndoEntry], int], PortfolioLedger],
+    ) -> tuple[_TradeUndoAnchor, TradeRecord, PortfolioLedger]:
+        """核对数据库身份和基线，每个候选交给纯计算重放确认。"""
+        persisted = self._read_hot_state(conn)
+        if persisted.to_hot_state_dict() != ledger.to_hot_state_dict():
+            raise ValueError("账本已变化，请刷新后重试")
+        row = conn.execute(
+            f"SELECT {self._trade_columns(conn)} FROM trades WHERE id = ?",
+            (record_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("这笔成交已不存在，请刷新流水")
+        target = self._row_to_trade(row)
+        if undo_token != _trade_undo_token(record_id, target, undo_generation):
+            raise ValueError("这笔成交已变化，请刷新流水并重新确认")
+        barrier = self._trade_undo_barrier(conn)
+        if target.trade_date != ledger.trading_date or record_id <= barrier:
+            raise ValueError("这笔成交已跨日或早于最近的转账、校准或批量入账，无法安全撤销")
+
+        transfer_floor = self._activity_watermark(conn)[1]
+        for anchor in self._trade_undo_anchors(conn, record_id, target):
+            if not barrier <= anchor.trade_floor < record_id or anchor.transfer_floor != transfer_floor:
+                continue
+            if anchor.ledger.trading_date != ledger.trading_date:
+                continue
+            entries, target_index = self._undo_trade_suffix(conn, anchor.trade_floor, record_id)
+            try:
+                return anchor, target, replay(anchor.ledger, entries, target_index)
+            except TradeUndoBaselineMismatch:
+                continue
+        raise ValueError("没有能核对当前账本的事前状态，这笔成交未撤销")
+
+    def _undo_trade_suffix(
+        self, conn: sqlite3.Connection, trade_floor: int, record_id: int,
+    ) -> tuple[list[TradeUndoEntry], int]:
+        """读取基线之后的成交，按主键定位选中的一笔。"""
+        rows = conn.execute(
+            f"SELECT id,{self._trade_columns(conn)} FROM trades WHERE id > ? ORDER BY id",
+            (trade_floor,),
+        ).fetchall()
+        target_index = next(index for index, row in enumerate(rows) if row[0] == record_id)
+        table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trade_undo_inputs'"
+        ).fetchone()
+        type_inputs = {}
+        if table is not None:
+            type_inputs = dict(conn.execute(
+                "SELECT trade_id,security_type FROM trade_undo_inputs WHERE trade_id > ?", (trade_floor,),
+            ))
+        entries = [TradeUndoEntry(self._row_to_trade(row[1:]), type_inputs.get(row[0])) for row in rows]
+        return entries, target_index
+
     def query_activity_log(
         self,
         ledger: PortfolioLedger,
@@ -233,9 +422,9 @@ class SqliteLedgerStore:
         symbol_filter: str = "",
         date_from: str = "",
         date_to: str = "",
+        undo_generation: str = "",
     ) -> ActivityLogPage:
         """按条件过滤并以时间倒序分页查询 trades 与 cash_transfers 联合操作流水。"""
-        _ = ledger
         clean_page = max(1, page)
         clean_size = max(1, min(200, page_size))
         clean_action = action_filter.strip().upper()
@@ -271,15 +460,16 @@ class SqliteLedgerStore:
         base_union = (
             "SELECT id AS record_id, 'TRADE' AS record_type, trade_date, timestamp, "
             "side AS action, symbol, name, quantity, price, '' AS amount, "
-            "fee_total, fee_is_estimated, '' AS note FROM trades "
+            "fee_total, fee_is_estimated, '' AS note, execution_time FROM trades "
             "UNION ALL "
             "SELECT id AS record_id, 'TRANSFER' AS record_type, transfer_date AS trade_date, timestamp, "
             "direction AS action, '' AS symbol, note AS name, 0 AS quantity, '0' AS price, "
-            "amount, '0' AS fee_total, 0 AS fee_is_estimated, note FROM cash_transfers"
+            "amount, '0' AS fee_total, 0 AS fee_is_estimated, note, '' AS execution_time FROM cash_transfers"
         )
 
         self._ensure_schema()
         with self._connect(self._db_path) as conn:
+            undo_barrier = self._trade_undo_barrier(conn)
             total_row = conn.execute(
                 f"SELECT COUNT(*) FROM ({base_union}) AS combined {where_clause}",
                 params,
@@ -289,7 +479,7 @@ class SqliteLedgerStore:
             offset = (clean_page - 1) * clean_size
             rows = conn.execute(
                 f"SELECT record_id, record_type, trade_date, timestamp, action, symbol, name, "
-                f"quantity, price, amount, fee_total, fee_is_estimated, note "
+                f"quantity, price, amount, fee_total, fee_is_estimated, note, execution_time "
                 f"FROM ({base_union}) AS combined {where_clause} "
                 f"ORDER BY trade_date DESC, timestamp DESC, record_id DESC LIMIT ? OFFSET ?",
                 [*params, clean_size, offset],
@@ -297,7 +487,10 @@ class SqliteLedgerStore:
 
         items: list[ActivityLogItem] = []
         for row in rows:
+            record_id = int(row[0])
             record_type = str(row[1])
+            trade_date = str(row[2])
+            timestamp = str(row[3])
             action = str(row[4])
             symbol = str(row[5])
             raw_name = str(row[6])
@@ -306,20 +499,28 @@ class SqliteLedgerStore:
             fee_total = Decimal(str(row[10]))
             fee_is_estimated = bool(row[11])
             note = str(row[12])
+            execution_time = normalize_execution_time(row[13])
+            undo_token = ""
 
             if record_type == "TRADE":
                 amount = (price * Decimal(quantity)).quantize(_MONEY_PREC, rounding=ROUND_HALF_UP)
                 display_name = raw_name or symbol
+                if undo_generation and trade_date == ledger.trading_date and record_id > undo_barrier:
+                    token_row = (
+                        trade_date, symbol, raw_name, action, quantity, price,
+                        fee_total, fee_is_estimated, timestamp, execution_time,
+                    )
+                    undo_token = _trade_undo_token(record_id, self._row_to_trade(token_row), undo_generation)
             else:
                 amount = Decimal(str(row[9]))
                 display_name = raw_name or ("银证转入" if action == "CASH_IN" else "银证转出")
 
             items.append(
                 ActivityLogItem(
-                    record_id=int(row[0]),
+                    record_id=record_id,
                     record_type=record_type,
-                    trade_date=str(row[2]),
-                    timestamp=str(row[3]),
+                    trade_date=trade_date,
+                    timestamp=timestamp,
                     action=action,
                     symbol=symbol,
                     name=display_name,
@@ -329,6 +530,8 @@ class SqliteLedgerStore:
                     fee_total=fee_total,
                     fee_is_estimated=fee_is_estimated,
                     note=note,
+                    execution_time=execution_time,
+                    undo_token=undo_token,
                 )
             )
 
@@ -585,6 +788,10 @@ class SqliteLedgerStore:
             "CREATE INDEX IF NOT EXISTS idx_trades_symbol ON trades(symbol)"
         )
         conn.execute(
+            "CREATE TABLE IF NOT EXISTS trade_undo_inputs ("
+            "trade_id INTEGER PRIMARY KEY, security_type TEXT NOT NULL)"
+        )
+        conn.execute(
             "CREATE TABLE IF NOT EXISTS cash_transfers ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, "
             "transfer_date TEXT NOT NULL, "
@@ -637,8 +844,159 @@ class SqliteLedgerStore:
                 self._insert_trade_row(conn, trade)
             for transfer in transfers:
                 self._insert_transfer_row(conn, transfer)
+            self._close_trade_undo_range(conn)
             conn.commit()
         self._record_write_ok()
+
+    @staticmethod
+    def _activity_watermark(conn: sqlite3.Connection) -> tuple[int, int]:
+        row = conn.execute(
+            "SELECT COALESCE((SELECT MAX(id) FROM trades), 0), "
+            "COALESCE((SELECT MAX(id) FROM cash_transfers), 0)"
+        ).fetchone()
+        return int(row[0]), int(row[1])
+
+    @staticmethod
+    def _trade_undo_barrier(conn: sqlite3.Connection) -> int:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (_UNDO_BARRIER_KEY,)).fetchone()
+        if row is None:
+            return 0
+        value = str(row[0])
+        if len(value) > len(str(MAX_SQLITE_RECORD_ID)) or not value.isascii() or not value.isdigit():
+            _LOGGER.warning("账本撤销边界无效，已隐藏撤销凭据")
+            return MAX_SQLITE_RECORD_ID
+        barrier = int(value)
+        if barrier > MAX_SQLITE_RECORD_ID:
+            _LOGGER.warning("账本撤销边界超过 SQLite 行号范围，已隐藏撤销凭据")
+            return MAX_SQLITE_RECORD_ID
+        return barrier
+
+    def _close_trade_undo_range(self, conn: sqlite3.Connection) -> None:
+        """转账、校准或批量改写后，之前的成交已无法用连续单笔重放校验。"""
+        trade_floor, _ = self._activity_watermark(conn)
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_UNDO_BARRIER_KEY, str(trade_floor)),
+        )
+        conn.execute("DELETE FROM meta WHERE key = ?", (_UNDO_ANCHOR_KEY,))
+        conn.execute("DELETE FROM trade_undo_inputs")
+
+    def _ensure_trade_undo_anchor(self, conn: sqlite3.Connection, ledger: PortfolioLedger) -> None:
+        trade_floor, transfer_floor = self._activity_watermark(conn)
+        if self._trade_undo_barrier(conn) > trade_floor:
+            self._close_trade_undo_range(conn)
+        try:
+            anchor = self._read_trade_undo_anchor(conn)
+        except ValueError:
+            # 新成交仍可正常入账，但损坏的基线之前的流水不再参与撤销。
+            self._close_trade_undo_range(conn)
+            anchor = None
+        if anchor is None or anchor.ledger.trading_date != ledger.trading_date:
+            conn.execute("DELETE FROM trade_undo_inputs")
+            self._write_trade_undo_anchor(conn, _TradeUndoAnchor(trade_floor, transfer_floor, ledger))
+
+    @staticmethod
+    def _read_trade_undo_anchor(conn: sqlite3.Connection) -> _TradeUndoAnchor | None:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (_UNDO_ANCHOR_KEY,)).fetchone()
+        if row is None:
+            return None
+        try:
+            raw = json.loads(str(row[0]))
+        except json.JSONDecodeError as exc:
+            raise ValueError("账本撤销基线无效") from exc
+        if not isinstance(raw, dict):
+            raise ValueError("账本撤销基线无效")
+        trade_floor = raw.get("trade_floor")
+        transfer_floor = raw.get("transfer_floor")
+        if type(trade_floor) is not int or type(transfer_floor) is not int or trade_floor < 0 or transfer_floor < 0:
+            raise ValueError("账本撤销基线的流水边界无效")
+        from_backup = raw.get("from_backup", False)
+        if not isinstance(from_backup, bool):
+            raise ValueError("账本撤销基线的来源无效")
+        return _TradeUndoAnchor(trade_floor, transfer_floor, PortfolioLedger.from_dict(raw.get("ledger")), from_backup)
+
+    @staticmethod
+    def _write_trade_undo_anchor(conn: sqlite3.Connection, anchor: _TradeUndoAnchor) -> None:
+        """仅保存重放所需的交易日、账户和持仓，沿用热状态字段的序列化契约。"""
+        data = {
+            "trade_floor": anchor.trade_floor,
+            "transfer_floor": anchor.transfer_floor,
+            "from_backup": anchor.from_backup,
+            "ledger": {
+                "trading_date": anchor.ledger.trading_date,
+                "account": anchor.ledger.account.to_dict(),
+                "positions": [position.to_dict() for position in anchor.ledger.positions],
+            },
+        }
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_UNDO_ANCHOR_KEY, json.dumps(data, ensure_ascii=False, separators=(",", ":"))),
+        )
+
+    @staticmethod
+    def _read_hot_state(conn: sqlite3.Connection) -> PortfolioLedger:
+        row = conn.execute("SELECT value FROM meta WHERE key = 'ledger_state_json'").fetchone()
+        if row is None:
+            raise ValueError("SQLite 账本缺少 ledger_state_json 状态记录")
+        return PortfolioLedger.from_dict(json.loads(str(row[0])))
+
+    def _trade_undo_anchors(
+        self, conn: sqlite3.Connection, record_id: int, target: TradeRecord,
+    ) -> Iterator[_TradeUndoAnchor]:
+        """先尝试已落盘基线，再只读查找录入前的同日备份候选。"""
+        try:
+            anchor = self._read_trade_undo_anchor(conn)
+        except ValueError:
+            _LOGGER.warning("无法读取账本撤销基线，将核对可用备份")
+            anchor = None
+        if anchor is not None:
+            yield anchor
+
+        submitted_at = datetime.fromisoformat(target.timestamp)
+        if submitted_at.tzinfo is None:
+            return
+        for path in sorted(self._backup_dir.glob("ledger_*.db"), reverse=True):
+            try:
+                created_at = datetime.strptime(path.stem[7:], "%Y%m%dT%H%M%S%fZ").replace(tzinfo=timezone.utc)
+                # 成交只记录到秒，具体先后再以备份缺少该主键与流水前缀来核实。
+                if created_at >= submitted_at + timedelta(seconds=1):
+                    continue
+                with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as backup:
+                    trade_floor, transfer_floor = self._activity_watermark(backup)
+                    if trade_floor >= record_id:
+                        continue
+                    state = self._read_hot_state(backup)
+                    if state.trading_date != target.trade_date:
+                        continue
+                    if not self._matches_trade_undo_prefix(conn, backup, trade_floor, transfer_floor, target):
+                        continue
+                yield _TradeUndoAnchor(trade_floor, transfer_floor, state, from_backup=True)
+            except (OSError, ValueError, sqlite3.Error, TypeError):
+                # 滚动备份缺失、异构或损坏时继续尝试更早的副本。
+                continue
+
+    def _matches_trade_undo_prefix(
+        self,
+        conn: sqlite3.Connection,
+        backup: sqlite3.Connection,
+        trade_floor: int,
+        transfer_floor: int,
+        target: TradeRecord,
+    ) -> bool:
+        """比对当日成交前缀及两表边界，排除还原后不同分支上的备份。"""
+        def trade_prefix(source: sqlite3.Connection) -> list[tuple[object, ...]]:
+            return source.execute(
+                f"SELECT id,{self._trade_columns(source)} FROM trades "
+                "WHERE (trade_date = ? AND id <= ?) OR id = ? ORDER BY id",
+                (target.trade_date, trade_floor, trade_floor),
+            ).fetchall()
+
+        transfer_sql = "SELECT id,transfer_date,direction,amount,timestamp,note FROM cash_transfers WHERE id = ?"
+        return (
+            trade_prefix(conn) == trade_prefix(backup)
+            and conn.execute(transfer_sql, (transfer_floor,)).fetchone()
+            == backup.execute(transfer_sql, (transfer_floor,)).fetchone()
+        )
 
     def _serialize_hot_state(self, ledger: PortfolioLedger) -> str:
         """将热状态序列化为紧凑 UTF-8 JSON 字符串。"""
@@ -652,9 +1010,9 @@ class SqliteLedgerStore:
             (hot_payload,),
         )
 
-    def _insert_trade_row(self, conn: sqlite3.Connection, trade: TradeRecord) -> None:
-        """向 trades 表插入单条成交记录。"""
-        conn.execute(
+    def _insert_trade_row(self, conn: sqlite3.Connection, trade: TradeRecord) -> int:
+        """向 trades 表插入单条成交记录并返回 SQLite 行号。"""
+        cursor = conn.execute(
             "INSERT INTO trades(trade_date, symbol, name, side, quantity, price, fee_total, "
             "fee_is_estimated, timestamp, execution_time) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -670,6 +1028,7 @@ class SqliteLedgerStore:
                 trade.execution_time,
             ),
         )
+        return int(cursor.lastrowid)
 
     def _insert_transfer_row(self, conn: sqlite3.Connection, transfer: CashTransferRecord) -> None:
         """向 cash_transfers 表插入单条银证转账记录。"""
@@ -691,12 +1050,7 @@ class SqliteLedgerStore:
         with self._connect(path) as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             self._upgrade_trade_time(conn)
-            row = conn.execute("SELECT value FROM meta WHERE key = 'ledger_state_json'").fetchone()
-            if row is None:
-                raise ValueError("SQLite 账本缺少 ledger_state_json 状态记录")
-
-            raw_state = json.loads(str(row[0]))
-            ledger = PortfolioLedger.from_dict(raw_state)
+            ledger = self._read_hot_state(conn)
             ledger.trade_history = []
             ledger.cash_transfers = []
             if ledger.trading_date:

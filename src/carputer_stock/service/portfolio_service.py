@@ -7,12 +7,16 @@
 边界：不直接发起网络请求（由 MarketSyncService 调用 update_quotes），不操作 UI 控件。
 """
 
+from collections.abc import Sequence
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Callable
 import json
+import re
+from secrets import token_hex
 import threading
 import time
 
@@ -31,6 +35,8 @@ from carputer_stock.domain.calculator import (
     remove_watchlist_item,
     rollover_trading_day_if_needed,
     set_watchlist_item_groups,
+    TradeUndoEntry,
+    undo_trade_from_baseline,
     upsert_watchlist_group,
 )
 from carputer_stock.domain.fees import estimate_trade_fee
@@ -49,6 +55,8 @@ from carputer_stock.domain.models import (
     SyncHealthState,
     TradeRecord,
     TradeSide,
+    TradeUndoFinancialView,
+    TradeUndoPreview,
     WebMonitorConfig,
     to_decimal,
 )
@@ -61,12 +69,13 @@ from carputer_stock.infra.ocr_provider import (
     OpenAICompatibleVisionOcrProvider,
     build_calibration_diff,
 )
-from carputer_stock.infra.sqlite_store import SqliteLedgerStore
+from carputer_stock.infra.sqlite_store import MAX_SQLITE_RECORD_ID, SqliteLedgerStore
 
 
 _LOGGER = get_logger("service.portfolio")
 SnapshotListener = Callable[[PortfolioSnapshot], None]
 LedgerStoreLike = LedgerStore | SqliteLedgerStore
+_UNDO_TOKEN_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 
 def _match_execution_time(recorded: list[str], clock: str) -> str | None:
@@ -146,6 +155,7 @@ class PortfolioService:
 
         self._lock = threading.RLock()
         self._trade_revision = 0
+        self._undo_generation = token_hex(16)
         self._ledger: PortfolioLedger = self._store.load()
         self._quotes: dict[str, Quote] = {}
         self._sync_health: SyncHealthState = SyncHealthState.INIT
@@ -342,7 +352,10 @@ class PortfolioService:
             except ValueError as exc:
                 return Result.failure("TRADE_REJECTED", str(exc))
 
-            self._store.commit_trade(updated_ledger, trade)
+            if isinstance(self._store, SqliteLedgerStore):
+                self._store.commit_trade(updated_ledger, trade, baseline=self._ledger, security_type_input=sec_type)
+            else:
+                self._store.commit_trade(updated_ledger, trade)
             self._trade_revision += 1
             self._ledger = updated_ledger
             self._cached_snapshot = self._rebuild_snapshot_locked()
@@ -351,6 +364,74 @@ class PortfolioService:
         self._notify_listeners(snapshot)
         _LOGGER.info("已记录成交: %s %s %d股 @ %s", trade.side.value, trade.symbol, trade.quantity, str(trade.price))
         return Result.success(trade)
+
+    def undo_trade(
+        self, record_id: int, undo_token: str, confirmation_token: str | None = None,
+    ) -> Result[PortfolioSnapshot | TradeUndoPreview]:
+        """预览同日成交撤销，或用确认指纹提交，再同步快照与图表版本。"""
+        if not isinstance(self._store, SqliteLedgerStore):
+            return Result.failure("TRADE_UNDO_UNSUPPORTED", "当前账本类型不支持单笔撤销")
+        invalid_confirmation = confirmation_token is not None and (
+            not isinstance(confirmation_token, str) or not _UNDO_TOKEN_PATTERN.fullmatch(confirmation_token)
+        )
+        if (
+            isinstance(record_id, bool) or not isinstance(record_id, int)
+            or not 1 <= record_id <= MAX_SQLITE_RECORD_ID
+            or not isinstance(undo_token, str) or not _UNDO_TOKEN_PATTERN.fullmatch(undo_token)
+            or invalid_confirmation
+        ):
+            return Result.failure("INVALID_TRADE_UNDO", "成交标识无效，请刷新流水")
+
+        with self._lock:
+            now_dt = self._clock()
+            if self._ledger.trading_date != resolve_effective_trading_date(now_dt).isoformat():
+                return Result.failure("TRADE_UNDO_REJECTED", "当前账本已跨交易日，无法安全撤销")
+
+            def replay(
+                baseline: PortfolioLedger, entries: Sequence[TradeUndoEntry], target_index: int,
+            ) -> PortfolioLedger:
+                return undo_trade_from_baseline(self._ledger, baseline, entries, target_index, now_dt)
+
+            try:
+                if confirmation_token is None:
+                    review = self._store.preview_trade_undo(
+                        self._ledger, record_id, undo_token, self._undo_generation, replay,
+                    )
+                    symbol = review.target.symbol
+                    return Result.success(TradeUndoPreview(
+                        from_backup=review.from_backup,
+                        confirmation_token=review.confirmation_token,
+                        before=self._trade_undo_financial_view(self._ledger, symbol),
+                        after=self._trade_undo_financial_view(review.updated, symbol),
+                    ))
+                self._ledger = self._store.undo_trade(
+                    self._ledger, record_id, undo_token, self._undo_generation, confirmation_token, replay,
+                )
+            except ValueError as exc:
+                return Result.failure("TRADE_UNDO_REJECTED", str(exc))
+            except OSError:
+                if confirmation_token is None:
+                    return Result.failure("TRADE_UNDO_READ_FAILED", "未能读取撤销预览")
+                return Result.failure("TRADE_UNDO_SAVE_FAILED", "未能保存撤销，账本未修改")
+
+            self._trade_revision += 1
+            self._cached_snapshot = self._rebuild_snapshot_locked()
+            snapshot = self._cached_snapshot
+
+        self._notify_listeners(snapshot)
+        _LOGGER.info("已撤销单笔成交")
+        return Result.success(snapshot)
+
+    @staticmethod
+    def _trade_undo_financial_view(ledger: PortfolioLedger, symbol: str) -> TradeUndoFinancialView:
+        """只暴露当前标的和账户可用现金，用于用户核对单笔撤销。"""
+        position = next((item for item in ledger.positions if item.symbol == symbol), None)
+        return TradeUndoFinancialView(
+            cash_available=ledger.account.cash_available,
+            quantity=position.quantity if position is not None else 0,
+            avg_cost_price=position.avg_cost_price if position is not None else None,
+            realized_pnl_cum=position.realized_pnl_cum if position is not None else Decimal("0"),
+        )
 
     def record_cash_transfer(self, amount_raw: object, note: str = "") -> Result[PortfolioSnapshot]:
         """记录银证转入或转出并原子落盘。"""
@@ -417,7 +498,7 @@ class PortfolioService:
             except (ValueError, ArithmeticError) as exc:
                 return Result.failure("CALIBRATION_REJECTED", str(exc))
 
-            snapshot = self._commit_ledger_locked(updated_ledger)
+            snapshot = self._commit_ledger_locked(updated_ledger, close_undo_range=True)
 
         self._notify_listeners(snapshot)
         _LOGGER.info("已完成持仓快照校准，当前持仓数=%d", len(snapshot.positions))
@@ -526,6 +607,7 @@ class PortfolioService:
         with self._lock:
             hot_ledger = self._store.replace_from_ledger(imported_ledger)
             self._trade_revision += 1
+            self._undo_generation = token_hex(16)
             self._ledger = hot_ledger
             self._cached_snapshot = self._rebuild_snapshot_locked()
             snapshot = self._cached_snapshot
@@ -560,6 +642,7 @@ class PortfolioService:
                 return Result.failure("INVALID_DB_BACKUP", str(exc))
 
             self._trade_revision += 1
+            self._undo_generation = token_hex(16)
             self._ledger = hot_ledger
             self._cached_snapshot = self._rebuild_snapshot_locked()
             snapshot = self._cached_snapshot
@@ -587,6 +670,7 @@ class PortfolioService:
                 symbol_filter=symbol_filter,
                 date_from=date_from,
                 date_to=date_to,
+                undo_generation=self._undo_generation,
             )
             name_map = self._build_symbol_name_map_locked()
 
@@ -595,21 +679,7 @@ class PortfolioService:
             if item.record_type == "TRADE" and (not item.name or item.name == item.symbol):
                 known_name = name_map.get(item.symbol, "")
                 if known_name and known_name != item.symbol:
-                    item = ActivityLogItem(
-                        record_id=item.record_id,
-                        record_type=item.record_type,
-                        trade_date=item.trade_date,
-                        timestamp=item.timestamp,
-                        action=item.action,
-                        symbol=item.symbol,
-                        name=known_name,
-                        quantity=item.quantity,
-                        price=item.price,
-                        amount=item.amount,
-                        fee_total=item.fee_total,
-                        fee_is_estimated=item.fee_is_estimated,
-                        note=item.note,
-                    )
+                    item = replace(item, name=known_name)
             enriched_items.append(item)
 
         return ActivityLogPage(
@@ -1042,13 +1112,18 @@ class PortfolioService:
         self._notify_listeners(snapshot)
         return snapshot
 
-    def _commit_ledger_locked(self, updated_ledger: PortfolioLedger) -> PortfolioSnapshot:
+    def _commit_ledger_locked(
+        self, updated_ledger: PortfolioLedger, *, close_undo_range: bool = False,
+    ) -> PortfolioSnapshot:
         """在持锁状态下先原子落盘，成功后更新内存账本与缓存快照。"""
         advanced_day = bool(self._ledger.trading_date and self._ledger.trading_date < updated_ledger.trading_date)
-        if advanced_day and isinstance(self._store, SqliteLedgerStore):
-            # 校准先于新日首轮行情到达时，也须一次性归档原日零股明细。
-            updated_ledger.trade_history = []
-            self._store.save(updated_ledger, rollover_from=self._ledger)
+        if isinstance(self._store, SqliteLedgerStore):
+            if advanced_day:
+                # 校准先于新日首轮行情到达时，也须一次性归档原日零股明细。
+                updated_ledger.trade_history = []
+            self._store.save(
+                updated_ledger, rollover_from=self._ledger if advanced_day else None, close_undo_range=close_undo_range,
+            )
         else:
             self._store.save(updated_ledger)
         if advanced_day:

@@ -1409,7 +1409,11 @@ class PortfolioSnapshot:
 
 @dataclass(frozen=True)
 class ActivityLogItem:
-    """供 Web 分页查询展示的统一成交与银证转账流水项。"""
+    """供 Web 分页查询展示的统一成交与银证转账流水项。
+
+    execution_time 是用户录入的实际成交时间，空值表示未知或转账。
+    undo_token 非空表示流水可发起撤销请求，能否提交以账本重放核对结果为准。
+    """
 
     record_id: int
     record_type: str
@@ -1424,6 +1428,8 @@ class ActivityLogItem:
     fee_total: Decimal
     fee_is_estimated: bool = False
     note: str = ""
+    execution_time: str = ""
+    undo_token: str = ""
 
     def to_dict(self) -> dict[str, object]:
         """序列化为 JSON 兼容字典。"""
@@ -1441,6 +1447,44 @@ class ActivityLogItem:
             "fee_total": str(self.fee_total),
             "fee_is_estimated": self.fee_is_estimated,
             "note": self.note,
+            "execution_time": self.execution_time,
+            "undo_token": self.undo_token,
+        }
+
+
+@dataclass(frozen=True)
+class TradeUndoFinancialView:
+    """撤销前后用于确认的目标持仓与可用资金快照。"""
+
+    cash_available: Decimal
+    quantity: int
+    avg_cost_price: Decimal | None
+    realized_pnl_cum: Decimal
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "cash_available": str(self.cash_available),
+            "quantity": self.quantity,
+            "avg_cost_price": str(self.avg_cost_price) if self.avg_cost_price is not None else None,
+            "realized_pnl_cum": str(self.realized_pnl_cum),
+        }
+
+
+@dataclass(frozen=True)
+class TradeUndoPreview:
+    """单笔撤销预览。确认指纹仅适用于这次展示的结果和账本版本。"""
+
+    from_backup: bool
+    confirmation_token: str
+    before: TradeUndoFinancialView
+    after: TradeUndoFinancialView
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "basis": "backup" if self.from_backup else "recorded",
+            "confirmation_token": self.confirmation_token,
+            "before": self.before.to_dict(),
+            "after": self.after.to_dict(),
         }
 
 

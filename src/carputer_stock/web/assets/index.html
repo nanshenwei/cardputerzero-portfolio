@@ -491,6 +491,7 @@
               <span class="card-title">成交与资金历史流水</span>
               <span id="logSummary" class="badge">加载中</span>
             </div>
+            <div id="logUndoMsg" role="status" hidden></div>
             <div class="form-grid">
               <label class="field">流水类型
                 <select id="logActionFilter" onchange="loadActivityLog(1)">
@@ -532,6 +533,7 @@
                     <th>成交价</th>
                     <th>成交/转账金额</th>
                     <th>费用</th>
+                    <th>操作</th>
                   </tr>
                 </thead>
                 <tbody id="activityLogBody"></tbody>

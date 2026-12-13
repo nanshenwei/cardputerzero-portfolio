@@ -8,6 +8,7 @@
 
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -302,6 +303,123 @@ def record_trade(
     updated.intraday_trades.append(trade_record)
     updated.updated_at = local_dt.isoformat(timespec="seconds")
     return updated, trade_record
+
+
+class TradeUndoBaselineMismatch(ValueError):
+    """事前基线无法重放出当前状态，调用方可尝试其他可信基线。"""
+
+
+@dataclass(frozen=True)
+class TradeUndoEntry:
+    """重放输入。品种参数为空字符串表示当时由系统推断，None 表示旧记录未保存。"""
+
+    trade: TradeRecord
+    security_type_input: str | None
+
+
+def _replay_trade_undo_suffix(
+    baseline: PortfolioLedger,
+    entries: Sequence[TradeUndoEntry],
+    security_types: Mapping[str, SecurityType],
+    skip_index: int | None = None,
+) -> PortfolioLedger:
+    """从同日财务基线按记账顺序重放，使用已入账费用。"""
+    replayed = PortfolioLedger(
+        trading_date=baseline.trading_date,
+        account=deepcopy(baseline.account),
+        positions=deepcopy(baseline.positions),
+    )
+    changed_symbol = entries[skip_index].trade.symbol if skip_index is not None else ""
+    for index, entry in enumerate(entries):
+        if index == skip_index:
+            continue
+        trade = entry.trade
+        type_input = entry.security_type_input
+        if type_input is None:
+            # 旧流水只记录了成交结果，移除首笔建仓之后无法证明后续首买的原始品种参数。
+            opens_affected_position = (
+                trade.symbol == changed_symbol
+                and trade.side == TradeSide.BUY
+                and _find_position(replayed, trade.symbol) is None
+            )
+            if opens_affected_position:
+                raise ValueError("后续首笔建仓未保存原始证券类型")
+            trade_type = security_types.get(trade.symbol)
+        else:
+            trade_type = SecurityType(type_input) if type_input else None
+        replayed, recorded = record_trade(
+            ledger=replayed,
+            raw_symbol=trade.symbol,
+            side=trade.side,
+            quantity=trade.quantity,
+            price=trade.price,
+            current_time=datetime.fromisoformat(trade.timestamp),
+            name=trade.name,
+            security_type=trade_type,
+            fee_override=trade.fee_total,
+            execution_time=trade.execution_time,
+        )
+        if recorded.trade_date != baseline.trading_date:
+            raise ValueError("该成交不属于可重放的交易日")
+        replayed.intraday_trades.clear()
+    return replayed
+
+
+def undo_trade_from_baseline(
+    ledger: PortfolioLedger,
+    baseline: PortfolioLedger,
+    entries: Sequence[TradeUndoEntry],
+    target_index: int,
+    current_time: datetime,
+) -> PortfolioLedger:
+    """先核对完整后缀，再移除指定序号成交并重放，返回更新后的账本副本。
+
+    entries 按实际记账顺序排列，是当前日流水的非空连续后缀。按序号处理同秒同价同量成交。
+    基线不匹配时抛出 TradeUndoBaselineMismatch。撤销令后续成交不再有效时抛出 ValueError。
+    两个输入账本均保持原状，当前非财务设置沿用至结果。
+    """
+    if baseline.trading_date != ledger.trading_date or not 0 <= target_index < len(entries):
+        raise TradeUndoBaselineMismatch("缺少该成交当日的有效事前状态")
+    trades = [entry.trade for entry in entries]
+    prefix_count = len(ledger.intraday_trades) - len(trades)
+    if prefix_count < 0 or ledger.intraday_trades[prefix_count:] != trades:
+        raise TradeUndoBaselineMismatch("事前状态与当前成交顺序不一致")
+
+    security_types = {position.symbol: position.security_type for position in ledger.positions}
+    try:
+        replayed = _replay_trade_undo_suffix(baseline, entries, security_types)
+    except (ValueError, ArithmeticError) as exc:
+        raise TradeUndoBaselineMismatch("事前状态无法重放当前成交") from exc
+
+    current_positions = {position.symbol: position for position in ledger.positions}
+    replayed_positions = {position.symbol: position for position in replayed.positions}
+    if replayed.account != ledger.account or replayed_positions.keys() != current_positions.keys():
+        raise TradeUndoBaselineMismatch("事前状态重算结果与当前账本不一致")
+    for symbol, position in replayed_positions.items():
+        # 实时行情可补全简称，核对财务状态时忽略这一显示字段。
+        position.name = current_positions[symbol].name
+        if position != current_positions[symbol]:
+            raise TradeUndoBaselineMismatch("事前状态重算结果与当前持仓不一致")
+
+    try:
+        corrected = _replay_trade_undo_suffix(baseline, entries, security_types, skip_index=target_index)
+    except (ValueError, ArithmeticError) as exc:
+        raise ValueError("撤销后，后续成交无法按现有持仓重新入账") from exc
+
+    updated = deepcopy(ledger)
+    symbol = trades[target_index].symbol
+    corrected_position = _find_position(corrected, symbol)
+    if corrected_position is None:
+        updated.positions = [position for position in updated.positions if position.symbol != symbol]
+    else:
+        corrected_position.name = current_positions[symbol].name
+        updated.positions = [
+            corrected_position if position.symbol == symbol else position for position in updated.positions
+        ]
+    updated.account.cash_available = corrected.account.cash_available
+    del updated.intraday_trades[prefix_count + target_index]
+    updated.updated_at = _to_china_dt(current_time).isoformat(timespec="seconds")
+    return updated
 
 
 def _estimate_total_asset(ledger: PortfolioLedger, quotes: dict[str, Quote] | None = None) -> Decimal:

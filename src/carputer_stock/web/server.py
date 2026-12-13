@@ -20,7 +20,7 @@ import json
 import threading
 
 from carputer_stock.domain.market_hours import session_display_label
-from carputer_stock.domain.models import ChartPeriod, PortfolioSnapshot, Quote, normalize_chart_period
+from carputer_stock.domain.models import ChartPeriod, PortfolioSnapshot, Quote, TradeUndoPreview, normalize_chart_period
 from carputer_stock.domain.symbol import SecurityType, infer_security_type, normalize_symbol
 from carputer_stock.infra.observability import MetricsRegistry, get_logger
 from carputer_stock.service.market_chart_service import MarketChartService
@@ -567,6 +567,34 @@ class WebApiRouter:
             if self._refresh_trigger is not None:
                 self._refresh_trigger()
             return _json_response(HTTPStatus.OK, {"ok": True, "trade": result.value.to_dict()})
+
+        if path in ("/api/trades/undo/preview", "/api/trades/undo"):
+            record_id = body.get("record_id")
+            undo_token = body.get("undo_token")
+            preview = path.endswith("/preview")
+            confirmation_token = None if preview else body.get("confirmation_token")
+            valid_identity = type(record_id) is int and isinstance(undo_token, str)
+            if not valid_identity or (not preview and not isinstance(confirmation_token, str)):
+                return _json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error_code": "INVALID_TRADE_UNDO", "message": "请重新打开撤销预览并确认"},
+                )
+            result = self._service.undo_trade(record_id, undo_token, confirmation_token)
+            if not result.ok or result.value is None:
+                error_status = HTTPStatus.CONFLICT
+                if result.error_code == "INVALID_TRADE_UNDO":
+                    error_status = HTTPStatus.BAD_REQUEST
+                elif result.error_code in ("TRADE_UNDO_READ_FAILED", "TRADE_UNDO_SAVE_FAILED"):
+                    error_status = HTTPStatus.INTERNAL_SERVER_ERROR
+                return _json_response(
+                    error_status,
+                    {"ok": False, "error_code": result.error_code, "message": result.message},
+                )
+            if isinstance(result.value, TradeUndoPreview):
+                return _json_response(HTTPStatus.OK, {"ok": True, **result.value.to_dict()})
+            if self._refresh_trigger is not None:
+                self._refresh_trigger()
+            return _json_response(HTTPStatus.OK, {"ok": True, "snapshot": serialize_snapshot(result.value)})
 
         if path == "/api/cash-transfer":
             result = self._service.record_cash_transfer(
