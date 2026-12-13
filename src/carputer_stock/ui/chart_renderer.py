@@ -48,6 +48,7 @@ from carputer_stock.ui.pixel_font import (
     draw_pill,
     draw_right_aligned,
     draw_text,
+    measure_ink_size,
     measure_width,
     select_font_for_text,
 )
@@ -572,14 +573,23 @@ def _draw_trade_badge(
     draw: object, x: int, y: int, group: ChartTradeMarker, box: tuple[int, int, int, int],
     theme: ThemePalette, font: object, is_pixel: bool, edge: str = "",
 ) -> None:
-    """将 B/S 标签约束在可见绘图区内，分时图越界价格附方向。"""
+    """将 B/S 标签约束在可见绘图区内，按实际字形尺寸对称留白并居中绘制。"""
     left, top, right, bottom = box
     buy = group.side == TradeSide.BUY
     label = ("B" if buy else "S") + edge
-    half_width = measure_width(draw, label, font) // 2 + 1
-    cx = max(left + half_width, min(right - half_width, x))
-    cy = max(top + 5, min(bottom - 5, y + (6 if buy else -6)))
-    bounds = (cx - half_width, cy - 5, cx + half_width, cy + 5)
+    ink_w, ink_h = measure_ink_size(draw, label, font, is_pixel=is_pixel)
+    pad_x = 2
+    pad_y = 2
+    badge_w = max(7, ink_w + pad_x * 2)
+    badge_h = max(11, ink_h + pad_y * 2)
+    half_left = badge_w // 2
+    half_right = badge_w - 1 - half_left
+    half_top = badge_h // 2
+    half_bottom = badge_h - 1 - half_top
+    cx = max(left + half_left, min(right - half_right, x))
+    offset_y = half_top + 1 if buy else -(half_bottom + 1)
+    cy = max(top + half_top, min(bottom - half_bottom, y + offset_y))
+    bounds = (cx - half_left, cy - half_top, cx + half_right, cy + half_bottom)
     draw_pill(draw, bounds, fill=theme.up_rgb if buy else theme.down_rgb, is_pixel=is_pixel, radius=1)
     draw_centered_text(draw, bounds, label, theme.bg_rgb, font, is_pixel=is_pixel)
 

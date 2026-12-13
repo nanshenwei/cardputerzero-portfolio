@@ -169,3 +169,96 @@ class TestTradeMarkers(unittest.TestCase):
         self.assertEqual(len(service.get_sparklines(symbols)), 65)
         self.assertEqual(set(service.get_cached_sparklines_nonblocking(visible)), set(visible))
         self.assertEqual(len(service.get_cached_sparklines_nonblocking()), 60)
+
+    def test_zero_trade_badge_centers_letter_symmetrically_in_both_styles(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from carputer_stock.domain.models import UiStyle
+        from carputer_stock.ui.chart_renderer import _draw_trade_badge
+        from carputer_stock.ui.pixel_font import draw_centered_text, load_font_set
+        from carputer_stock.ui.theme import get_theme
+
+        # 纯标准库像素级验证：模拟 Fusion Pixel "B"（5x7 掩码但最右列留白，实际墨迹 4x7）
+        class _FakeMask:
+            size = (5, 7)
+
+            def getbbox(self):
+                return (0, 0, 4, 7)
+
+        drawn_boxes: list[tuple[int, int, int, int]] = []
+        drawn_bitmaps: list[tuple[int, int]] = []
+
+        class _FakeDraw:
+            def rectangle(self, box, fill=None, outline=None):
+                drawn_boxes.append(tuple(box))
+
+            def rounded_rectangle(self, box, radius=0, fill=None, outline=None):
+                drawn_boxes.append(tuple(box))
+
+            def bitmap(self, xy, mask, fill=None):
+                drawn_bitmaps.append((int(xy[0]), int(xy[1])))
+
+        theme = get_theme("cn")
+        with patch("carputer_stock.ui.pixel_font._rasterize_text_cached", return_value=(_FakeMask(), 0, 2)):
+            _draw_trade_badge(
+                _FakeDraw(),
+                16,
+                12,
+                SimpleNamespace(side=TradeSide.BUY),
+                (0, 0, 31, 23),
+                theme,
+                object(),
+                is_pixel=True,
+            )
+        x0, y0, x1, y1 = drawn_boxes[0]
+        bx, by = drawn_bitmaps[0]
+        # 实际墨迹区间 [bx, bx + 3] 与 [by, by + 6]，应与闭区间盒子 [x0, x1] × [y0, y1] 完全对称
+        self.assertEqual(bx - x0, x1 - (bx + 3))
+        self.assertEqual(by - y0, y1 - (by + 6))
+        self.assertEqual(bx - x0, 2)
+        self.assertEqual(by - y0, 2)
+
+        # 若环境安装了 Pillow（如 CardputerZero），进一步验证真实字体渲染像素居中
+        try:
+            from PIL import Image, ImageDraw
+        except ImportError:
+            return
+
+        for style in (UiStyle.TERMINAL.value, UiStyle.PIXEL.value):
+            is_pixel = style == UiStyle.PIXEL.value
+            font = load_font_set(ui_style=style)["num_tiny"]
+            for side in (TradeSide.BUY, TradeSide.SELL):
+                bg_color = theme.up_rgb if side == TradeSide.BUY else theme.down_rgb
+                canvas = Image.new("RGB", (32, 24), (0, 0, 0))
+                draw = ImageDraw.Draw(canvas)
+                _draw_trade_badge(
+                    draw,
+                    16,
+                    12,
+                    SimpleNamespace(side=side),
+                    (0, 0, 31, 23),
+                    theme,
+                    font,
+                    is_pixel,
+                )
+                badge_xs = [x for y in range(24) for x in range(32) if canvas.getpixel((x, y)) != (0, 0, 0)]
+                badge_ys = [y for y in range(24) for x in range(32) if canvas.getpixel((x, y)) != (0, 0, 0)]
+                glyph_xs = [
+                    x for y in range(24) for x in range(32)
+                    if canvas.getpixel((x, y)) not in ((0, 0, 0), bg_color)
+                ]
+                glyph_ys = [
+                    y for y in range(24) for x in range(32)
+                    if canvas.getpixel((x, y)) not in ((0, 0, 0), bg_color)
+                ]
+                self.assertTrue(glyph_xs and glyph_ys)
+                left_pad = min(glyph_xs) - min(badge_xs)
+                right_pad = max(badge_xs) - max(glyph_xs)
+                top_pad = min(glyph_ys) - min(badge_ys)
+                bottom_pad = max(badge_ys) - max(glyph_ys)
+                self.assertGreaterEqual(left_pad, 1, f"{style} {side} left_pad={left_pad}")
+                self.assertGreaterEqual(right_pad, 1, f"{style} {side} right_pad={right_pad}")
+                self.assertGreaterEqual(top_pad, 1, f"{style} {side} top_pad={top_pad}")
+                self.assertGreaterEqual(bottom_pad, 1, f"{style} {side} bottom_pad={bottom_pad}")
+                self.assertLessEqual(abs(left_pad - right_pad), 1, f"{style} {side} {left_pad} vs {right_pad}")
+                self.assertLessEqual(abs(top_pad - bottom_pad), 1, f"{style} {side} {top_pad} vs {bottom_pad}")

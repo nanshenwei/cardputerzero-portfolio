@@ -275,6 +275,32 @@ def draw_right_aligned(
     draw_text(draw, (max(0, right_x - text_w), top_y), text, fill=fill, font=font, is_pixel=is_pixel)
 
 
+def measure_ink_size(
+    draw: object,
+    text: str,
+    font: object,
+    is_pixel: bool = False,
+) -> tuple[int, int]:
+    """测量单行文本实际着色像素的紧凑宽高（剔除字体右侧留白与透明边）。"""
+    if not text:
+        return 0, 0
+
+    mode = "1" if is_pixel else "L"
+    mask_image, _, _ = _rasterize_text_cached(font, text, mode)
+    if mask_image is not None:
+        ink_bbox = mask_image.getbbox()
+        if ink_bbox is not None:
+            return int(ink_bbox[2] - ink_bbox[0]), int(ink_bbox[3] - ink_bbox[1])
+        return 0, 0
+
+    text_w = measure_width(draw, text, font)
+    getbbox = getattr(font, "getbbox", None)
+    if callable(getbbox):
+        bbox = getbbox(text)
+        return text_w, max(1, int(bbox[3] - bbox[1]))
+    return text_w, 10
+
+
 def draw_centered_text(
     draw: object,
     box: tuple[int, int, int, int],
@@ -283,20 +309,41 @@ def draw_centered_text(
     font: object,
     is_pixel: bool = False,
 ) -> None:
-    """在指定矩形盒内水平与垂直居中绘制单行文本。"""
+    """在指定闭区间矩形盒内按实际墨迹包围盒精确水平与垂直居中绘制单行文本。"""
+    if not text:
+        return
+
     x0, y0, x1, y1 = box
+    box_w = x1 - x0 + 1
+    box_h = y1 - y0 + 1
+    mode = "1" if is_pixel else "L"
+    mask_image, _, _ = _rasterize_text_cached(font, text, mode)
+    if mask_image is not None:
+        ink_bbox = mask_image.getbbox()
+        if ink_bbox is None:
+            return
+        ink_x0, ink_y0, ink_x1, ink_y1 = ink_bbox
+        ink_w = ink_x1 - ink_x0
+        ink_h = ink_y1 - ink_y0
+        target_x = x0 + (box_w - ink_w) // 2
+        target_y = y0 + (box_h - ink_h) // 2
+        draw.bitmap((target_x - ink_x0, target_y - ink_y0), mask_image, fill=fill)  # type: ignore[attr-defined]
+        return
+
     text_w = measure_width(draw, text, font)
     getbbox = getattr(font, "getbbox", None)
-    if callable(getbbox) and text:
+    if callable(getbbox):
         bbox = getbbox(text)
         text_h = max(1, int(bbox[3] - bbox[1]))
+        left_offset = int(bbox[0])
         top_offset = int(bbox[1])
     else:
         text_h = 10
+        left_offset = 0
         top_offset = 0
 
-    pos_x = x0 + max(0, (x1 - x0 - text_w) // 2)
-    pos_y = y0 + max(0, (y1 - y0 - text_h) // 2) - top_offset
+    pos_x = x0 + (box_w - text_w) // 2 - left_offset
+    pos_y = y0 + (box_h - text_h) // 2 - top_offset
     draw_text(draw, (pos_x, pos_y), text, fill=fill, font=font, is_pixel=is_pixel)
 
 
